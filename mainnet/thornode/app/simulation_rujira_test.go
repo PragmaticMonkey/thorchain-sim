@@ -303,7 +303,9 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 			if disjoint && name != "prior-after-budget" && (prefixMode || queueCount == 0) {
 				expectedExecuted = 2
 			}
-			require.Equal(t, expectedExecuted, executed)
+			if expectedExecuted != executed {
+				t.Errorf("expected %d actual arb fills, got %d; preserving failed replay for every requested repeat", expectedExecuted, executed)
+			}
 		}
 		if !expectQuote {
 			require.Zero(t, executed)

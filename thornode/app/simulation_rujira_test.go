@@ -25,7 +25,7 @@ func TestSimulationRujiraRealFINAndArbNativeSettlement(t *testing.T) {
 	for _, test := range []struct {
 		name        string
 		queue, fins int
-	}{{"empty", 0, 1}, {"queued-one", 1, 1}, {"queued-nine", 9, 1}, {"budget-rejected", 10, 1}, {"shared-pool", 0, 2}, {"live-empty", 0, 1}, {"live-queued49", 49, 1}, {"live-budget-rejected", 50, 1}, {"legacy-rejected", 1, 1}} {
+	}{{"empty", 0, 1}, {"queued-one", 1, 1}, {"queued-nine", 9, 1}, {"budget-rejected", 10, 1}, {"shared-pool", 0, 2}, {"live-empty", 0, 1}, {"live-queued49", 49, 1}, {"live-budget-rejected", 50, 1}, {"legacy-rejected", 1, 1}, {"priority-after-budget", 10, 1}, {"failing-tail", 10, 1}, {"disjoint", 0, 2}, {"disjoint-budget", 9, 2}, {"prior-after-budget", 9, 2}, {"lifecycle", 0, 1}} {
 		t.Run(test.name, func(t *testing.T) { runRujiraReplay(t, test.name, test.queue, test.fins) })
 	}
 }
@@ -40,6 +40,12 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 	finCode, err := os.ReadFile(finPath)
 	require.NoError(t, err)
 	app, parent := simulationFixture(t)
+	disjoint := strings.HasPrefix(name, "disjoint") || name == "prior-after-budget"
+	lifecycle := name == "lifecycle"
+	depositLots := finCount
+	if lifecycle {
+		depositLots++
+	}
 	permission := wasmkeeper.NewDefaultPermissionKeeper(&app.WasmKeeper)
 	owner, fees := rujiraSimulationAddress("owner"), rujiraSimulationAddress("fees")
 	finID, _, err := permission.Create(parent, owner, finCode, nil)
@@ -53,7 +59,15 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 	require.NoError(t, err)
 	fins := []sdk.AccAddress{fin}
 	for i := 1; i < finCount; i++ {
-		extra, _, err := permission.Instantiate(parent, finID, owner, nil, finInit, fmt.Sprintf("actual-fin-%d", i), nil)
+		extraInit := finInit
+		if disjoint {
+			var value map[string]any
+			require.NoError(t, json.Unmarshal(finInit, &value))
+			value["denoms"] = []string{"eth-eth", "rune"}
+			extraInit, err = json.Marshal(value)
+			require.NoError(t, err)
+		}
+		extra, _, err := permission.Instantiate(parent, finID, owner, nil, extraInit, fmt.Sprintf("actual-fin-%d", i), nil)
 		require.NoError(t, err)
 		fins = append(fins, extra)
 	}
@@ -69,12 +83,17 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 		defaults["AdvSwapQueueRapidSwapMax"] = 3
 	}
 	legacy := name == "legacy-rejected"
+	prefixMode := os.Getenv("RUJIRA_QUEUE_PREFIX") == "1"
 	for name, value := range defaults {
 		app.ThorchainKeeper.SetMimir(parent, name, value)
 	}
 	arbID, _, err := permission.Create(parent, owner, arbCode, nil)
 	require.NoError(t, err)
-	arbInit, err := json.Marshal(map[string]any{"markets": markets, "denoms": []string{"rune", "btc-btc"}, "max_queue": 128, "max_offer_bps": 1000, "reserve_fee": "0.01", "fee": []string{"0.01", fees.String()}, "chain_defaults": defaults})
+	denoms := []string{"rune", "btc-btc"}
+	if disjoint {
+		denoms = append(denoms, "eth-eth")
+	}
+	arbInit, err := json.Marshal(map[string]any{"markets": markets, "denoms": denoms, "max_queue": 128, "max_offer_bps": 1000, "reserve_fee": "0.01", "fee": []string{"0.01", fees.String()}, "chain_defaults": defaults})
 	require.NoError(t, err)
 	arb, _, err := permission.Instantiate(parent, arbID, owner, nil, arbInit, "actual-arb", nil)
 	require.NoError(t, err)
@@ -93,7 +112,11 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 		require.NoError(t, app.BankKeeper.SendCoinsFromModuleToAccount(parent, thortypes.ModuleName, address, coins))
 	}
 	fund(arb, sdk.NewCoins(sdk.NewInt64Coin("rune", 10_000_000_000), sdk.NewInt64Coin("btc-btc", 10_000_000_000)))
-	fund(owner, sdk.NewCoins(sdk.NewInt64Coin("btc-btc", 1_000_000_000*int64(finCount))))
+	fund(owner, sdk.NewCoins(sdk.NewInt64Coin("btc-btc", 1_000_000_000*int64(depositLots))))
+	if disjoint {
+		fund(arb, sdk.NewCoins(sdk.NewInt64Coin("eth-eth", 10_000_000_000)))
+		fund(owner, sdk.NewCoins(sdk.NewInt64Coin("eth-eth", 1_000_000_000)))
+	}
 	require.NoError(t, app.BankKeeper.MintCoins(parent, thortypes.ModuleName, sdk.NewCoins(sdk.NewInt64Coin("rune", 1_000_000_000_000))))
 	require.NoError(t, app.BankKeeper.SendCoinsFromModuleToModule(parent, thortypes.ModuleName, thorchain.AsgardName, sdk.NewCoins(sdk.NewInt64Coin("rune", 1_000_000_000_000))))
 	pool := thorchain.NewPool()
@@ -105,10 +128,25 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 	pool.LPUnits = cosmos.NewUint(100_000_000_000)
 	require.NoError(t, app.ThorchainKeeper.SetPool(parent, pool))
 	secured := thortypes.NewSecuredAsset(common.BTCAsset.GetSecuredAsset())
-	secured.Depth = cosmos.NewUint(uint64(10_000_000_000 + 1_000_000_000*int64(finCount)))
+	secured.Depth = cosmos.NewUint(uint64(10_000_000_000 + 1_000_000_000*int64(depositLots)))
 	app.ThorchainKeeper.SetSecuredAsset(parent, secured)
-	for _, market := range fins {
-		_, err = permission.Execute(parent, market, owner, []byte(`{"order":[[["base",{"fixed":"1"},"1000000000"]],null]}`), sdk.NewCoins(sdk.NewInt64Coin("btc-btc", 1_000_000_000)))
+	if disjoint {
+		ethPool := pool
+		ethPool.Asset = common.ETHAsset
+		ethPool.BalanceAsset = cosmos.NewUint(200_000_000_000)
+		ethPool.BalanceRune = cosmos.NewUint(400_000_000_000)
+		ethPool.LPUnits = cosmos.NewUint(200_000_000_000)
+		require.NoError(t, app.ThorchainKeeper.SetPool(parent, ethPool))
+		ethSecured := thortypes.NewSecuredAsset(common.ETHAsset.GetSecuredAsset())
+		ethSecured.Depth = cosmos.NewUint(11_000_000_000)
+		app.ThorchainKeeper.SetSecuredAsset(parent, ethSecured)
+	}
+	for index, market := range fins {
+		orderDenom := "btc-btc"
+		if disjoint && index == 1 {
+			orderDenom = "eth-eth"
+		}
+		_, err = permission.Execute(parent, market, owner, []byte(`{"order":[[["base",{"fixed":"1"},"1000000000"]],null]}`), sdk.NewCoins(sdk.NewInt64Coin(orderDenom, 1_000_000_000)))
 		require.NoError(t, err)
 	}
 	require.NoError(t, app.BankKeeper.MintCoins(parent, thortypes.ModuleName, sdk.NewCoins(sdk.NewInt64Coin("rune", 100_000_000_000))))
@@ -117,9 +155,17 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 	require.NoError(t, mgr.LoadManagerIfNecessary(parent))
 	if queueCount > 0 {
 		queuedOwner := rujiraSimulationAddress("queued-owner")
-		fund(queuedOwner, sdk.NewCoins(sdk.NewInt64Coin("rune", 5_000_000*int64(queueCount))))
+		queueAmount := int64(5_000_000)
+		if name == "priority-after-budget" || name == "prior-after-budget" {
+			queueAmount = 50_000_000_000
+		}
+		memoLimit := "0"
+		if name == "failing-tail" {
+			memoLimit = "1000000000000000000"
+		}
+		fund(queuedOwner, sdk.NewCoins(sdk.NewInt64Coin("rune", queueAmount*int64(queueCount))))
 		for i := 0; i < queueCount; i++ {
-			deposit := thortypes.NewMsgDeposit(common.Coins{common.NewCoin(common.RuneAsset(), cosmos.NewUint(5_000_000))}, "=:BTC-BTC:"+queuedOwner.String()+":0/1/1", queuedOwner)
+			deposit := thortypes.NewMsgDeposit(common.Coins{common.NewCoin(common.RuneAsset(), cosmos.NewUint(uint64(queueAmount)))}, "=:BTC-BTC:"+queuedOwner.String()+":"+memoLimit+"/1/1", queuedOwner)
 			deposit.Salt = []byte(fmt.Sprintf("queue-%d", i))
 			_, err := thorchain.NewDepositHandler(mgr).Run(parent, deposit)
 			require.NoError(t, err)
@@ -151,7 +197,8 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 	quote, err := app.WasmKeeper.QuerySmart(quoteCtx, arb, quoteMsg)
 	require.NoError(t, err)
 	t.Logf("actual quote present: %t", string(quote) != "null")
-	if queueCount < minimum && !legacy {
+	expectQuote := !legacy && (queueCount < minimum || (prefixMode && name != "priority-after-budget"))
+	if expectQuote {
 		require.NotEqual(t, "null", string(quote), "supported native state must produce an actual lot")
 	} else {
 		require.Equal(t, "null", string(quote), "insufficient queue budget must fail closed")
@@ -162,6 +209,43 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 		schedules[i] = SimulationCall{Contract: market.String(), Msg: json.RawMessage(`{"arb":{}}`)}
 	}
 	request := SimulationRequest{Overrides: []string{arb.String() + ":" + arbPath, fin.String() + ":" + finPath}, Schedules: schedules, Balances: []string{arb.String(), fin.String(), fees.String()}, AfterQueries: []SimulationCall{{Contract: arb.String(), Msg: json.RawMessage(`{"status":{}}`)}}}
+	if lifecycle {
+		second := SimulationRequest{Overrides: request.Overrides, Executions: []SimulationCall{{Contract: fin.String(), Sender: owner.String(), Msg: json.RawMessage(`{"order":[[["base",{"fixed":"0.9"},"1000000000"]],null]}`), Funds: sdk.NewCoins(sdk.NewInt64Coin("btc-btc", 1_000_000_000))}, {Contract: fin.String(), Sender: owner.String(), Msg: json.RawMessage(`{"arb":{}}`)}}, Balances: request.Balances, AfterQueries: request.AfterQueries}
+		third := SimulationRequest{Overrides: request.Overrides, Balances: request.Balances, AfterQueries: request.AfterQueries}
+		sequence, err := app.SimulateSequenceOnContext(parent, []SimulationRequest{request, second, third})
+		require.NoError(t, err)
+		require.Len(t, sequence, 3)
+		require.EqualValues(t, 101, sequence[0].ExecutionHeight)
+		require.EqualValues(t, 102, sequence[1].ExecutionHeight)
+		require.EqualValues(t, 103, sequence[2].ExecutionHeight)
+		require.Len(t, sequence[0].Scheduled, 1)
+		require.Empty(t, sequence[0].Scheduled[0].Error)
+		require.Len(t, sequence[1].Scheduled, 1)
+		require.Empty(t, sequence[1].Scheduled[0].Error)
+		require.Empty(t, sequence[2].Scheduled)
+		filled := sequence[1]
+		for _, step := range sequence {
+			require.Empty(t, step.QueueAfter)
+		}
+		require.True(t, filled.Balances[arb.String()].AmountOf("rune").GT(sequence[0].Balances[arb.String()].AmountOf("rune")), "fresh next-height hedge must fill after prior bank maturity reconciliation")
+		var status struct {
+			Height  uint64   `json:"height"`
+			Pending uint32   `json:"pending_hedges"`
+			Claimed []string `json:"claimed_pools"`
+		}
+		require.NoError(t, json.Unmarshal(filled.QueryResults[0], &status))
+		require.EqualValues(t, filled.ExecutionHeight, status.Height)
+		require.EqualValues(t, 1, status.Pending, "old hedges clear before the fresh hedge is retained")
+		require.Equal(t, []string{"BTC.BTC"}, status.Claimed)
+		require.Equal(t, before, simulationStateDigest(app, parent))
+		if output := os.Getenv("RUJIRA_SIM_RESULT"); output != "" {
+			encoded, err := json.MarshalIndent(sequence, "", "  ")
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(output+".lifecycle.json", append(encoded, '\n'), 0600))
+		}
+		t.Logf("actual multiheight lifecycle passed: heights101/102/103, jobs %d/%d/%d, finalbalances%s", len(sequence[0].Scheduled), len(sequence[1].Scheduled), len(sequence[2].Scheduled), filled.Balances)
+		return
+	}
 	repeats := 1
 	if value := os.Getenv("RUJIRA_SIM_REPEATS"); value != "" {
 		repeats, err = strconv.Atoi(value)
@@ -170,13 +254,26 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 	}
 	app.simulationCacheDir = t.TempDir()
 	results := make([]*SimulationResult, 0, repeats)
+	defer func() {
+		if output := os.Getenv("RUJIRA_SIM_RESULT"); output != "" {
+			encoded, err := json.MarshalIndent(results, "", "  ")
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(output+"."+name+".json", append(encoded, '\n'), 0600))
+		}
+	}()
 	for i := 0; i < repeats; i++ {
 		result, err := app.SimulateOnContext(parent, true, request)
 		require.NoError(t, err)
+		results = append(results, result)
 		t.Logf("actual WASM %s run%d: gas=%d scheduled=%d native=%d execution_ns=%d jobs=%+v balances=%s", name, i, result.GasUsed, result.ScheduledGasUsed, result.NativeGasUsed, result.ExecutionNanos, result.Scheduled, result.Balances)
 		require.Len(t, result.QueueBefore, queueCount)
 		require.Len(t, result.Scheduled, finCount)
-		require.Empty(t, result.QueueAfter)
+		if !prefixMode {
+			require.Empty(t, result.QueueAfter)
+		}
+		for _, remaining := range result.QueueAfter {
+			require.NotEqual(t, arb.String(), remaining.Tx.FromAddress.String(), "every accepted owned hedge must complete in the actual native queue")
+		}
 		executed := 0
 		for _, event := range result.Events {
 			for _, attribute := range event.Attributes {
@@ -186,7 +283,11 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 			}
 		}
 		if executed > 0 {
-			require.Equal(t, 1, executed, "shared pool permits exactly one arb across the FIN roster")
+			expectedExecuted := 1
+			if disjoint && name != "prior-after-budget" && (prefixMode || queueCount == 0) {
+				expectedExecuted = 2
+			}
+			require.Equal(t, expectedExecuted, executed, "disjoint lots must preserve every earlier owned hedge; shared routes execute once")
 			for _, job := range result.Scheduled {
 				require.Empty(t, job.Error)
 			}
@@ -197,19 +298,17 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 			require.Equal(t, app.BankKeeper.GetAllBalances(parent, arb), result.Balances[arb.String()], "unexecuted/rejected arb cannot change provider funds")
 			require.True(t, result.Balances[fees.String()].Empty())
 		}
-		if queueCount == 0 {
-			require.Equal(t, 1, executed)
+		if queueCount == 0 || (prefixMode && expectQuote) {
+			expectedExecuted := 1
+			if disjoint && name != "prior-after-budget" && (prefixMode || queueCount == 0) {
+				expectedExecuted = 2
+			}
+			require.Equal(t, expectedExecuted, executed)
 		}
-		if queueCount >= minimum || legacy {
+		if !expectQuote {
 			require.Zero(t, executed)
 		}
 		require.Equal(t, before, simulationStateDigest(app, parent))
-		results = append(results, result)
-	}
-	if output := os.Getenv("RUJIRA_SIM_RESULT"); output != "" {
-		encoded, err := json.MarshalIndent(results, "", "  ")
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(output+"."+name+".json", append(encoded, '\n'), 0600))
 	}
 }
 

@@ -65,6 +65,7 @@ type SimulationRequest struct {
 	Balances        []string              `json:"balances,omitempty"`
 }
 type SimulationResult struct {
+	WasmCalls          []wasmkeeper.SimulationCallTrace     `json:"wasm_calls,omitempty"`
 	PreparationGasUsed uint64                               `json:"preparation_gas_used"`
 	PreparationEvents  sdk.Events                           `json:"preparation_events,omitempty"`
 	Preparations       []SimulationPreparationResult        `json:"preparations,omitempty"`
@@ -393,6 +394,7 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 		}
 		result.Balances[address] = app.BankKeeper.GetAllBalances(ctx, parsed)
 	}
+	result.WasmCalls = app.WasmKeeper.SimulationTrace(ctx)
 	result.Diagnostics = diagnostics.String()
 	result.Events = ctx.EventManager().Events()
 	if retainInParentCache {

@@ -27,6 +27,14 @@ type SimulationPolicyChange struct {
 	OriginalValue int64 `json:"original_value"`
 }
 
+// SimulationUpload stores code with the actual native authorization checks.
+// References select genuine newly stored CodeInfo; they never replace metadata.
+type SimulationUpload struct {
+	Ref      string `json:"ref"`
+	Uploader string `json:"uploader"`
+	WasmPath string `json:"wasm_path"`
+}
+
 // SimulationInstantiation uses real upload and Instantiate2 keeper paths.
 // Uploaded bytes and every resulting account/code/storage write are discarded.
 type SimulationInstantiation struct {
@@ -184,42 +192,77 @@ func (app *THORChainApp) prepareSimulationInstances(ctx sdk.Context, manager tho
 	}
 	aliases := map[string]string{}
 	uploads := map[string][]byte{}
-	// Read each upload once before executing any preparation. Repeated paths use
-	// identical immutable bytes even if a later contract changes local files.
-	for _, instance := range request.Instantiations {
-		if (instance.CodeID == 0) == (instance.WasmPath == "") {
-			return request, fmt.Errorf("instantiate %s: choose exactly one code_id or wasm_path", instance.Ref)
+	// Read every local file before preparation, preserving immutable bytes across
+	// uploads and instantiations that reference the same path.
+	readCode := func(path string) error {
+		if !filepath.IsAbs(path) {
+			return fmt.Errorf("wasm_path must be absolute")
 		}
-		if instance.WasmPath == "" {
-			continue
-		}
-		if !filepath.IsAbs(instance.WasmPath) {
-			return request, fmt.Errorf("wasm_path must be absolute")
-		}
-		if _, exists := uploads[instance.WasmPath]; exists {
-			continue
+		if _, exists := uploads[path]; exists {
+			return nil
 		}
 		if len(uploads)+len(result.Overrides) >= 16 {
-			return request, fmt.Errorf("at most 16 local code files per request")
+			return fmt.Errorf("at most 16 local code files per request")
 		}
-		file, err := os.Open(instance.WasmPath)
+		file, err := os.Open(path)
 		if err != nil {
-			return request, err
+			return err
 		}
 		code, readErr := io.ReadAll(io.LimitReader(file, int64(wasmtypes.MaxWasmSize)+1))
 		closeErr := file.Close()
 		if readErr != nil {
-			return request, readErr
+			return readErr
 		}
 		if closeErr != nil {
-			return request, closeErr
+			return closeErr
 		}
 		if len(code) > wasmtypes.MaxWasmSize {
-			return request, fmt.Errorf("upload exceeds maximum WASM size")
+			return fmt.Errorf("upload exceeds maximum WASM size")
 		}
-		uploads[instance.WasmPath] = code
+		uploads[path] = code
+		return nil
+	}
+	for _, upload := range request.Uploads {
+		if err := readCode(upload.WasmPath); err != nil {
+			return request, err
+		}
+	}
+	for _, instance := range request.Instantiations {
+		if (instance.CodeID == 0) == (instance.WasmPath == "") {
+			return request, fmt.Errorf("instantiate %s: choose exactly one code_id or wasm_path", instance.Ref)
+		}
+		if instance.WasmPath != "" {
+			if err := readCode(instance.WasmPath); err != nil {
+				return request, err
+			}
+		}
 	}
 	permission := manager.WasmManager()
+	codeRefs := map[string]uint64{}
+	for index, upload := range request.Uploads {
+		if upload.Ref == "" || strings.ContainsAny(upload.Ref, "$:/ \t\r\n") {
+			return request, fmt.Errorf("upload ref must be a nonempty simple name")
+		}
+		if _, exists := codeRefs[upload.Ref]; exists {
+			return request, fmt.Errorf("duplicate upload ref %s", upload.Ref)
+		}
+		uploader, err := sdk.AccAddressFromBech32(upload.Uploader)
+		if err != nil {
+			return request, err
+		}
+		store := wasmtypes.MsgStoreCode{Sender: upload.Uploader, WASMByteCode: uploads[upload.WasmPath]}
+		if err = store.ValidateBasic(); err != nil {
+			return request, err
+		}
+		before := ctx.GasMeter().GasConsumed()
+		codeID, checksum, err := permission.StoreCode(wasmtypes.WithTXCounter(ctx, uint32(index)), uploader, store.WASMByteCode)
+		if err != nil {
+			return request, fmt.Errorf("store_code %s: %w", upload.Ref, err)
+		}
+		codeRefs[upload.Ref] = codeID
+		result.Preparations = append(result.Preparations, SimulationPreparationResult{Kind: "store_code", Ref: upload.Ref, From: upload.Uploader, CodeID: codeID, Path: upload.WasmPath, Checksum: hex.EncodeToString(checksum), GasUsed: ctx.GasMeter().GasConsumed() - before})
+	}
+	result.CodeRefs = codeRefs
 	for index, instance := range request.Instantiations {
 		if instance.Ref == "" || strings.ContainsAny(instance.Ref, "$:/ ") {
 			return request, fmt.Errorf("instantiate ref must be a nonempty simple name")
@@ -247,7 +290,7 @@ func (app *THORChainApp) prepareSimulationInstances(ctx sdk.Context, manager tho
 				return request, err
 			}
 		}
-		prepCtx := wasmtypes.WithTXCounter(ctx, uint32(index))
+		prepCtx := wasmtypes.WithTXCounter(ctx, uint32(len(request.Uploads)+index))
 		codeID := instance.CodeID
 		if instance.WasmPath != "" {
 			uploaderString := instance.Uploader
@@ -304,7 +347,7 @@ func (app *THORChainApp) prepareSimulationInstances(ctx sdk.Context, manager tho
 		gas := ctx.GasMeter().GasConsumed()
 		// The actual native send handler checks coin validity, module restrictions,
 		// chain halt and source balances. It cannot mint or forgive any debt.
-		_, err = thorchain.NewSendHandler(manager).Run(wasmtypes.WithTXCounter(ctx, uint32(len(request.Instantiations)+index)), msg)
+		_, err = thorchain.NewSendHandler(manager).Run(wasmtypes.WithTXCounter(ctx, uint32(len(request.Uploads)+len(request.Instantiations)+index)), msg)
 		if err != nil {
 			return request, fmt.Errorf("transfer %d: %w", index, err)
 		}

@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -32,13 +33,14 @@ type SimulationCall struct {
 	Funds    sdk.Coins       `json:"funds,omitempty"`
 }
 
-// SimulationMigration preserves keeper admin/code permissions while selecting
-// candidate migration bytecode through the request's address-specific override.
+// SimulationMigration preserves native admin/code permissions. CodeRef selects
+// a genuine code upload from this discarded request; overrides remain separate.
 type SimulationMigration struct {
 	Contract      string          `json:"contract"`
 	Admin         string          `json:"admin,omitempty"`
 	CurrentCodeID uint64          `json:"current_code_id,omitempty"`
 	CodeID        uint64          `json:"code_id,omitempty"`
+	CodeRef       string          `json:"code_ref,omitempty"`
 	Msg           json.RawMessage `json:"msg"`
 }
 type SimulationPreparationResult struct {
@@ -66,6 +68,7 @@ type SimulationNativeProbeResult struct {
 	GasUsed  uint64 `json:"gas_used"`
 }
 type SimulationRequest struct {
+	Uploads         []SimulationUpload         `json:"uploads,omitempty"`
 	NativeProbes    []SimulationNativeProbe    `json:"native_probes,omitempty"`
 	PolicyOverrides []SimulationPolicyOverride `json:"policy_overrides,omitempty"`
 	Instantiations  []SimulationInstantiation  `json:"instantiations,omitempty"`
@@ -85,6 +88,7 @@ type SimulationRequest struct {
 	Balances        []string                   `json:"balances,omitempty"`
 }
 type SimulationResult struct {
+	CodeRefs           map[string]uint64                       `json:"code_refs,omitempty"`
 	NativeProbeResults []SimulationNativeProbeResult           `json:"native_probe_results,omitempty"`
 	NativeQueries      []wasmkeeper.SimulationNativeQueryTrace `json:"native_queries,omitempty"`
 	PolicyOverrides    []SimulationPolicyChange                `json:"policy_overrides,omitempty"`
@@ -228,7 +232,7 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 			specs = append(specs, call.Contract)
 		}
 	}
-	if len(request.Migrations)+len(request.Sudos)+len(request.Instantiations)+len(request.Transfers)+len(request.PolicyOverrides) > 64 {
+	if len(request.Uploads)+len(request.Migrations)+len(request.Sudos)+len(request.Instantiations)+len(request.Transfers)+len(request.PolicyOverrides) > 64 {
 		return nil, fmt.Errorf("at most 64 preparation actions per request")
 	}
 	for _, migration := range request.Migrations {
@@ -305,6 +309,16 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 			return nil, err
 		}
 		codeID := migration.CodeID
+		if migration.CodeRef != "" {
+			if codeID != 0 {
+				return nil, fmt.Errorf("migration %d: choose code_id or code_ref", index)
+			}
+			var found bool
+			codeID, found = result.CodeRefs[migration.CodeRef]
+			if !found {
+				return nil, fmt.Errorf("migration %d: unknown code_ref %s", index, migration.CodeRef)
+			}
+		}
 		if codeID == 0 {
 			codeID = info.CodeID
 		}
@@ -313,7 +327,8 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 		if err != nil {
 			return nil, fmt.Errorf("migration %d (%s): %w", index, address, err)
 		}
-		result.Preparations = append(result.Preparations, SimulationPreparationResult{Kind: "migrate", Contract: address.String(), Admin: admin, CurrentCodeID: info.CodeID, CodeID: codeID, GasUsed: ctx.GasMeter().GasConsumed() - gasBefore, Data: data})
+		codeInfo := app.WasmKeeper.GetCodeInfo(ctx, codeID)
+		result.Preparations = append(result.Preparations, SimulationPreparationResult{Kind: "migrate", Ref: migration.CodeRef, Contract: address.String(), Admin: admin, CurrentCodeID: info.CodeID, CodeID: codeID, Checksum: hex.EncodeToString(codeInfo.CodeHash), GasUsed: ctx.GasMeter().GasConsumed() - gasBefore, Data: data})
 	}
 	for index, sudo := range request.Sudos {
 		if sudo.Sender != "" || len(sudo.Funds) != 0 {

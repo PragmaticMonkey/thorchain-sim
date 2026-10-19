@@ -115,7 +115,7 @@ func (app *THORChainApp) simulationQuery(req *abci.RequestQuery) (result *Simula
 func (app *THORChainApp) SimulateOnContext(parent sdk.Context, endBlock bool, request SimulationRequest) (*SimulationResult, error) {
 	prepareStart := time.Now()
 	ctx, _ := parent.CacheContext()
-	var diagnostics bytes.Buffer
+	diagnostics := simulationLog{remaining: 256 << 10}
 	ctx = ctx.WithEventManager(sdk.NewEventManager()).WithLogger(log.NewLogger(&diagnostics)).WithIsCheckTx(false).WithExecMode(sdk.ExecModeFinalize)
 	snapshotHeight := ctx.BlockHeight()
 	if endBlock {
@@ -270,6 +270,23 @@ func (app *THORChainApp) SimulateOnContext(parent sdk.Context, endBlock bool, re
 	result.Events = ctx.EventManager().Events()
 	return result, nil
 }
+
+// Discard excess diagnostics without changing the handlers' logging behavior.
+type simulationLog struct {
+	bytes.Buffer
+	remaining int
+}
+
+func (b *simulationLog) Write(data []byte) (int, error) {
+	length := len(data)
+	if len(data) > b.remaining {
+		data = data[:b.remaining]
+	}
+	_, _ = b.Buffer.Write(data)
+	b.remaining -= len(data)
+	return length, nil
+}
+
 func simulationAddress(spec string) (sdk.AccAddress, error) {
 	address, _, err := wasmkeeper.ParseSimulationContract(spec)
 	if err != nil {

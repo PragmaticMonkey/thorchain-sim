@@ -1,0 +1,33 @@
+[mining]
+miner_address = "tmGn7qKhnpbnwZPsaPt9XXAQz1Q3HAUCrwh"
+
+[network]
+network = "Regtest"
+initial_testnet_peers = []
+initial_mainnet_peers = []
+
+[network.testnet_parameters.activation_heights]
+NU5 = 1
+NU6 = 1
+"NU6.1" = 1
+"NU6.2" = 1
+"NU6.3" = 1
+
+[network.testnet_parameters.post_nu6_funding_streams.height_range]
+start = 1
+end = 10000
+
+[[network.testnet_parameters.post_nu6_funding_streams.recipients]]
+receiver = "Deferred"
+numerator = 12
+
+[[network.testnet_parameters.lockbox_disbursements]]
+address = "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8"
+amount = 75000000
+
+[state]
+ephemeral = true
+
+[rpc]
+listen_addr = "0.0.0.0:18232"
+enable_cookie_auth = false

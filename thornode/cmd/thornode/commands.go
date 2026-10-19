@@ -147,6 +147,7 @@ func initRootCmd(
 		server.StatusCommand(),
 		genesisCommand(txConfig, basicManager),
 		queryCommand(),
+		simulationCommand(),
 		txCommand(),
 		cli.GetUtilCmd(),
 		compactCommand(),
@@ -155,6 +156,8 @@ func initRootCmd(
 }
 
 func addModuleInitFlags(startCmd *cobra.Command) {
+	startCmd.Flags().Bool("sim-enable", false, "Enable local disposable WASM and EndBlock simulation queries")
+	startCmd.Flags().String("sim-cache-dir", "", "Separate simulation WASM cache directory (temporary by default)")
 	startCmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
 		serverCtx := server.GetServerContextFromCmd(cmd)
 

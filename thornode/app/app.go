@@ -181,7 +181,10 @@ type THORChainApp struct {
 
 	// restQueryViaGRPC routes REST (grpc-gateway) queries through the in-process
 	// gRPC server instead of the comet ABCI query path (app.toml api.query-via-grpc)
-	restQueryViaGRPC bool
+	restQueryViaGRPC   bool
+	simulationEnabled  bool
+	simulationCacheDir string
+	simulationMu       sync.Mutex
 }
 
 // NewChainApp returns a reference to an initialized ChainApp.
@@ -280,6 +283,8 @@ func NewChainApp(
 		tkeys:             tkeys,
 		msgServiceRouter:  NewMsgServiceRouter(bApp.MsgServiceRouter()),
 	}
+	app.simulationEnabled = cast.ToBool(appOpts.Get("sim-enable"))
+	app.simulationCacheDir = cast.ToString(appOpts.Get("sim-cache-dir"))
 	app.SetInterfaceRegistry(interfaceRegistry)
 
 	app.ParamsKeeper = initParamsKeeper(

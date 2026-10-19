@@ -23,122 +23,122 @@ func NewMsgServerImpl(mgr Manager) types.MsgServer {
 }
 
 func (ms msgServer) Ban(goCtx context.Context, msg *types.MsgBan) (*types.MsgEmpty, error) {
-	handler := NewBanHandler(ms.mgr)
+	handler := NewBanHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) Deposit(goCtx context.Context, msg *types.MsgDeposit) (*types.MsgEmpty, error) {
-	handler := NewDepositHandler(ms.mgr)
+	handler := NewDepositHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) ErrataTx(goCtx context.Context, msg *types.MsgErrataTx) (*types.MsgEmpty, error) {
-	handler := NewErrataTxHandler(ms.mgr)
+	handler := NewErrataTxHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) ErrataTxQuorum(goCtx context.Context, msg *types.MsgErrataTxQuorum) (*types.MsgEmpty, error) {
-	handler := NewErrataTxQuorumHandler(ms.mgr)
+	handler := NewErrataTxQuorumHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) Mimir(goCtx context.Context, msg *types.MsgMimir) (*types.MsgEmpty, error) {
-	handler := NewMimirHandler(ms.mgr)
+	handler := NewMimirHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) NetworkFee(goCtx context.Context, msg *types.MsgNetworkFee) (*types.MsgEmpty, error) {
-	handler := NewNetworkFeeHandler(ms.mgr)
+	handler := NewNetworkFeeHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) NetworkFeeQuorum(goCtx context.Context, msg *types.MsgNetworkFeeQuorum) (*types.MsgEmpty, error) {
-	handler := NewNetworkFeeQuorumHandler(ms.mgr)
+	handler := NewNetworkFeeQuorumHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) NodePauseChain(goCtx context.Context, msg *types.MsgNodePauseChain) (*types.MsgEmpty, error) {
-	handler := NewNodePauseChainHandler(ms.mgr)
+	handler := NewNodePauseChainHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) ObservedTxIn(goCtx context.Context, msg *types.MsgObservedTxIn) (*types.MsgEmpty, error) {
-	handler := NewObservedTxInHandler(ms.mgr)
+	handler := NewObservedTxInHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) ObservedTxOut(goCtx context.Context, msg *types.MsgObservedTxOut) (*types.MsgEmpty, error) {
-	handler := NewObservedTxOutHandler(ms.mgr)
+	handler := NewObservedTxOutHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) ObservedTxQuorum(goCtx context.Context, msg *types.MsgObservedTxQuorum) (*types.MsgEmpty, error) {
-	handler := NewObservedTxQuorumHandler(ms.mgr)
+	handler := NewObservedTxQuorumHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) PriceFeedQuorumBatch(goCtx context.Context, msg *types.MsgPriceFeedQuorumBatch) (*types.MsgEmpty, error) {
-	handler := NewPriceFeedQuorumBatchHandler(ms.mgr)
+	handler := NewPriceFeedQuorumBatchHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) ThorSend(goCtx context.Context, msg *types.MsgSend) (*types.MsgEmpty, error) {
-	handler := NewSendHandler(ms.mgr)
+	handler := NewSendHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) SetIPAddress(goCtx context.Context, msg *types.MsgSetIPAddress) (*types.MsgEmpty, error) {
-	handler := NewIPAddressHandler(ms.mgr)
+	handler := NewIPAddressHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) SetNodeKeys(goCtx context.Context, msg *types.MsgSetNodeKeys) (*types.MsgEmpty, error) {
-	handler := NewSetNodeKeysHandler(ms.mgr)
+	handler := NewSetNodeKeysHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) Solvency(goCtx context.Context, msg *types.MsgSolvency) (*types.MsgEmpty, error) {
-	handler := NewSolvencyHandler(ms.mgr)
+	handler := NewSolvencyHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) SolNonceAttest(goCtx context.Context, msg *types.MsgSolNonceAttest) (*types.MsgEmpty, error) {
-	handler := NewSolNonceAttestHandler(ms.mgr)
+	handler := NewSolNonceAttestHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) SolvencyQuorum(goCtx context.Context, msg *types.MsgSolvencyQuorum) (*types.MsgEmpty, error) {
-	handler := NewSolvencyQuorumHandler(ms.mgr)
+	handler := NewSolvencyQuorumHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) TssKeysignFail(goCtx context.Context, msg *types.MsgTssKeysignFail) (*types.MsgEmpty, error) {
-	handler := NewTssKeysignHandler(ms.mgr)
+	handler := NewTssKeysignHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) TssPool(goCtx context.Context, msg *types.MsgTssPool) (*types.MsgEmpty, error) {
-	handler := NewTssHandler(ms.mgr)
+	handler := NewTssHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) SetVersion(goCtx context.Context, msg *types.MsgSetVersion) (*types.MsgEmpty, error) {
-	handler := NewVersionHandler(ms.mgr)
+	handler := NewVersionHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) ProposeUpgrade(goCtx context.Context, msg *types.MsgProposeUpgrade) (*types.MsgEmpty, error) {
-	handler := NewProposeUpgradeHandler(ms.mgr)
+	handler := NewProposeUpgradeHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) ApproveUpgrade(goCtx context.Context, msg *types.MsgApproveUpgrade) (*types.MsgEmpty, error) {
-	handler := NewApproveUpgradeHandler(ms.mgr)
+	handler := NewApproveUpgradeHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 
 func (ms msgServer) RejectUpgrade(goCtx context.Context, msg *types.MsgRejectUpgrade) (*types.MsgEmpty, error) {
-	handler := NewRejectUpgradeHandler(ms.mgr)
+	handler := NewRejectUpgradeHandler(ms.manager(goCtx))
 	return externalHandler(goCtx, handler, msg)
 }
 

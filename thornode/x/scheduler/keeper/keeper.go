@@ -64,15 +64,18 @@ func (k Keeper) ExecuteSchedule(ctx sdk.Context) error {
 			sdk.NewAttribute(types.AttributeSender, msg.Sender),
 			sdk.NewAttribute(types.AttributeMsg, string(msg.Msg)),
 		))
+		var executionErr error
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
+					executionErr = fmt.Errorf("scheduled execution panic: %v", r)
 					k.Logger(ctx).Error(
 						"panic in scheduled contract execution",
 						"sender", msg.Sender,
 						"error", fmt.Sprintf("%v", r),
 					)
 				}
+				types.ObserveSimulationExecution(ctx, msg.Sender, msg.Msg, executionErr, execCtx.GasMeter().GasConsumed())
 			}()
 			_, execErr := k.wasmKeeper.Execute(
 				execCtx,
@@ -82,6 +85,7 @@ func (k Keeper) ExecuteSchedule(ctx sdk.Context) error {
 				sdk.Coins{},
 			)
 			if execErr != nil {
+				executionErr = execErr
 				k.Logger(ctx).Error(
 					"failed to execute scheduled contract",
 					"sender", msg.Sender,

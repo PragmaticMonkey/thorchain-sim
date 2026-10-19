@@ -54,6 +54,7 @@ func checkHeightParam(height string) error {
 }
 
 func (s *queryServer) Pool(c context.Context, req *types.QueryPoolRequest) (*types.QueryPoolResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -62,6 +63,7 @@ func (s *queryServer) Pool(c context.Context, req *types.QueryPoolRequest) (*typ
 }
 
 func (s *queryServer) Pools(c context.Context, req *types.QueryPoolsRequest) (*types.QueryPoolsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -70,6 +72,7 @@ func (s *queryServer) Pools(c context.Context, req *types.QueryPoolsRequest) (*t
 }
 
 func (s *queryServer) DerivedPool(c context.Context, req *types.QueryDerivedPoolRequest) (*types.QueryDerivedPoolResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -78,6 +81,7 @@ func (s *queryServer) DerivedPool(c context.Context, req *types.QueryDerivedPool
 }
 
 func (s *queryServer) DerivedPools(c context.Context, req *types.QueryDerivedPoolsRequest) (*types.QueryDerivedPoolsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -86,6 +90,7 @@ func (s *queryServer) DerivedPools(c context.Context, req *types.QueryDerivedPoo
 }
 
 func (s *queryServer) LiquidityProvider(c context.Context, req *types.QueryLiquidityProviderRequest) (*types.QueryLiquidityProviderResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -94,6 +99,7 @@ func (s *queryServer) LiquidityProvider(c context.Context, req *types.QueryLiqui
 }
 
 func (s *queryServer) LiquidityProviders(c context.Context, req *types.QueryLiquidityProvidersRequest) (*types.QueryLiquidityProvidersResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -102,6 +108,7 @@ func (s *queryServer) LiquidityProviders(c context.Context, req *types.QueryLiqu
 }
 
 func (s *queryServer) Saver(c context.Context, req *types.QuerySaverRequest) (*types.QuerySaverResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -110,6 +117,7 @@ func (s *queryServer) Saver(c context.Context, req *types.QuerySaverRequest) (*t
 }
 
 func (s *queryServer) Savers(c context.Context, req *types.QuerySaversRequest) (*types.QuerySaversResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -118,6 +126,7 @@ func (s *queryServer) Savers(c context.Context, req *types.QuerySaversRequest) (
 }
 
 func (s *queryServer) TradeUnit(c context.Context, req *types.QueryTradeUnitRequest) (*types.QueryTradeUnitResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -126,6 +135,7 @@ func (s *queryServer) TradeUnit(c context.Context, req *types.QueryTradeUnitRequ
 }
 
 func (s *queryServer) TradeUnits(c context.Context, req *types.QueryTradeUnitsRequest) (*types.QueryTradeUnitsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -134,6 +144,7 @@ func (s *queryServer) TradeUnits(c context.Context, req *types.QueryTradeUnitsRe
 }
 
 func (s *queryServer) TradeAccount(c context.Context, req *types.QueryTradeAccountRequest) (*types.QueryTradeAccountsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -142,6 +153,7 @@ func (s *queryServer) TradeAccount(c context.Context, req *types.QueryTradeAccou
 }
 
 func (s *queryServer) TradeAccounts(c context.Context, req *types.QueryTradeAccountsRequest) (*types.QueryTradeAccountsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -150,6 +162,7 @@ func (s *queryServer) TradeAccounts(c context.Context, req *types.QueryTradeAcco
 }
 
 func (s *queryServer) SecuredAsset(c context.Context, req *types.QuerySecuredAssetRequest) (*types.QuerySecuredAssetResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -158,6 +171,7 @@ func (s *queryServer) SecuredAsset(c context.Context, req *types.QuerySecuredAss
 }
 
 func (s *queryServer) SecuredAssets(c context.Context, req *types.QuerySecuredAssetsRequest) (*types.QuerySecuredAssetsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -166,6 +180,7 @@ func (s *queryServer) SecuredAssets(c context.Context, req *types.QuerySecuredAs
 }
 
 func (s *queryServer) StableReserve(c context.Context, req *types.QueryStableReserveRequest) (*types.QueryStableReserveResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -174,6 +189,7 @@ func (s *queryServer) StableReserve(c context.Context, req *types.QueryStableRes
 }
 
 func (s *queryServer) StableReserveContributor(c context.Context, req *types.QueryStableReserveContributorRequest) (*types.QueryStableReserveContributorResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -182,6 +198,7 @@ func (s *queryServer) StableReserveContributor(c context.Context, req *types.Que
 }
 
 func (s *queryServer) Node(c context.Context, req *types.QueryNodeRequest) (*types.QueryNodeResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -190,6 +207,7 @@ func (s *queryServer) Node(c context.Context, req *types.QueryNodeRequest) (*typ
 }
 
 func (s *queryServer) Nodes(c context.Context, req *types.QueryNodesRequest) (*types.QueryNodesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -198,6 +216,7 @@ func (s *queryServer) Nodes(c context.Context, req *types.QueryNodesRequest) (*t
 }
 
 func (s *queryServer) PoolSlip(c context.Context, req *types.QueryPoolSlipRequest) (*types.QueryPoolSlipsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -206,6 +225,7 @@ func (s *queryServer) PoolSlip(c context.Context, req *types.QueryPoolSlipReques
 }
 
 func (s *queryServer) PoolSlips(c context.Context, req *types.QueryPoolSlipsRequest) (*types.QueryPoolSlipsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -214,6 +234,7 @@ func (s *queryServer) PoolSlips(c context.Context, req *types.QueryPoolSlipsRequ
 }
 
 func (s *queryServer) OutboundFee(c context.Context, req *types.QueryOutboundFeeRequest) (*types.QueryOutboundFeesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -222,6 +243,7 @@ func (s *queryServer) OutboundFee(c context.Context, req *types.QueryOutboundFee
 }
 
 func (s *queryServer) OutboundFees(c context.Context, req *types.QueryOutboundFeesRequest) (*types.QueryOutboundFeesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -230,6 +252,7 @@ func (s *queryServer) OutboundFees(c context.Context, req *types.QueryOutboundFe
 }
 
 func (s *queryServer) StreamingSwap(c context.Context, req *types.QueryStreamingSwapRequest) (*types.QueryStreamingSwapResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -238,6 +261,7 @@ func (s *queryServer) StreamingSwap(c context.Context, req *types.QueryStreaming
 }
 
 func (s *queryServer) StreamingSwaps(c context.Context, req *types.QueryStreamingSwapsRequest) (*types.QueryStreamingSwapsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -246,6 +270,7 @@ func (s *queryServer) StreamingSwaps(c context.Context, req *types.QueryStreamin
 }
 
 func (s *queryServer) Ban(c context.Context, req *types.QueryBanRequest) (*types.BanVoter, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -254,6 +279,7 @@ func (s *queryServer) Ban(c context.Context, req *types.QueryBanRequest) (*types
 }
 
 func (s *queryServer) Ragnarok(c context.Context, req *types.QueryRagnarokRequest) (*types.QueryRagnarokResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -262,6 +288,7 @@ func (s *queryServer) Ragnarok(c context.Context, req *types.QueryRagnarokReques
 }
 
 func (s *queryServer) RunePool(c context.Context, req *types.QueryRunePoolRequest) (*types.QueryRunePoolResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -270,6 +297,7 @@ func (s *queryServer) RunePool(c context.Context, req *types.QueryRunePoolReques
 }
 
 func (s *queryServer) RuneProvider(c context.Context, req *types.QueryRuneProviderRequest) (*types.QueryRuneProviderResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -278,6 +306,7 @@ func (s *queryServer) RuneProvider(c context.Context, req *types.QueryRuneProvid
 }
 
 func (s *queryServer) RuneProviders(c context.Context, req *types.QueryRuneProvidersRequest) (*types.QueryRuneProvidersResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -286,6 +315,7 @@ func (s *queryServer) RuneProviders(c context.Context, req *types.QueryRuneProvi
 }
 
 func (s *queryServer) MimirValues(c context.Context, req *types.QueryMimirValuesRequest) (*types.QueryMimirValuesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -294,6 +324,7 @@ func (s *queryServer) MimirValues(c context.Context, req *types.QueryMimirValues
 }
 
 func (s *queryServer) MimirWithKey(c context.Context, req *types.QueryMimirWithKeyRequest) (*types.QueryMimirWithKeyResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -302,6 +333,7 @@ func (s *queryServer) MimirWithKey(c context.Context, req *types.QueryMimirWithK
 }
 
 func (s *queryServer) MimirAdminValues(c context.Context, req *types.QueryMimirAdminValuesRequest) (*types.QueryMimirAdminValuesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -310,6 +342,7 @@ func (s *queryServer) MimirAdminValues(c context.Context, req *types.QueryMimirA
 }
 
 func (s *queryServer) MimirNodesAllValues(c context.Context, req *types.QueryMimirNodesAllValuesRequest) (*types.QueryMimirNodesAllValuesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -318,6 +351,7 @@ func (s *queryServer) MimirNodesAllValues(c context.Context, req *types.QueryMim
 }
 
 func (s *queryServer) MimirNodesValues(c context.Context, req *types.QueryMimirNodesValuesRequest) (*types.QueryMimirNodesValuesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -326,6 +360,7 @@ func (s *queryServer) MimirNodesValues(c context.Context, req *types.QueryMimirN
 }
 
 func (s *queryServer) MimirNodeValues(c context.Context, req *types.QueryMimirNodeValuesRequest) (*types.QueryMimirNodeValuesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -334,6 +369,7 @@ func (s *queryServer) MimirNodeValues(c context.Context, req *types.QueryMimirNo
 }
 
 func (s *queryServer) InboundAddresses(c context.Context, req *types.QueryInboundAddressesRequest) (*types.QueryInboundAddressesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -342,6 +378,7 @@ func (s *queryServer) InboundAddresses(c context.Context, req *types.QueryInboun
 }
 
 func (s *queryServer) Version(c context.Context, req *types.QueryVersionRequest) (*types.QueryVersionResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -350,6 +387,7 @@ func (s *queryServer) Version(c context.Context, req *types.QueryVersionRequest)
 }
 
 func (s *queryServer) Thorname(c context.Context, req *types.QueryThornameRequest) (*types.QueryThornameResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -358,6 +396,7 @@ func (s *queryServer) Thorname(c context.Context, req *types.QueryThornameReques
 }
 
 func (s *queryServer) Invariant(c context.Context, req *types.QueryInvariantRequest) (*types.QueryInvariantResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -366,6 +405,7 @@ func (s *queryServer) Invariant(c context.Context, req *types.QueryInvariantRequ
 }
 
 func (s *queryServer) Invariants(c context.Context, req *types.QueryInvariantsRequest) (*types.QueryInvariantsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -374,6 +414,7 @@ func (s *queryServer) Invariants(c context.Context, req *types.QueryInvariantsRe
 }
 
 func (s *queryServer) Network(c context.Context, req *types.QueryNetworkRequest) (*types.QueryNetworkResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -382,6 +423,7 @@ func (s *queryServer) Network(c context.Context, req *types.QueryNetworkRequest)
 }
 
 func (s *queryServer) BalanceModule(c context.Context, req *types.QueryBalanceModuleRequest) (*types.QueryBalanceModuleResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -390,6 +432,7 @@ func (s *queryServer) BalanceModule(c context.Context, req *types.QueryBalanceMo
 }
 
 func (s *queryServer) QuoteSwap(c context.Context, req *types.QueryQuoteSwapRequest) (*types.QueryQuoteSwapResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -398,11 +441,13 @@ func (s *queryServer) QuoteSwap(c context.Context, req *types.QueryQuoteSwapRequ
 }
 
 func (s *queryServer) QuoteLimit(c context.Context, req *types.QueryQuoteLimitRequest) (*types.QueryQuoteLimitResponse, error) {
+	s = s.simulationServer(c)
 	ctx := s.unwrapSdkContext(c)
 	return s.queryQuoteLimit(ctx, req)
 }
 
 func (s *queryServer) ConstantValues(c context.Context, req *types.QueryConstantValuesRequest) (*types.QueryConstantValuesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -411,6 +456,7 @@ func (s *queryServer) ConstantValues(c context.Context, req *types.QueryConstant
 }
 
 func (s *queryServer) SwapQueue(c context.Context, req *types.QuerySwapQueueRequest) (*types.QuerySwapQueueResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -419,6 +465,7 @@ func (s *queryServer) SwapQueue(c context.Context, req *types.QuerySwapQueueRequ
 }
 
 func (s *queryServer) SwapQueuePaginated(c context.Context, req *types.QuerySwapQueuePaginatedRequest) (*types.QuerySwapQueuePaginatedResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -427,6 +474,7 @@ func (s *queryServer) SwapQueuePaginated(c context.Context, req *types.QuerySwap
 }
 
 func (s *queryServer) SwapDetails(c context.Context, req *types.QuerySwapDetailsRequest) (*types.QuerySwapDetailsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -435,6 +483,7 @@ func (s *queryServer) SwapDetails(c context.Context, req *types.QuerySwapDetails
 }
 
 func (s *queryServer) LimitSwaps(c context.Context, req *types.QueryLimitSwapsRequest) (*types.QueryLimitSwapsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -443,6 +492,7 @@ func (s *queryServer) LimitSwaps(c context.Context, req *types.QueryLimitSwapsRe
 }
 
 func (s *queryServer) LimitSwapsSummary(c context.Context, req *types.QueryLimitSwapsSummaryRequest) (*types.QueryLimitSwapsSummaryResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -451,6 +501,7 @@ func (s *queryServer) LimitSwapsSummary(c context.Context, req *types.QueryLimit
 }
 
 func (s *queryServer) LastBlocks(c context.Context, req *types.QueryLastBlocksRequest) (*types.QueryLastBlocksResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -459,6 +510,7 @@ func (s *queryServer) LastBlocks(c context.Context, req *types.QueryLastBlocksRe
 }
 
 func (s *queryServer) ChainsLastBlock(c context.Context, req *types.QueryChainsLastBlockRequest) (*types.QueryLastBlocksResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -467,6 +519,7 @@ func (s *queryServer) ChainsLastBlock(c context.Context, req *types.QueryChainsL
 }
 
 func (s *queryServer) Vault(c context.Context, req *types.QueryVaultRequest) (*types.QueryVaultResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -477,6 +530,7 @@ func (s *queryServer) Vault(c context.Context, req *types.QueryVaultRequest) (*t
 // KeysignParty returns the signer eligibility policy for a vault at the
 // requested THORChain signing height.
 func (s *queryServer) KeysignParty(c context.Context, req *types.QueryKeysignPartyRequest) (*types.QueryKeysignPartyResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.SigningHeight); err != nil {
 		return nil, err
 	}
@@ -485,6 +539,7 @@ func (s *queryServer) KeysignParty(c context.Context, req *types.QueryKeysignPar
 }
 
 func (s *queryServer) XMRSpentOutputRefs(c context.Context, req *types.QueryXMRSpentOutputRefsRequest) (*types.QueryXMRSpentOutputRefsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -493,6 +548,7 @@ func (s *queryServer) XMRSpentOutputRefs(c context.Context, req *types.QueryXMRS
 }
 
 func (s *queryServer) SolVaultNonce(c context.Context, req *types.QuerySolVaultNonceRequest) (*types.QuerySolVaultNonceResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -501,6 +557,7 @@ func (s *queryServer) SolVaultNonce(c context.Context, req *types.QuerySolVaultN
 }
 
 func (s *queryServer) AsgardVaults(c context.Context, req *types.QueryAsgardVaultsRequest) (*types.QueryAsgardVaultsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -509,6 +566,7 @@ func (s *queryServer) AsgardVaults(c context.Context, req *types.QueryAsgardVaul
 }
 
 func (s *queryServer) VaultsPubkeys(c context.Context, req *types.QueryVaultsPubkeysRequest) (*types.QueryVaultsPubkeysResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -517,6 +575,7 @@ func (s *queryServer) VaultsPubkeys(c context.Context, req *types.QueryVaultsPub
 }
 
 func (s *queryServer) VaultSolvency(c context.Context, req *types.QueryVaultSolvencyRequest) (*types.QueryVaultSolvencyResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -525,6 +584,7 @@ func (s *queryServer) VaultSolvency(c context.Context, req *types.QueryVaultSolv
 }
 
 func (s *queryServer) TxStages(c context.Context, req *types.QueryTxStagesRequest) (*types.QueryTxStagesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -533,6 +593,7 @@ func (s *queryServer) TxStages(c context.Context, req *types.QueryTxStagesReques
 }
 
 func (s *queryServer) TxStatus(c context.Context, req *types.QueryTxStatusRequest) (*types.QueryTxStatusResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -541,6 +602,7 @@ func (s *queryServer) TxStatus(c context.Context, req *types.QueryTxStatusReques
 }
 
 func (s *queryServer) TxVoters(c context.Context, req *types.QueryTxVotersRequest) (*types.QueryObservedTxVoter, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -549,6 +611,7 @@ func (s *queryServer) TxVoters(c context.Context, req *types.QueryTxVotersReques
 }
 
 func (s *queryServer) TxVotersOld(c context.Context, req *types.QueryTxVotersRequest) (*types.QueryObservedTxVoter, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -557,6 +620,7 @@ func (s *queryServer) TxVotersOld(c context.Context, req *types.QueryTxVotersReq
 }
 
 func (s *queryServer) Tx(c context.Context, req *types.QueryTxRequest) (*types.QueryTxResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -565,6 +629,7 @@ func (s *queryServer) Tx(c context.Context, req *types.QueryTxRequest) (*types.Q
 }
 
 func (s *queryServer) Clout(c context.Context, req *types.QuerySwapperCloutRequest) (*types.SwapperClout, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -573,6 +638,7 @@ func (s *queryServer) Clout(c context.Context, req *types.QuerySwapperCloutReque
 }
 
 func (s *queryServer) Queue(c context.Context, req *types.QueryQueueRequest) (*types.QueryQueueResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -581,6 +647,7 @@ func (s *queryServer) Queue(c context.Context, req *types.QueryQueueRequest) (*t
 }
 
 func (s *queryServer) ScheduledOutbound(c context.Context, req *types.QueryScheduledOutboundRequest) (*types.QueryOutboundResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -589,6 +656,7 @@ func (s *queryServer) ScheduledOutbound(c context.Context, req *types.QuerySched
 }
 
 func (s *queryServer) PendingOutbound(c context.Context, req *types.QueryPendingOutboundRequest) (*types.QueryOutboundResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -597,6 +665,7 @@ func (s *queryServer) PendingOutbound(c context.Context, req *types.QueryPending
 }
 
 func (s *queryServer) Block(c context.Context, req *types.QueryBlockRequest) (*types.QueryBlockResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -605,6 +674,7 @@ func (s *queryServer) Block(c context.Context, req *types.QueryBlockRequest) (*t
 }
 
 func (s *queryServer) TssKeygenMetric(c context.Context, req *types.QueryTssKeygenMetricRequest) (*types.QueryTssKeygenMetricResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -613,6 +683,7 @@ func (s *queryServer) TssKeygenMetric(c context.Context, req *types.QueryTssKeyg
 }
 
 func (s *queryServer) TssMetric(c context.Context, req *types.QueryTssMetricRequest) (*types.QueryTssMetricResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -621,21 +692,25 @@ func (s *queryServer) TssMetric(c context.Context, req *types.QueryTssMetricRequ
 }
 
 func (s *queryServer) Keysign(c context.Context, req *types.QueryKeysignRequest) (*types.QueryKeysignResponse, error) {
+	s = s.simulationServer(c)
 	ctx := s.unwrapSdkContext(c)
 	return s.queryKeysign(ctx, req.Height, "")
 }
 
 func (s *queryServer) KeysignPubkey(c context.Context, req *types.QueryKeysignPubkeyRequest) (*types.QueryKeysignResponse, error) {
+	s = s.simulationServer(c)
 	ctx := s.unwrapSdkContext(c)
 	return s.queryKeysign(ctx, req.Height, req.PubKey)
 }
 
 func (s *queryServer) Keygen(c context.Context, req *types.QueryKeygenRequest) (*types.QueryKeygenResponse, error) {
+	s = s.simulationServer(c)
 	ctx := s.unwrapSdkContext(c)
 	return s.queryKeygen(ctx, req)
 }
 
 func (s *queryServer) UpgradeProposal(c context.Context, req *types.QueryUpgradeProposalRequest) (*types.QueryUpgradeProposalResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -644,6 +719,7 @@ func (s *queryServer) UpgradeProposal(c context.Context, req *types.QueryUpgrade
 }
 
 func (s *queryServer) UpgradeProposals(c context.Context, req *types.QueryUpgradeProposalsRequest) (*types.QueryUpgradeProposalsResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -652,6 +728,7 @@ func (s *queryServer) UpgradeProposals(c context.Context, req *types.QueryUpgrad
 }
 
 func (s *queryServer) UpgradeVotes(c context.Context, req *types.QueryUpgradeVotesRequest) (*types.QueryUpgradeVotesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -660,6 +737,7 @@ func (s *queryServer) UpgradeVotes(c context.Context, req *types.QueryUpgradeVot
 }
 
 func (s *queryServer) Export(c context.Context, req *types.QueryExportRequest) (*types.QueryExportResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -675,6 +753,7 @@ func (s *queryServer) Export(c context.Context, req *types.QueryExportRequest) (
 }
 
 func (s *queryServer) Account(c context.Context, req *types.QueryAccountRequest) (*types.QueryAccountResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -683,6 +762,7 @@ func (s *queryServer) Account(c context.Context, req *types.QueryAccountRequest)
 }
 
 func (s *queryServer) Balances(c context.Context, req *types.QueryBalancesRequest) (*types.QueryBalancesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -691,6 +771,7 @@ func (s *queryServer) Balances(c context.Context, req *types.QueryBalancesReques
 }
 
 func (s *queryServer) TCYStaker(c context.Context, req *types.QueryTCYStakerRequest) (*types.QueryTCYStakerResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -699,6 +780,7 @@ func (s *queryServer) TCYStaker(c context.Context, req *types.QueryTCYStakerRequ
 }
 
 func (s *queryServer) TCYStakers(c context.Context, req *types.QueryTCYStakersRequest) (*types.QueryTCYStakersResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -707,6 +789,7 @@ func (s *queryServer) TCYStakers(c context.Context, req *types.QueryTCYStakersRe
 }
 
 func (s *queryServer) TCYClaimer(c context.Context, req *types.QueryTCYClaimerRequest) (*types.QueryTCYClaimerResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -715,6 +798,7 @@ func (s *queryServer) TCYClaimer(c context.Context, req *types.QueryTCYClaimerRe
 }
 
 func (s *queryServer) TCYClaimers(c context.Context, req *types.QueryTCYClaimersRequest) (*types.QueryTCYClaimersResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -723,6 +807,7 @@ func (s *queryServer) TCYClaimers(c context.Context, req *types.QueryTCYClaimers
 }
 
 func (s *queryServer) TCYProtocolOwned(c context.Context, req *types.QueryTCYProtocolOwnedRequest) (*types.QueryTCYProtocolOwnedResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -731,6 +816,7 @@ func (s *queryServer) TCYProtocolOwned(c context.Context, req *types.QueryTCYPro
 }
 
 func (s *queryServer) OraclePrices(c context.Context, req *types.QueryOraclePricesRequest) (*types.QueryOraclePricesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -739,6 +825,7 @@ func (s *queryServer) OraclePrices(c context.Context, req *types.QueryOraclePric
 }
 
 func (s *queryServer) OraclePrice(c context.Context, req *types.QueryOraclePriceRequest) (*types.QueryOraclePriceResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -747,11 +834,13 @@ func (s *queryServer) OraclePrice(c context.Context, req *types.QueryOraclePrice
 }
 
 func (s *queryServer) Eip712TypedData(c context.Context, req *types.QueryEip712TypedDataRequest) (*types.QueryEip712TypedDataResponse, error) {
+	s = s.simulationServer(c)
 	ctx := s.unwrapSdkContext(c)
 	return s.queryEip712TypedData(ctx, req)
 }
 
 func (s *queryServer) ReferenceMemo(c context.Context, req *types.QueryReferenceMemoRequest) (*types.QueryReferenceMemoResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -760,6 +849,7 @@ func (s *queryServer) ReferenceMemo(c context.Context, req *types.QueryReference
 }
 
 func (s *queryServer) ReferenceMemoByHash(c context.Context, req *types.QueryReferenceMemoByHashRequest) (*types.QueryReferenceMemoByHashResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -768,6 +858,7 @@ func (s *queryServer) ReferenceMemoByHash(c context.Context, req *types.QueryRef
 }
 
 func (s *queryServer) ReferenceMemoPreflight(c context.Context, req *types.QueryReferenceMemoPreflightRequest) (*types.QueryReferenceMemoPreflightResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -776,6 +867,7 @@ func (s *queryServer) ReferenceMemoPreflight(c context.Context, req *types.Query
 }
 
 func (s *queryServer) Supply(c context.Context, req *types.QuerySupplyRequest) (*types.QuerySupplyResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -784,6 +876,7 @@ func (s *queryServer) Supply(c context.Context, req *types.QuerySupplyRequest) (
 }
 
 func (s *queryServer) ContractInfo(c context.Context, req *types.QueryContractInfoRequest) (*types.QueryContractInfoResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -792,6 +885,7 @@ func (s *queryServer) ContractInfo(c context.Context, req *types.QueryContractIn
 }
 
 func (s *queryServer) ContractInfos(c context.Context, req *types.QueryContractInfosRequest) (*types.QueryContractInfosResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -800,6 +894,7 @@ func (s *queryServer) ContractInfos(c context.Context, req *types.QueryContractI
 }
 
 func (s *queryServer) DynamicL1Fees(c context.Context, req *types.QueryDynamicL1FeesRequest) (*types.QueryDynamicL1FeesResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -808,6 +903,7 @@ func (s *queryServer) DynamicL1Fees(c context.Context, req *types.QueryDynamicL1
 }
 
 func (s *queryServer) DynamicL1FeesByThorname(c context.Context, req *types.QueryDynamicL1FeesByThornameRequest) (*types.QueryDynamicL1FeesByThornameResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}
@@ -816,6 +912,7 @@ func (s *queryServer) DynamicL1FeesByThorname(c context.Context, req *types.Quer
 }
 
 func (s *queryServer) DynamicL1FeesCurrent(c context.Context, req *types.QueryDynamicL1FeesCurrentRequest) (*types.QueryDynamicL1FeesCurrentResponse, error) {
+	s = s.simulationServer(c)
 	if err := checkHeightParam(req.Height); err != nil {
 		return nil, err
 	}

@@ -32,6 +32,9 @@ func NewBankSendHandler(h BaseHandler[sdk.Msg]) BankSendHandler {
 // Send is the entrypoint for bank MsgSend, passing through to the thorchain handler.
 func (h BankSendHandler) Send(goCtx context.Context, msg *bank.MsgSend) (*bank.MsgSendResponse, error) {
 	ctx := sdk.UnwrapSDKContext(goCtx)
+	if mgr, ok := simulationManager(ctx); ok {
+		h.h = NewSendHandler(mgr)
+	}
 	if _, err := h.h.Run(ctx, msg); err != nil {
 		return nil, err
 	}

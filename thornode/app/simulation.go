@@ -232,8 +232,13 @@ func (app *THORChainApp) SimulateOnContext(parent sdk.Context, endBlock bool, re
 			manager.Modules[name] = module
 		}
 		manager.Modules[thortypes.ModuleName] = nativeModule
-		if _, err := manager.EndBlock(ctx); err != nil {
+		endBlockResult, err := manager.EndBlock(ctx)
+		if err != nil {
 			return nil, err
+		}
+		// ModuleManager uses its own event manager; retain its returned events.
+		for _, event := range endBlockResult.Events {
+			ctx.EventManager().EmitEvent(sdk.Event(event))
 		}
 		after, err := query.SwapQueue(ctx, &thortypes.QuerySwapQueueRequest{})
 		if err != nil {

@@ -108,6 +108,13 @@ func TestSimulationEndBlockUsesRealSchedulerQueueAndDiscardsState(t *testing.T) 
 	require.Len(t, result.Scheduled, 1)
 	require.Empty(t, result.Scheduled[0].Error)
 	require.Empty(t, result.QueueAfter)
+	foundSwapEvent := false
+	for _, event := range result.Events {
+		if event.Type == "swap" {
+			foundSwapEvent = true
+		}
+	}
+	require.True(t, foundSwapEvent, "ModuleManager EndBlock events must be retained in the response")
 	require.True(t, result.Balances[contract.String()].AmountOf(common.BTCAsset.GetSecuredAsset().Native()).IsPositive(), "native swap must settle as a real secured-asset bank credit")
 	require.Equal(t, before, simulationStateDigest(app, parent))
 	require.True(t, app.BankKeeper.GetBalance(parent, contract, common.BTCAsset.GetSecuredAsset().Native()).IsZero())

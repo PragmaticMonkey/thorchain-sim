@@ -55,7 +55,18 @@ type SimulationPreparationResult struct {
 	GasUsed       uint64    `json:"gas_used"`
 	Data          []byte    `json:"data,omitempty"`
 }
+type SimulationNativeProbe struct {
+	Path string `json:"path"`
+	Data []byte `json:"data,omitempty"`
+}
+type SimulationNativeProbeResult struct {
+	SimulationNativeProbe
+	Response []byte `json:"response,omitempty"`
+	Error    string `json:"error,omitempty"`
+	GasUsed  uint64 `json:"gas_used"`
+}
 type SimulationRequest struct {
+	NativeProbes    []SimulationNativeProbe    `json:"native_probes,omitempty"`
 	PolicyOverrides []SimulationPolicyOverride `json:"policy_overrides,omitempty"`
 	Instantiations  []SimulationInstantiation  `json:"instantiations,omitempty"`
 	Transfers       []SimulationTransfer       `json:"transfers,omitempty"`
@@ -74,29 +85,31 @@ type SimulationRequest struct {
 	Balances        []string                   `json:"balances,omitempty"`
 }
 type SimulationResult struct {
-	PolicyOverrides    []SimulationPolicyChange             `json:"policy_overrides,omitempty"`
-	Aliases            map[string]string                    `json:"aliases,omitempty"`
-	WasmCalls          []wasmkeeper.SimulationCallTrace     `json:"wasm_calls,omitempty"`
-	PreparationGasUsed uint64                               `json:"preparation_gas_used"`
-	PreparationEvents  sdk.Events                           `json:"preparation_events,omitempty"`
-	Preparations       []SimulationPreparationResult        `json:"preparations,omitempty"`
-	NativeGasUsed      uint64                               `json:"native_gas_used"`
-	ScheduledGasUsed   uint64                               `json:"scheduled_gas_used"`
-	Scheduled          []schedulertypes.SimulationExecution `json:"scheduled,omitempty"`
-	Diagnostics        string                               `json:"diagnostics,omitempty"`
-	SnapshotHeight     int64                                `json:"snapshot_height"`
-	ExecutionHeight    int64                                `json:"execution_height"`
-	BlockTime          time.Time                            `json:"block_time"`
-	Overrides          []wasmkeeper.SimulationCode          `json:"overrides"`
-	Data               json.RawMessage                      `json:"data,omitempty"`
-	QueryResults       []json.RawMessage                    `json:"query_results,omitempty"`
-	Events             sdk.Events                           `json:"events"`
-	QueueBefore        []*thortypes.MsgSwap                 `json:"queue_before,omitempty"`
-	QueueAfter         []*thortypes.MsgSwap                 `json:"queue_after,omitempty"`
-	Balances           map[string]sdk.Coins                 `json:"balances,omitempty"`
-	GasUsed            uint64                               `json:"gas_used"`
-	PrepareNanos       int64                                `json:"prepare_nanos"`
-	ExecutionNanos     int64                                `json:"execution_nanos"`
+	NativeProbeResults []SimulationNativeProbeResult           `json:"native_probe_results,omitempty"`
+	NativeQueries      []wasmkeeper.SimulationNativeQueryTrace `json:"native_queries,omitempty"`
+	PolicyOverrides    []SimulationPolicyChange                `json:"policy_overrides,omitempty"`
+	Aliases            map[string]string                       `json:"aliases,omitempty"`
+	WasmCalls          []wasmkeeper.SimulationCallTrace        `json:"wasm_calls,omitempty"`
+	PreparationGasUsed uint64                                  `json:"preparation_gas_used"`
+	PreparationEvents  sdk.Events                              `json:"preparation_events,omitempty"`
+	Preparations       []SimulationPreparationResult           `json:"preparations,omitempty"`
+	NativeGasUsed      uint64                                  `json:"native_gas_used"`
+	ScheduledGasUsed   uint64                                  `json:"scheduled_gas_used"`
+	Scheduled          []schedulertypes.SimulationExecution    `json:"scheduled,omitempty"`
+	Diagnostics        string                                  `json:"diagnostics,omitempty"`
+	SnapshotHeight     int64                                   `json:"snapshot_height"`
+	ExecutionHeight    int64                                   `json:"execution_height"`
+	BlockTime          time.Time                               `json:"block_time"`
+	Overrides          []wasmkeeper.SimulationCode             `json:"overrides"`
+	Data               json.RawMessage                         `json:"data,omitempty"`
+	QueryResults       []json.RawMessage                       `json:"query_results,omitempty"`
+	Events             sdk.Events                              `json:"events"`
+	QueueBefore        []*thortypes.MsgSwap                    `json:"queue_before,omitempty"`
+	QueueAfter         []*thortypes.MsgSwap                    `json:"queue_after,omitempty"`
+	Balances           map[string]sdk.Coins                    `json:"balances,omitempty"`
+	GasUsed            uint64                                  `json:"gas_used"`
+	PrepareNanos       int64                                   `json:"prepare_nanos"`
+	ExecutionNanos     int64                                   `json:"execution_nanos"`
 }
 
 // Query adds only explicitly enabled developer endpoints. Every normal query
@@ -336,11 +349,29 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 		if err != nil {
 			return nil, err
 		}
-		result.Data, err = app.WasmKeeper.QuerySmart(ctx, address, request.Msg)
-		if err != nil {
-			return nil, err
+		if len(request.NativeProbes) > 64 {
+			return nil, fmt.Errorf("at most 64 native query probes")
+		}
+		if len(request.NativeProbes) > 0 {
+			for _, probe := range request.NativeProbes {
+				before := ctx.GasMeter().GasConsumed()
+				data, queryErr := app.WasmKeeper.SimulationGRPCQuery(ctx, address, probe.Path, probe.Data)
+				observation := SimulationNativeProbeResult{SimulationNativeProbe: probe, Response: data, GasUsed: ctx.GasMeter().GasConsumed() - before}
+				if queryErr != nil {
+					observation.Error = queryErr.Error()
+				}
+				result.NativeProbeResults = append(result.NativeProbeResults, observation)
+			}
+		} else {
+			result.Data, err = app.WasmKeeper.QuerySmart(ctx, address, request.Msg)
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else {
+		if len(request.NativeProbes) > 0 {
+			return nil, fmt.Errorf("native probes require the simulation-query endpoint")
+		}
 		for i, call := range request.Executions {
 			address, err := simulationAddress(call.Contract)
 			if err != nil {
@@ -424,6 +455,7 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 		}
 		result.Balances[address] = app.BankKeeper.GetAllBalances(ctx, parsed)
 	}
+	result.NativeQueries = app.WasmKeeper.SimulationNativeTrace(ctx)
 	result.WasmCalls = app.WasmKeeper.SimulationTrace(ctx)
 	result.Diagnostics = diagnostics.String()
 	result.Events = ctx.EventManager().Events()

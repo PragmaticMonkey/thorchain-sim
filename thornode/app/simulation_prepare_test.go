@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	wasmkeeper "github.com/CosmWasm/wasmd/x/wasm/keeper"
 	"github.com/CosmWasm/wasmd/x/wasm/keeper/testdata"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/stretchr/testify/require"
@@ -66,4 +67,28 @@ func TestSimulationInstantiate2AndExistingBankTransfersDiscardState(t *testing.T
 	_, err = app.SimulateOnContext(parent, false, request)
 	require.Error(t, err)
 	require.Equal(t, restricted, simulationStateDigest(app, parent))
+}
+
+func TestSimulationNativeProbesPreserveProductionAllowlist(t *testing.T) {
+	app, parent := simulationFixture(t)
+	owner := rujiraSimulationAddress("probe-owner")
+	keeper := wasmkeeper.NewDefaultPermissionKeeper(&app.WasmKeeper)
+	id, _, err := keeper.Create(parent, owner, testdata.ReflectContractWasm(), nil)
+	require.NoError(t, err)
+	contract, _, err := keeper.Instantiate(parent, id, owner, nil, []byte("{}"), "probe", nil)
+	require.NoError(t, err)
+	before := simulationStateDigest(app, parent)
+	request := SimulationRequest{Contract: contract.String(), NativeProbes: []SimulationNativeProbe{{Path: "/types.Query/Network"}, {Path: "/types.Query/Pools"}}}
+	result, err := app.SimulateOnContext(parent, false, request)
+	require.NoError(t, err)
+	require.Len(t, result.NativeProbeResults, 2)
+	require.Empty(t, result.NativeProbeResults[0].Error)
+	require.NotEmpty(t, result.NativeProbeResults[0].Response)
+	require.Positive(t, result.NativeProbeResults[0].GasUsed)
+	require.NotEmpty(t, result.NativeProbeResults[1].Error, "Pools is deliberately absent from the production allowlist")
+	require.Empty(t, result.NativeProbeResults[1].Response)
+	require.Len(t, result.NativeQueries, 2)
+	require.Equal(t, before, simulationStateDigest(app, parent))
+	_, err = app.WasmKeeper.SimulationGRPCQuery(parent, contract, "/types.Query/Network", nil)
+	require.ErrorContains(t, err, "private simulation context")
 }

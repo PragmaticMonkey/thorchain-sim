@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"time"
 
 	"cosmossdk.io/log"
@@ -23,6 +24,20 @@ import (
 
 const SimulationQueryPath = "/rujira.sim/v1/query"
 const SimulationEndBlockPath = "/rujira.sim/v1/endblock"
+const SimulationSequencePath = "/rujira.sim/v1/sequence"
+
+type SimulationSequenceRequest struct {
+	Steps []SimulationRequest `json:"steps"`
+}
+type SimulationSequenceResult struct {
+	SnapshotHeight int64               `json:"snapshot_height"`
+	Steps          []*SimulationResult `json:"steps"`
+}
+type simulationSequenceState struct {
+	codes    map[string][]byte
+	aliases  map[string]string
+	codeRefs map[string]uint64
+}
 
 // SimulationCall injects a contract call into discarded state. Sender authorization
 // is intentionally selected by the caller; this does not broadcast a transaction.
@@ -119,7 +134,7 @@ type SimulationResult struct {
 // Query adds only explicitly enabled developer endpoints. Every normal query
 // and every consensus entrypoint retains the upstream path.
 func (app *THORChainApp) Query(c context.Context, req *abci.RequestQuery) (*abci.ResponseQuery, error) {
-	if req.Path != SimulationQueryPath && req.Path != SimulationEndBlockPath {
+	if req.Path != SimulationQueryPath && req.Path != SimulationEndBlockPath && req.Path != SimulationSequencePath {
 		return app.BaseApp.Query(c, req)
 	}
 	if !app.simulationEnabled {
@@ -127,7 +142,7 @@ func (app *THORChainApp) Query(c context.Context, req *abci.RequestQuery) (*abci
 	}
 	app.simulationMu.Lock()
 	defer app.simulationMu.Unlock()
-	result, err := app.simulationQuery(req)
+	result, height, err := app.simulationQuery(req)
 	if err != nil {
 		return &abci.ResponseQuery{Code: 1, Log: err.Error(), Height: req.Height}, nil
 	}
@@ -135,10 +150,11 @@ func (app *THORChainApp) Query(c context.Context, req *abci.RequestQuery) (*abci
 	if err != nil {
 		return nil, err
 	}
-	return &abci.ResponseQuery{Value: encoded, Height: result.SnapshotHeight}, nil
+	return &abci.ResponseQuery{Value: encoded, Height: height}, nil
 }
 
-func (app *THORChainApp) simulationQuery(req *abci.RequestQuery) (result *SimulationResult, err error) {
+func (app *THORChainApp) simulationQuery(req *abci.RequestQuery) (result any, height int64, err error) {
+	height = req.Height
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			result = nil
@@ -146,19 +162,31 @@ func (app *THORChainApp) simulationQuery(req *abci.RequestQuery) (result *Simula
 		}
 	}()
 	if len(req.Data) > 1<<20 {
-		return nil, fmt.Errorf("simulation request exceeds 1 MiB")
+		return nil, height, fmt.Errorf("simulation request exceeds 1 MiB")
 	}
-	var request SimulationRequest
 	decoder := json.NewDecoder(bytes.NewReader(req.Data))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		return nil, err
+	var single SimulationRequest
+	var sequence SimulationSequenceRequest
+	if req.Path == SimulationSequencePath {
+		err = decoder.Decode(&sequence)
+	} else {
+		err = decoder.Decode(&single)
+	}
+	if err != nil {
+		return nil, height, err
 	}
 	ctx, err := app.CreateQueryContext(req.Height, false)
 	if err != nil {
-		return nil, err
+		return nil, height, err
 	}
-	return app.SimulateOnContext(ctx, req.Path == SimulationEndBlockPath, request)
+	height = ctx.BlockHeight()
+	if req.Path == SimulationSequencePath {
+		steps, err := app.SimulateSequenceOnContext(ctx, sequence.Steps)
+		return &SimulationSequenceResult{SnapshotHeight: height, Steps: steps}, height, err
+	}
+	result, err = app.SimulateOnContext(ctx, req.Path == SimulationEndBlockPath, single)
+	return result, height, err
 }
 
 // SimulateOnContext runs real message/scheduler/EndBlock handlers on a disposable
@@ -166,7 +194,7 @@ func (app *THORChainApp) simulationQuery(req *abci.RequestQuery) (result *Simula
 // It deliberately does NOT set THORChain's CtxSimulationMode, which changes queue
 // discovery and settlement. This is an EndBlock scenario, not signed-tx replay.
 func (app *THORChainApp) SimulateOnContext(parent sdk.Context, endBlock bool, request SimulationRequest) (*SimulationResult, error) {
-	return app.simulateOnContext(parent, endBlock, request, false)
+	return app.simulateOnContext(parent, endBlock, request, false, nil)
 }
 
 // SimulateSequenceOnContext commits each scenario only into one outer cache,
@@ -178,8 +206,15 @@ func (app *THORChainApp) SimulateSequenceOnContext(parent sdk.Context, requests 
 	}
 	sequence, _ := parent.CacheContext()
 	results := make([]*SimulationResult, 0, len(requests))
+	replay := &simulationSequenceState{codes: map[string][]byte{}}
 	for index, request := range requests {
-		result, err := app.simulateOnContext(sequence, true, request, true)
+		if request.ExecutionHeight != 0 && request.ExecutionHeight != sequence.BlockHeight()+1 {
+			return nil, fmt.Errorf("sequence step %d must execute the next consecutive height", index)
+		}
+		if request.BlockTime != nil && !request.BlockTime.After(sequence.BlockTime()) {
+			return nil, fmt.Errorf("sequence step %d block time must advance", index)
+		}
+		result, err := app.simulateOnContext(sequence, true, request, true, replay)
 		if err != nil {
 			return nil, fmt.Errorf("sequence step %d: %w", index, err)
 		}
@@ -189,7 +224,7 @@ func (app *THORChainApp) SimulateSequenceOnContext(parent sdk.Context, requests 
 	return results, nil
 }
 
-func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, request SimulationRequest, retainInParentCache bool) (*SimulationResult, error) {
+func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, request SimulationRequest, retainInParentCache bool, replay *simulationSequenceState) (*SimulationResult, error) {
 	prepareStart := time.Now()
 	ctx, commit := parent.CacheContext()
 	diagnostics := simulationLog{remaining: 256 << 10}
@@ -261,6 +296,11 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 		return nil, err
 	}
 	defer cleanup()
+	if replay != nil {
+		if err := app.WasmKeeper.ImportSimulationCodes(ctx, replay.codes); err != nil {
+			return nil, err
+		}
+	}
 	mgr := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, runtime.NewKVStoreService(app.keys[thortypes.StoreKey]), app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper)
 	if err := mgr.LoadManagerIfNecessary(ctx); err != nil {
 		return nil, err
@@ -268,6 +308,10 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 	mgr.GasMgr().BeginBlock()
 	ctx = thorchain.WithSimulationManager(ctx, mgr)
 	result := &SimulationResult{SnapshotHeight: snapshotHeight, ExecutionHeight: ctx.BlockHeight(), BlockTime: ctx.BlockTime(), Overrides: manifest}
+	if replay != nil {
+		result.Aliases = maps.Clone(replay.aliases)
+		result.CodeRefs = maps.Clone(replay.codeRefs)
+	}
 	ctx = schedulertypes.WithSimulationObserver(ctx, func(execution schedulertypes.SimulationExecution) {
 		result.Scheduled = append(result.Scheduled, execution)
 	})
@@ -475,6 +519,14 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 	result.Diagnostics = diagnostics.String()
 	result.Events = ctx.EventManager().Events()
 	if retainInParentCache {
+		for checksum, code := range app.WasmKeeper.CreatedSimulationCodes(ctx) {
+			replay.codes[checksum] = code
+		}
+		if len(replay.codes) > 16 {
+			return nil, fmt.Errorf("sequence exceeds 16 distinct uploaded code checksums")
+		}
+		replay.aliases = maps.Clone(result.Aliases)
+		replay.codeRefs = maps.Clone(result.CodeRefs)
 		commit()
 	}
 	return result, nil

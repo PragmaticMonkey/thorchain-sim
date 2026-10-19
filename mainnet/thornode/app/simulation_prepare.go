@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,7 +191,10 @@ func (app *THORChainApp) prepareSimulationInstances(ctx sdk.Context, manager tho
 		app.ThorchainKeeper.SetMimir(ctx, policy.Mimir, policy.Value)
 		result.PolicyOverrides = append(result.PolicyOverrides, SimulationPolicyChange{SimulationPolicyOverride: policy, OriginalValue: original})
 	}
-	aliases := map[string]string{}
+	aliases := maps.Clone(result.Aliases)
+	if aliases == nil {
+		aliases = map[string]string{}
+	}
 	uploads := map[string][]byte{}
 	// Read every local file before preparation, preserving immutable bytes across
 	// uploads and instantiations that reference the same path.
@@ -238,7 +242,10 @@ func (app *THORChainApp) prepareSimulationInstances(ctx sdk.Context, manager tho
 		}
 	}
 	permission := manager.WasmManager()
-	codeRefs := map[string]uint64{}
+	codeRefs := maps.Clone(result.CodeRefs)
+	if codeRefs == nil {
+		codeRefs = map[string]uint64{}
+	}
 	for index, upload := range request.Uploads {
 		if upload.Ref == "" || strings.ContainsAny(upload.Ref, "$:/ \t\r\n") {
 			return request, fmt.Errorf("upload ref must be a nonempty simple name")

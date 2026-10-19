@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"sort"
 	"testing"
 	"time"
@@ -145,4 +147,45 @@ func TestSimulationEndpointsAreDisabledByDefault(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, response.Code)
 	require.Contains(t, response.Log, "disabled")
+}
+
+func TestSimulationPreparationsUseRealMigrationAndSudoWithoutCommitting(t *testing.T) {
+	app, parent := simulationFixture(t)
+	owner, recipient, newVerifier := thortypes.GetRandomBech32Addr(), thortypes.GetRandomBech32Addr(), thortypes.GetRandomBech32Addr()
+	permission := wasmkeeper.NewDefaultPermissionKeeper(&app.WasmKeeper)
+	codeID, _, err := permission.Create(parent, owner, testdata.HackatomContractWasm(), nil)
+	require.NoError(t, err)
+	init, err := json.Marshal(map[string]string{"verifier": owner.String(), "beneficiary": owner.String()})
+	require.NoError(t, err)
+	contract, _, err := permission.Instantiate(parent, codeID, owner, owner, init, "prepared-migration", nil)
+	require.NoError(t, err)
+	require.NoError(t, app.BankKeeper.MintCoins(parent, thortypes.ModuleName, sdk.NewCoins(sdk.NewInt64Coin("rune", 100))))
+	require.NoError(t, app.BankKeeper.SendCoinsFromModuleToAccount(parent, thortypes.ModuleName, contract, sdk.NewCoins(sdk.NewInt64Coin("rune", 100))))
+	path := filepath.Join(t.TempDir(), "candidate.wasm")
+	code := append(append([]byte(nil), testdata.HackatomContractWasm()...), []byte{0, 2, 1, 'x'}...)
+	require.NoError(t, os.WriteFile(path, code, 0600))
+	migrate, err := json.Marshal(map[string]string{"verifier": newVerifier.String()})
+	require.NoError(t, err)
+	sudo, err := json.Marshal(map[string]any{"steal_funds": map[string]any{"recipient": recipient.String(), "amount": sdk.NewCoins(sdk.NewInt64Coin("rune", 17))}})
+	require.NoError(t, err)
+	request := SimulationRequest{Overrides: []string{contract.String() + ":" + path}, Migrations: []SimulationMigration{{Contract: contract.String(), CurrentCodeID: codeID, Msg: migrate}}, Sudos: []SimulationCall{{Contract: contract.String(), Msg: sudo}}, Contract: contract.String(), Msg: json.RawMessage(`{"verifier":{}}`), Balances: []string{recipient.String(), contract.String()}}
+	before := simulationStateDigest(app, parent)
+	result, err := app.SimulateOnContext(parent, false, request)
+	require.NoError(t, err)
+	require.Len(t, result.Preparations, 2)
+	require.Positive(t, result.PreparationGasUsed)
+	require.NotEmpty(t, result.PreparationEvents)
+	require.Contains(t, string(result.Data), newVerifier.String())
+	require.Equal(t, "17", result.Balances[recipient.String()].AmountOf("rune").String())
+	require.Equal(t, "83", result.Balances[contract.String()].AmountOf("rune").String())
+	require.Equal(t, before, simulationStateDigest(app, parent))
+	request.Migrations[0].Admin = recipient.String()
+	_, err = app.SimulateOnContext(parent, false, request)
+	require.ErrorContains(t, err, "can not migrate")
+	require.Equal(t, before, simulationStateDigest(app, parent))
+	request.Migrations[0].Admin = ""
+	request.Migrations[0].CurrentCodeID = codeID + 1
+	_, err = app.SimulateOnContext(parent, false, request)
+	require.ErrorContains(t, err, "current code ID")
+	require.Equal(t, before, simulationStateDigest(app, parent))
 }

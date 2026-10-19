@@ -47,6 +47,7 @@ func simulationFixture(t *testing.T) (*THORChainApp, sdk.Context) {
 	app.ThorchainKeeper.SetMimir(ctx, "PoolCycle", 100000)
 	app.ThorchainKeeper.SetMimir(ctx, "BankSendEnabled", 1)
 	app.ThorchainKeeper.SetMimir(ctx, "EnableUSDFees", 0)
+	app.ThorchainKeeper.SetMimir(ctx, "WasmPermissionless", 1)
 	return app, ctx
 }
 func simulationStateDigest(app *THORChainApp, ctx sdk.Context) string {
@@ -181,7 +182,7 @@ func TestSimulationPreparationsUseRealMigrationAndSudoWithoutCommitting(t *testi
 	require.Equal(t, before, simulationStateDigest(app, parent))
 	request.Migrations[0].Admin = recipient.String()
 	_, err = app.SimulateOnContext(parent, false, request)
-	require.ErrorContains(t, err, "can not migrate")
+	require.ErrorContains(t, err, "unauthorized")
 	require.Equal(t, before, simulationStateDigest(app, parent))
 	request.Migrations[0].Admin = ""
 	request.Migrations[0].CurrentCodeID = codeID + 1

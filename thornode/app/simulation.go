@@ -42,29 +42,39 @@ type SimulationMigration struct {
 	Msg           json.RawMessage `json:"msg"`
 }
 type SimulationPreparationResult struct {
-	Kind          string `json:"kind"`
-	Contract      string `json:"contract"`
-	Admin         string `json:"admin,omitempty"`
-	CurrentCodeID uint64 `json:"current_code_id,omitempty"`
-	CodeID        uint64 `json:"code_id,omitempty"`
-	GasUsed       uint64 `json:"gas_used"`
-	Data          []byte `json:"data,omitempty"`
+	Ref           string    `json:"ref,omitempty"`
+	From          string    `json:"from,omitempty"`
+	Path          string    `json:"path,omitempty"`
+	Checksum      string    `json:"checksum,omitempty"`
+	Amount        sdk.Coins `json:"amount,omitempty"`
+	Kind          string    `json:"kind"`
+	Contract      string    `json:"contract"`
+	Admin         string    `json:"admin,omitempty"`
+	CurrentCodeID uint64    `json:"current_code_id,omitempty"`
+	CodeID        uint64    `json:"code_id,omitempty"`
+	GasUsed       uint64    `json:"gas_used"`
+	Data          []byte    `json:"data,omitempty"`
 }
 type SimulationRequest struct {
-	Migrations      []SimulationMigration `json:"migrations,omitempty"`
-	Sudos           []SimulationCall      `json:"sudos,omitempty"`
-	Overrides       []string              `json:"overrides,omitempty"`
-	Contract        string                `json:"contract,omitempty"`
-	Msg             json.RawMessage       `json:"msg,omitempty"`
-	ExecutionHeight int64                 `json:"execution_height,omitempty"`
-	BlockTime       *time.Time            `json:"block_time,omitempty"`
-	GasLimit        uint64                `json:"gas_limit,omitempty"`
-	Executions      []SimulationCall      `json:"executions,omitempty"`
-	Schedules       []SimulationCall      `json:"schedules,omitempty"`
-	AfterQueries    []SimulationCall      `json:"after_queries,omitempty"`
-	Balances        []string              `json:"balances,omitempty"`
+	PolicyOverrides []SimulationPolicyOverride `json:"policy_overrides,omitempty"`
+	Instantiations  []SimulationInstantiation  `json:"instantiations,omitempty"`
+	Transfers       []SimulationTransfer       `json:"transfers,omitempty"`
+	Migrations      []SimulationMigration      `json:"migrations,omitempty"`
+	Sudos           []SimulationCall           `json:"sudos,omitempty"`
+	Overrides       []string                   `json:"overrides,omitempty"`
+	Contract        string                     `json:"contract,omitempty"`
+	Msg             json.RawMessage            `json:"msg,omitempty"`
+	ExecutionHeight int64                      `json:"execution_height,omitempty"`
+	BlockTime       *time.Time                 `json:"block_time,omitempty"`
+	GasLimit        uint64                     `json:"gas_limit,omitempty"`
+	Executions      []SimulationCall           `json:"executions,omitempty"`
+	Schedules       []SimulationCall           `json:"schedules,omitempty"`
+	AfterQueries    []SimulationCall           `json:"after_queries,omitempty"`
+	Balances        []string                   `json:"balances,omitempty"`
 }
 type SimulationResult struct {
+	PolicyOverrides    []SimulationPolicyChange             `json:"policy_overrides,omitempty"`
+	Aliases            map[string]string                    `json:"aliases,omitempty"`
 	WasmCalls          []wasmkeeper.SimulationCallTrace     `json:"wasm_calls,omitempty"`
 	PreparationGasUsed uint64                               `json:"preparation_gas_used"`
 	PreparationEvents  sdk.Events                           `json:"preparation_events,omitempty"`
@@ -204,7 +214,7 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 			specs = append(specs, call.Contract)
 		}
 	}
-	if len(request.Migrations)+len(request.Sudos) > 64 {
+	if len(request.Migrations)+len(request.Sudos)+len(request.Instantiations)+len(request.Transfers)+len(request.PolicyOverrides) > 64 {
 		return nil, fmt.Errorf("at most 64 preparation actions per request")
 	}
 	for _, migration := range request.Migrations {
@@ -252,7 +262,11 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 		}
 		result.QueueBefore = before.SwapQueue
 	}
-	permission := wasmkeeper.NewDefaultPermissionKeeper(&app.WasmKeeper)
+	request, err = app.prepareSimulationInstances(ctx, mgr, request, result)
+	if err != nil {
+		return nil, err
+	}
+	permission := mgr.WasmManager()
 	for index, migration := range request.Migrations {
 		address, err := simulationAddress(migration.Contract)
 		if err != nil {
@@ -281,7 +295,7 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 			codeID = info.CodeID
 		}
 		gasBefore := ctx.GasMeter().GasConsumed()
-		data, err := permission.Migrate(wasmtypes.WithTXCounter(ctx, uint32(index)), address, caller, codeID, migration.Msg)
+		data, err := permission.MigrateContract(wasmtypes.WithTXCounter(ctx, uint32(index)), address, caller, codeID, migration.Msg)
 		if err != nil {
 			return nil, fmt.Errorf("migration %d (%s): %w", index, address, err)
 		}
@@ -296,11 +310,19 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 			return nil, err
 		}
 		gasBefore := ctx.GasMeter().GasConsumed()
-		data, err := app.WasmKeeper.Sudo(wasmtypes.WithTXCounter(ctx, uint32(len(request.Migrations)+index)), address, sudo.Msg)
+		info := app.WasmKeeper.GetContractInfo(ctx, address)
+		if info == nil || info.Admin == "" {
+			return nil, fmt.Errorf("sudo preparation requires an existing contract admin")
+		}
+		admin, err := sdk.AccAddressFromBech32(info.Admin)
+		if err != nil {
+			return nil, err
+		}
+		data, err := permission.SudoContract(wasmtypes.WithTXCounter(ctx, uint32(len(request.Migrations)+index)), address, admin, sudo.Msg)
 		if err != nil {
 			return nil, fmt.Errorf("sudo %d (%s): %w", index, address, err)
 		}
-		result.Preparations = append(result.Preparations, SimulationPreparationResult{Kind: "sudo", Contract: address.String(), GasUsed: ctx.GasMeter().GasConsumed() - gasBefore, Data: data})
+		result.Preparations = append(result.Preparations, SimulationPreparationResult{Kind: "sudo", Contract: address.String(), Admin: info.Admin, GasUsed: ctx.GasMeter().GasConsumed() - gasBefore, Data: data})
 	}
 	result.PreparationGasUsed = ctx.GasMeter().GasConsumed()
 	result.PreparationEvents = append(sdk.Events(nil), ctx.EventManager().Events()...)
@@ -330,7 +352,7 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 			// A transient tx counter models transaction-context contract calls;
 			// scheduler execution below uses the original context without it.
 			execCtx := wasmtypes.WithTXCounter(ctx, uint32(i))
-			_, err = wasmkeeper.NewDefaultPermissionKeeper(&app.WasmKeeper).Execute(execCtx, address, sender, call.Msg, call.Funds)
+			_, err = mgr.WasmManager().ExecuteContract(execCtx, address, sender, call.Msg, call.Funds)
 			if err != nil {
 				return nil, fmt.Errorf("pre-EndBlock execution %d: %w", i, err)
 			}

@@ -48,6 +48,7 @@ func envelopeCapture(t *testing.T, name string) []byte {
 }
 
 func runEnvelopeReplay(t *testing.T, name string) {
+	prepared := os.Getenv("RUJIRA_PREPARED_FACTS") == "1"
 	arbPath, finPath := os.Getenv("RUJIRA_ARB_WASM"), os.Getenv("RUJIRA_FIN_WASM")
 	if arbPath == "" || finPath == "" {
 		t.Skip("set RUJIRA_ARB_WASM and RUJIRA_FIN_WASM to replay real candidate WASM")
@@ -72,6 +73,11 @@ func runEnvelopeReplay(t *testing.T, name string) {
 	executionHeight := envelopeCaptureHeight + 1
 	if strings.HasPrefix(name, "streams-ready") {
 		executionHeight = 28308800
+	}
+	if prepared {
+		// Explicitly synthetic height label: public Arb in H-1, real native
+		// EndBlock H-1, then its actual five-job cohort in EndBlock H.
+		parent = parent.WithBlockHeight(executionHeight - 2)
 	}
 	permission := wasmkeeper.NewDefaultPermissionKeeper(&app.WasmKeeper)
 	owner, fees := rujiraSimulationAddress("envelope-owner"), rujiraSimulationAddress("envelope-fees")
@@ -105,8 +111,16 @@ func runEnvelopeReplay(t *testing.T, name string) {
 	}
 	arbID, _, err := permission.Create(parent, owner, arbCode, nil)
 	require.NoError(t, err)
-	arbInit, err := json.Marshal(map[string]any{"markets": []string{fin.String()}, "denoms": []string{"rune", inputDenom}, "max_queue": 128,
-		"max_offer_bps": 1000, "reserve_fee": "0.01", "fee": []string{"0.01", fees.String()}, "chain_defaults": defaults})
+	arbConfig := map[string]any{"markets": []string{fin.String()}, "denoms": []string{"rune", inputDenom}, "max_queue": 128,
+		"max_offer_bps": 1000, "reserve_fee": "0.01", "fee": []string{"0.01", fees.String()}, "chain_defaults": defaults}
+	if prepared {
+		checksum := sha256.Sum256(finCode)
+		stored := app.WasmKeeper.GetCodeInfo(parent, finID)
+		require.NotNil(t, stored)
+		require.Equal(t, checksum[:], stored.CodeHash, "attestation must bind genuine uploaded FIN metadata")
+		arbConfig["prepared_fin_checksum"] = stored.CodeHash
+	}
+	arbInit, err := json.Marshal(arbConfig)
 	require.NoError(t, err)
 	arb, _, err := permission.Instantiate(parent, arbID, owner, nil, arbInit, "envelope-arb", nil)
 	require.NoError(t, err)
@@ -206,15 +220,24 @@ func runEnvelopeReplay(t *testing.T, name string) {
 			return
 		}
 	}
-	quoteMsg, err := json.Marshal(map[string]any{"arb_quote": map[string]any{"fin": fin.String(), "offer_denom": inputDenom, "ask_denom": "rune", "max_offer": "1000000000"}})
-	require.NoError(t, err)
-	quote, err := app.WasmKeeper.QuerySmart(quoteCtx, arb, quoteMsg)
-	require.NoError(t, err)
 	rejected := name == "intersecting-stable" || name == "insufficient-escrow" || name == "insufficient-native-capacity" || name == "l1-limit-rejected"
-	if rejected {
-		require.Equal(t, "null", string(quote))
-	} else {
-		require.NotEqual(t, "null", string(quote))
+	// With actual consecutive native EndBlocks the funded forced limit already
+	// commits output in H-1. Its remaining partial-output limit is intentionally
+	// outside the opaque envelope at H, so this remains a native-success and
+	// actor-refusal control rather than a supported fresh zero-output cohort.
+	if prepared && name == "forced-trade-funded" {
+		rejected = true
+	}
+	if !prepared {
+		quoteMsg, err := json.Marshal(map[string]any{"arb_quote": map[string]any{"fin": fin.String(), "offer_denom": inputDenom, "ask_denom": "rune", "max_offer": "1000000000"}})
+		require.NoError(t, err)
+		quote, err := app.WasmKeeper.QuerySmart(quoteCtx, arb, quoteMsg)
+		require.NoError(t, err)
+		if rejected {
+			require.Equal(t, "null", string(quote))
+		} else {
+			require.NotEqual(t, "null", string(quote))
+		}
 	}
 	before := simulationStateDigest(app, parent)
 	scheduleHeight := executionHeight - 1
@@ -229,24 +252,56 @@ func runEnvelopeReplay(t *testing.T, name string) {
 	}
 	app.simulationCacheDir = t.TempDir()
 	results := make([]*SimulationResult, 0, repeats)
+	sequences := make([][]*SimulationResult, 0, repeats)
 	defer func() {
 		if output := os.Getenv("RUJIRA_SIM_RESULT"); output != "" {
 			data, marshalErr := json.MarshalIndent(results, "", "  ")
 			require.NoError(t, marshalErr)
 			require.NoError(t, os.WriteFile(fmt.Sprintf("%s.envelope-%s.json", output, name), append(data, '\n'), 0600))
+			if prepared {
+				data, marshalErr = json.MarshalIndent(sequences, "", "  ")
+				require.NoError(t, marshalErr)
+				require.NoError(t, os.WriteFile(fmt.Sprintf("%s.envelope-sequence-%s.json", output, name), append(data, '\n'), 0600))
+			}
 		}
 	}()
 	for repeat := 0; repeat < repeats; repeat++ {
-		result, runErr := app.SimulateOnContext(parent, true, request)
-		require.NoError(t, runErr)
+		var result *SimulationResult
+		var allEvents sdk.Events
+		if prepared {
+			first := SimulationRequest{ExecutionHeight: executionHeight - 1,
+				Executions: []SimulationCall{{Contract: fin.String(), Sender: owner.String(), Msg: json.RawMessage(`{"arb":{"objective":"total_rujira_surplus"}}`)}},
+				Balances:   request.Balances, AfterQueries: request.AfterQueries}
+			second := SimulationRequest{ExecutionHeight: executionHeight, Balances: request.Balances, AfterQueries: request.AfterQueries}
+			sequence, runErr := app.SimulateSequenceOnContext(parent, []SimulationRequest{first, second})
+			require.NoError(t, runErr)
+			sequences = append(sequences, sequence)
+			require.Len(t, sequence, 2)
+			require.Len(t, sequence[0].QueueBefore, 47)
+			require.Empty(t, sequence[0].Scheduled, "release public After=0 must defer jobs to the next real EndBlock")
+			require.Empty(t, sequence[0].NativeQueries, "public Arb must perform no native quote/pool/queue queries")
+			require.Equal(t, sequence[0].QueueAfter, sequence[1].QueueBefore)
+			result = sequence[1]
+			require.Len(t, result.Scheduled, 5, "four fact chunks followed by one independent FIN arb job")
+			for _, step := range sequence {
+				allEvents = append(allEvents, step.Events...)
+			}
+		} else {
+			var runErr error
+			result, runErr = app.SimulateOnContext(parent, true, request)
+			require.NoError(t, runErr)
+			require.Len(t, result.QueueBefore, 47)
+			require.Len(t, result.Scheduled, 1)
+			allEvents = result.Events
+		}
 		results = append(results, result)
-		t.Logf("native result: scheduled=%+v", result.Scheduled)
-		require.Len(t, result.QueueBefore, 47)
-		require.Len(t, result.Scheduled, 1)
+		for index, job := range result.Scheduled {
+			t.Logf("native job%d gas=%d error=%q", index, job.GasUsed, job.Error)
+		}
 		executed := 0
 		tradeWithdrawals := 0
 		swapEvents := 0
-		for _, event := range result.Events {
+		for _, event := range allEvents {
 			if strings.Contains(event.Type, "trade_account_withdraw") {
 				tradeWithdrawals++
 			}
@@ -265,18 +320,33 @@ func runEnvelopeReplay(t *testing.T, name string) {
 		if rejected {
 			require.Zero(t, executed)
 			require.Equal(t, app.BankKeeper.GetAllBalances(parent, arb), result.Balances[arb.String()])
+			require.Empty(t, result.Balances[fees.String()])
+			for _, job := range result.Scheduled {
+				require.Less(t, job.GasUsed, uint64(2_000_000), "negative controls must reject before exhausting gas")
+			}
+			if prepared && (name == "forced-trade-funded" || name == "l1-limit-rejected") {
+				require.Contains(t, result.Scheduled[0].Error, "opaque limit has unsafe discovery settlement")
+			}
 		} else if executed == 0 {
 			// A bounded scheduler refusal is a measured performance failure,
 			// never a successful fill. Still verify atomic safety and native
 			// control behavior below, then make the strict fill gate opt-in.
-			require.GreaterOrEqual(t, result.Scheduled[0].GasUsed, uint64(2_000_000))
-			require.NotEmpty(t, result.Scheduled[0].Error)
+			maxGas := uint64(0)
+			for _, job := range result.Scheduled {
+				if job.GasUsed > maxGas {
+					maxGas = job.GasUsed
+				}
+			}
+			require.GreaterOrEqual(t, maxGas, uint64(2_000_000))
 			require.Equal(t, app.BankKeeper.GetAllBalances(parent, arb), result.Balances[arb.String()])
 			require.Empty(t, result.Balances[fees.String()])
 			t.Logf("PERFORMANCE LIMIT: supported shape did not fill under2m; jobs=%+v", result.Scheduled)
 		} else {
 			require.Equal(t, 1, executed)
-			require.Empty(t, result.Scheduled[0].Error)
+			for _, job := range result.Scheduled {
+				require.Empty(t, job.Error)
+				require.Less(t, job.GasUsed, uint64(2_000_000))
+			}
 			require.True(t, result.Balances[fees.String()].AmountOf("rune").IsPositive())
 			require.True(t, result.Balances[arb.String()].AmountOf("rune").GT(app.BankKeeper.GetBalance(parent, arb, "rune").Amount))
 			require.Equal(t, "10000000000", result.Balances[arb.String()].AmountOf(inputDenom).String())

@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	tssMessages "gitlab.com/thorchain/thornode/v3/bifrost/p2p/messages"
 	"gitlab.com/thorchain/thornode/v3/common"
+	tssMessages "gitlab.com/thorchain/thornode/v3/common/tssmeta"
 )
 
 // CanonicalTssRound normalizes raw TSS round names into the canonical constants

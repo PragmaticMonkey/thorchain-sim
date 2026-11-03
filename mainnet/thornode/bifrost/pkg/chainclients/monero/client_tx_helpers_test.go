@@ -1,12 +1,20 @@
 package monero
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
+	"gitlab.com/thorchain/thornode/v3/bifrost/pkg/chainclients/monero/sidecar"
 	"gitlab.com/thorchain/thornode/v3/bifrost/thorclient"
 	stypes "gitlab.com/thorchain/thornode/v3/bifrost/thorclient/types"
 	tssp "gitlab.com/thorchain/thornode/v3/bifrost/tss/go-tss/tss"
@@ -424,4 +432,158 @@ func TestBuildOutboundObservationDoesNotSweepUnusedMaxGasForNormalOutbound(t *te
 	if got := observation.Coins.GetCoin(common.XMRAsset).Amount.Uint64(); got != 1_000 {
 		t.Fatalf("expected normal outbound amount to remain 1000, got %d", got)
 	}
+}
+
+// S22a's target-credit deferral depends on a nonempty mined migration getting
+// at least ten confirmations, even when a cap or configuration asks for fewer.
+func TestS22aMinedMigrationConfirmationFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		minimum uint64
+		cap     int64
+		want    int64
+	}{
+		{"network-floor", 0, 0, 10},
+		{"cap-below-floor", 1, 1, 10},
+		{"configured-higher-floor", 12, 1, 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault, address := testVaultPubKeyAndAddress(t)
+			bridge := &confirmationBridge{
+				asgards:        ttypes.Vaults{{PubKey: vault, PubKeyEddsa: vault, PubKeyFrost: vault}},
+				confMultiplier: int64(constants.MaxBasisPts), maxConfirmations: tc.cap,
+			}
+			client := &Client{
+				chain: common.XMRChain, cfg: config.BifrostChainConfiguration{MinConfirmations: tc.minimum},
+				thorchainBridge: bridge, vaultAddressMap: make(map[string]common.Address),
+				scanner: &Scanner{currentBlockHeight: atomic.NewInt64(100)},
+			}
+			deck := stypes.TxIn{
+				Chain: common.XMRChain,
+				TxArray: []*stypes.TxInItem{{
+					BlockHeight: 100, Sender: address.String(), To: testOutboundXMRDestination().String(),
+					Memo: "MIGRATE:12", Coins: common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(1))),
+				}},
+			}
+			required := client.GetConfirmationCount(deck)
+			if required != tc.want {
+				t.Fatalf("mined migration confirmations: got %d, want %d", required, tc.want)
+			}
+			deck.ConfirmationRequired = required
+			client.blockScanner = committedTestScanner(t, 100+required-1)
+			if client.ConfirmationCountReady(deck) {
+				t.Fatal("migration became ready before its confirmation deadline")
+			}
+			client.blockScanner = committedTestScanner(t, 100+required)
+			if !client.ConfirmationCountReady(deck) {
+				t.Fatal("migration remained held after reaching its confirmation deadline")
+			}
+		})
+	}
+}
+
+type unavailablePolicyBridge struct {
+	*confirmationBridge
+	failAsgards bool
+}
+
+func (b *unavailablePolicyBridge) GetAsgards() (ttypes.Vaults, error) {
+	if b.failAsgards {
+		return nil, errors.New("asgard policy unavailable")
+	}
+	return nil, nil
+}
+
+func (b *unavailablePolicyBridge) GetMimirWithRef(string, string) (int64, error) {
+	return 0, errors.New("mimir policy unavailable")
+}
+
+func TestConfirmationEstimationFailsClosedOnPolicyOutage(t *testing.T) {
+	for _, asgards := range []bool{true, false} {
+		if !asgards && common.CurrentChainNetwork == common.MockNet {
+			continue
+		}
+		client := &Client{chain: common.XMRChain, thorchainBridge: &unavailablePolicyBridge{confirmationBridge: &confirmationBridge{}, failAsgards: asgards}}
+		estimator, ok := any(client).(interface {
+			GetConfirmationCountWithError(stypes.TxIn) (int64, error)
+		})
+		if !ok {
+			t.Fatal("Observer needs an error-returning estimator, not a default after failed policy reads")
+		}
+		count, err := estimator.GetConfirmationCountWithError(stypes.TxIn{TxArray: []*stypes.TxInItem{{Sender: testOutboundXMRDestination().String(), Coins: common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(coinbaseThorchain()*100)))}}})
+		if err == nil || count != 0 {
+			t.Fatalf("failed policy must hold deck creation: count=%d err=%v", count, err)
+		}
+	}
+}
+
+func TestConfirmationEstimationRejectsPersistedAmountOverflow(t *testing.T) {
+	client := &Client{chain: common.XMRChain, thorchainBridge: &confirmationBridge{confMultiplier: 10000}}
+	amount := cosmos.NewUintFromBigInt(new(big.Int).Lsh(big.NewInt(1), 200))
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			t.Errorf("persisted amount must return an estimation error, not panic: %v", recovered)
+		}
+	}()
+	count, err := client.GetConfirmationCountWithError(stypes.TxIn{TxArray: []*stypes.TxInItem{{Sender: testOutboundXMRDestination().String(), Coins: common.NewCoins(common.NewCoin(common.XMRAsset, amount))}}})
+	if count != 0 || err == nil {
+		t.Fatalf("oversized confirmation count was admitted: count=%d err=%v", count, err)
+	}
+}
+
+func TestRecomputedBatchConfirmationsGateReminedOccurrence(t *testing.T) {
+	vault, _ := testVaultPubKeyAndAddress(t)
+	bridge := &confirmationBridge{asgards: ttypes.Vaults{{PubKey: vault, PubKeyEddsa: vault, PubKeyFrost: vault}}, confMultiplier: int64(constants.MaxBasisPts), maxConfirmations: 256}
+	c := &Client{logger: testLogger(), chain: common.XMRChain, cfg: config.BifrostChainConfiguration{MinConfirmations: 10}, thorchainBridge: bridge, vaultAddressMap: make(map[string]common.Address)}
+	item := &stypes.TxInItem{Tx: testXMRHash("recomputed-deposit"), BlockHeight: 100, BlockHash: testXMRHash("batch-original"), Sender: testOutboundXMRDestination().String(), Coins: common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(5*coinbaseThorchain())))}
+	oldBatch := stypes.TxIn{Chain: common.XMRChain, TxArray: []*stypes.TxInItem{item}}
+	oldRequired, err := c.GetConfirmationCountWithError(oldBatch)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), oldRequired)
+	fresh := item.Copy()
+	fresh.BlockHeight, fresh.BlockHash = 125, testXMRHash("batch-replacement")
+	companion := fresh.Copy()
+	companion.Tx = testXMRHash("new-block-companion")
+	companion.Coins = common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(25*coinbaseThorchain())))
+	newBatch := stypes.TxIn{Chain: common.XMRChain, TxArray: []*stypes.TxInItem{fresh, companion}}
+	newRequired, err := c.GetConfirmationCountWithError(newBatch)
+	require.NoError(t, err)
+	if common.CurrentChainNetwork == common.MockNet {
+		require.Equal(t, int64(10), newRequired, "mocknet's shared cap is below XMR's spendability floor")
+	} else {
+		require.Equal(t, int64(30), newRequired, "the remine's larger batch must recompute the requirement")
+		require.Greater(t, newRequired, oldRequired)
+	}
+	var tip atomic.Int64
+	tip.Store(fresh.BlockHeight + newRequired - 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/monero/chain/height" {
+			_ = json.NewEncoder(w).Encode(sidecar.ChainHeightResp{Height: tip.Load()})
+			return
+		}
+		h, parseErr := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/v1/monero/chain/block/"), 10, 64)
+		if parseErr != nil {
+			http.NotFound(w, r)
+			return
+		}
+		hash := testXMRHash("batch-tip-" + strconv.FormatInt(h, 10))
+		if h == fresh.BlockHeight {
+			hash = fresh.BlockHash
+		}
+		_ = json.NewEncoder(w).Encode(sidecar.ChainBlockResp{Height: h, Hash: hash})
+	}))
+	defer server.Close()
+	c.sidecar, err = sidecar.NewClientWithEndpoint(config.BifrostChainConfiguration{}, server.URL)
+	require.NoError(t, err)
+	c.scanner = NewScanner(testLogger(), c.sidecar, bridge, common.XMRChain, common.EmptyPubKey, 100)
+	occurrence := stypes.ObservationOccurrence{Chain: common.XMRChain, TxID: common.TxID(fresh.Tx), Height: fresh.BlockHeight, BlockHash: fresh.BlockHash, ConfirmationRequired: newRequired}
+	require.Greater(t, tip.Load(), item.BlockHeight+oldRequired, "the old deadline has already passed")
+	_, err = c.ValidateObservation(context.Background(), occurrence)
+	require.Error(t, err, "the old deadline must not mature the new occurrence")
+	require.NotErrorIs(t, err, stypes.ErrObservedTxOrphaned, "a canonical but immature remine is not an orphan")
+	tip.Store(fresh.BlockHeight + newRequired)
+	proof, err := c.ValidateObservation(context.Background(), occurrence)
+	require.NoError(t, err)
+	require.Equal(t, occurrence, proof.Occurrence)
+	require.Equal(t, tip.Load(), proof.TipHeight)
 }

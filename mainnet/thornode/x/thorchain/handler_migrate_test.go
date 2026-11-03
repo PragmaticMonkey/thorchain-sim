@@ -225,3 +225,147 @@ func (HandlerMigrateSuite) TestHandlerMigrateValidation(c *C) {
 	c.Check(result, IsNil)
 	c.Check(errors.Is(err, errInvalidMessage), Equals, true)
 }
+
+// Compatibility control for S22a: production handlers complete a migration
+// when Bifrost submits only final observations. S22a requires finality only for
+// the target credit; the source may still arrive earlier. The guard itself is
+// tested in bifrost/observer; this fixture does not run a daemon or model churn.
+type s22aMigrationFixture struct {
+	ctx            cosmos.Context
+	mgr            *Mgrs
+	nodes          NodeAccounts
+	source, target Vault
+	tx             common.Tx
+}
+
+func newS22aMigrationFixture(c *C) *s22aMigrationFixture {
+	ctx, mgr := setupManagerForTest(c)
+	ctx = ctx.WithBlockHeight(100)
+	f := &s22aMigrationFixture{ctx: ctx, mgr: mgr}
+	for range 3 {
+		node := GetRandomValidatorNode(NodeActive)
+		c.Assert(mgr.Keeper().SetNodeAccount(ctx, node), IsNil)
+		f.nodes = append(f.nodes, node)
+	}
+	f.source = NewVaultV2(1, RetiringVault, AsgardVault, GetRandomPubKey(), common.Chains{common.XMRChain}.Strings(), nil, GetRandomEd25519PubKey())
+	f.source.PubKeyFrost = GetRandomEd25519PubKey()
+	f.source.AddFunds(common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(1025))))
+	f.source.AppendPendingTxBlockHeights(12, mgr.GetConstants())
+	f.target = NewVaultV2(2, ActiveVault, AsgardVault, GetRandomPubKey(), common.Chains{common.XMRChain}.Strings(), nil, GetRandomEd25519PubKey())
+	f.target.PubKeyFrost = GetRandomEd25519PubKey()
+	c.Assert(mgr.Keeper().SetVault(ctx, f.source), IsNil)
+	c.Assert(mgr.Keeper().SetVault(ctx, f.target), IsNil)
+	sourceAddr, err := f.source.PubKeyFrost.GetAddress(common.XMRChain)
+	c.Assert(err, IsNil)
+	targetAddr, err := f.target.PubKeyFrost.GetAddress(common.XMRChain)
+	c.Assert(err, IsNil)
+	f.tx = common.NewTx(GetRandomTxHash(), sourceAddr, targetAddr,
+		common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(1024))),
+		common.Gas{common.NewCoin(common.XMRAsset, cosmos.NewUint(1))}, NewMigrateMemo(12).String())
+	txout := NewTxOut(12)
+	txout.TxArray = []TxOutItem{{
+		Chain: common.XMRChain, InHash: common.BlankTxID,
+		ToAddress: targetAddr, VaultPubKeyFrost: f.source.PubKeyFrost,
+		Coin: f.tx.Coins[0], MaxGas: f.tx.Gas, Memo: f.tx.Memo,
+	}}
+	c.Assert(mgr.Keeper().SetTxOut(ctx, txout), IsNil)
+	return f
+}
+
+func (f *s22aMigrationFixture) observe(c *C, inbound, final bool, height int64) {
+	finaliseHeight := height + 10
+	if final {
+		finaliseHeight = height
+	}
+	pubkey := f.source.PubKeyFrost
+	if inbound {
+		pubkey = f.target.PubKeyFrost
+	}
+	tx := NewObservedTx(f.tx, height, pubkey, finaliseHeight)
+	tx.XmrMinedHeight = height
+	if !inbound {
+		tx.XmrTxKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	}
+	for _, node := range f.nodes {
+		var err error
+		if inbound {
+			_, err = NewObservedTxInHandler(f.mgr).Run(f.ctx, NewMsgObservedTxIn(ObservedTxs{tx}, node.NodeAddress))
+		} else {
+			_, err = NewObservedTxOutHandler(f.mgr).Run(f.ctx, NewMsgObservedTxOut(ObservedTxs{tx}, node.NodeAddress))
+		}
+		c.Assert(err, IsNil)
+	}
+	f.ctx = f.ctx.WithBlockHeight(f.ctx.BlockHeight() + 1)
+}
+
+func (f *s22aMigrationFixture) check(c *C, source, target, gas uint64, sourceStatus VaultStatus, pending int, matched, inReverted, outReverted, inFinal, outFinal bool) {
+	k := f.mgr.Keeper()
+	from, err := k.GetVault(f.ctx, f.source.PubKeyFrost)
+	c.Assert(err, IsNil)
+	to, err := k.GetVault(f.ctx, f.target.PubKeyFrost)
+	c.Assert(err, IsNil)
+	c.Check(from.GetCoin(common.XMRAsset).Amount.Equal(cosmos.NewUint(source)), Equals, true, Commentf("source balance"))
+	c.Check(to.GetCoin(common.XMRAsset).Amount.Equal(cosmos.NewUint(target)), Equals, true, Commentf("destination balance"))
+	c.Check(from.Status, Equals, sourceStatus)
+	c.Check(to.Status, Equals, ActiveVault)
+	c.Check(from.PendingTxBlockHeights, HasLen, pending)
+	c.Check(from.HasDeficit(), Equals, false)
+	c.Check(to.HasDeficit(), Equals, false)
+	c.Check(f.mgr.GasMgr().GetGas().ToCoins().GetCoin(common.XMRAsset).Amount.Equal(cosmos.NewUint(gas)), Equals, true)
+	txout, err := k.GetTxOut(f.ctx, 12)
+	c.Assert(err, IsNil)
+	c.Assert(txout.TxArray, HasLen, 1)
+	c.Check(txout.TxArray[0].OutHash.Equals(f.tx.ID), Equals, matched)
+	in, err := k.GetObservedTxInVoter(f.ctx, f.tx.ID)
+	c.Assert(err, IsNil)
+	out, err := k.GetObservedTxOutVoter(f.ctx, f.tx.ID)
+	c.Assert(err, IsNil)
+	c.Check(in.Reverted, Equals, inReverted)
+	c.Check(out.Reverted, Equals, outReverted)
+	c.Check(in.HasFinalised(f.nodes), Equals, inFinal)
+	c.Check(out.HasFinalised(f.nodes), Equals, outFinal)
+	count := int64(0)
+	if matched {
+		count = 1
+	}
+	c.Check(from.OutboundTxCount, Equals, count)
+	c.Check(to.InboundTxCount, Equals, count)
+	c.Check(in.UpdatedVault, Equals, matched)
+}
+
+func (HandlerMigrateSuite) TestS22aMigrateDeferredFinalDeliveryCompletes(c *C) {
+	f := newS22aMigrationFixture(c)
+	// Before observations arrive, both balances and the migration are unchanged.
+	// This compatibility control delivers a final source followed by final credit.
+	f.check(c, 1025, 0, 0, RetiringVault, 1, false, false, false, false, false)
+	f.observe(c, false, true, 23)
+	f.observe(c, true, true, 23)
+	f.check(c, 0, 1024, 1, InactiveVault, 0, true, false, false, true, true)
+	f.observe(c, false, true, 23)
+	f.observe(c, true, true, 23)
+	f.check(c, 0, 1024, 1, InactiveVault, 0, true, false, false, true, true)
+}
+
+// Pin the limit of target-only S22a: a final-looking instant source quorum is
+// accepted on THORChain before the target observation and retires the source.
+func (HandlerMigrateSuite) TestS22aEarlySourceRetirementRemains(c *C) {
+	f := newS22aMigrationFixture(c)
+	f.observe(c, false, true, 100)
+	source, err := f.mgr.Keeper().GetVault(f.ctx, f.source.PubKeyFrost)
+	c.Assert(err, IsNil)
+	target, err := f.mgr.Keeper().GetVault(f.ctx, f.target.PubKeyFrost)
+	c.Assert(err, IsNil)
+	c.Assert(source.GetCoin(common.XMRAsset).Amount.IsZero(), Equals, true)
+	c.Assert(source.Status, Equals, InactiveVault)
+	c.Assert(source.PendingTxBlockHeights, HasLen, 0)
+	c.Assert(target.GetCoin(common.XMRAsset).Amount.IsZero(), Equals, true)
+	txout, err := f.mgr.Keeper().GetTxOut(f.ctx, 12)
+	c.Assert(err, IsNil)
+	c.Assert(txout.TxArray[0].OutHash.Equals(f.tx.ID), Equals, true)
+	// S22a supplies no target vote until final confirmation. Once it arrives,
+	// credit and duplicate handling still complete through the real handlers.
+	f.observe(c, true, true, 111)
+	f.check(c, 0, 1024, 1, InactiveVault, 0, true, false, false, true, true)
+	f.observe(c, true, true, 111)
+	f.check(c, 0, 1024, 1, InactiveVault, 0, true, false, false, true, true)
+}

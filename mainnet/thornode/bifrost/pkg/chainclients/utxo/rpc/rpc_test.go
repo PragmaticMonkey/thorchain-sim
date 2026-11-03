@@ -1272,3 +1272,26 @@ func (s *RPCSuite) TestFlexibleWarningsUnmarshal(c *C) {
 	w = nil
 	c.Assert(json.Unmarshal([]byte(`123`), &w), NotNil)
 }
+
+// A context ends a call's retries and their backoff, so a caller's deadline
+// bounds the whole call.
+func TestRetryContextStopsAtDeadline(t *testing.T) {
+	c := &Client{log: zerolog.Nop(), maxRetries: 9}
+	calls := 0
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := c.retryContext(ctx, func() error {
+		calls++
+		return errors.New("503 Service Unavailable")
+	})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("retries outlived the deadline: %s, %d calls", elapsed, calls)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 call before the deadline, got %d", calls)
+	}
+}

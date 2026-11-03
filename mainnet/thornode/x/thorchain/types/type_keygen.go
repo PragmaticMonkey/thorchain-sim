@@ -57,11 +57,11 @@ func getKeygenTypeFromString(t string) KeygenType {
 	}
 }
 
-// JailsLateSigners reports whether a successful keygen consensus should jail
-// members that have not yet submitted the consensus result. XMR monovault DKG
-// is intentionally slash-only because its large participant set makes brief
-// reporting skew common enough that jailing can remove an honest quorum.
-func (x KeygenType) JailsLateSigners() bool {
+// PenalizesLateSigners reports whether keygen consensus should penalize absent
+// reporters. XMR nonparticipation can follow a safe local abort and does not
+// establish fault, so XMR neither charges nor refunds absent-reporter points
+// and never imposes or releases a keygen-vote jail.
+func (x KeygenType) PenalizesLateSigners() bool {
 	return x != KeygenType_XMRMonovaultKeygen
 }
 

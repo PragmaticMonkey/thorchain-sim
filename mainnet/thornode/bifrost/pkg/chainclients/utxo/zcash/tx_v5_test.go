@@ -16,8 +16,8 @@ import (
 // before and after NU7, so the vault signs v5 under whichever branch is active; only the branch
 // commitment in the digest changes across the boundary.
 const (
-	branchNU61 uint32 = 0xc8e71055 // NU6.1, confirmed live by TestV5Zebra.
-	branchNU7  uint32 = 0x77190ad9 // NU7.
+	branchNU6 uint32 = 0xc8e71055 // NU6 branch id; a valid pre-NU7 transaction branch.
+	branchNU7 uint32 = 0x77190ad9 // NU7.
 )
 
 type v5Vector struct {
@@ -249,7 +249,7 @@ func sighashesV5(t *testing.T, tx *Tx, previous []*wire.TxOut) [][]byte {
 // bytes once they agree the outbound height (and thus the branch), and the digest is bound to
 // that branch.
 func TestV5BranchFlipDeterminism(t *testing.T) {
-	txA, previous := sampleV5Tx(branchNU61)
+	txA, previous := sampleV5Tx(branchNU6)
 	txB, _ := sampleV5Tx(branchNU7)
 
 	rawA, rawB := serializeV5(t, txA), serializeV5(t, txB)
@@ -264,7 +264,7 @@ func TestV5BranchFlipDeterminism(t *testing.T) {
 			t.Fatalf("branch flip changed byte %d outside the branch field", i)
 		}
 	}
-	if binary.LittleEndian.Uint32(rawA[8:12]) != branchNU61 || binary.LittleEndian.Uint32(rawB[8:12]) != branchNU7 {
+	if binary.LittleEndian.Uint32(rawA[8:12]) != branchNU6 || binary.LittleEndian.Uint32(rawB[8:12]) != branchNU7 {
 		t.Fatal("branch not committed in header")
 	}
 
@@ -286,7 +286,7 @@ func TestV5BranchFlipDeterminism(t *testing.T) {
 		}
 	}
 	// Flipping the branch back reproduces the original digests exactly (determinism).
-	txBackA, _ := sampleV5Tx(branchNU61)
+	txBackA, _ := sampleV5Tx(branchNU6)
 	if !bytes.Equal(serializeV5(t, txBackA), rawA) {
 		t.Fatal("same branch is not deterministic")
 	}
@@ -302,7 +302,7 @@ func TestV5BranchFlipDeterminism(t *testing.T) {
 // expiry) is unchanged, but the new branch yields different signing digests, a different txid and
 // different wire bytes, each internally consistent and still a valid v5 transaction.
 func TestV5ResignAcrossBoundary(t *testing.T) {
-	txNU6, previous := sampleV5Tx(branchNU61)
+	txNU6, previous := sampleV5Tx(branchNU6)
 	txNU7, _ := sampleV5Tx(branchNU7)
 
 	for _, tc := range []struct {

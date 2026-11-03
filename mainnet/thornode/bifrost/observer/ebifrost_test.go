@@ -294,6 +294,8 @@ func (s *ObserverSuite) TestAttestedTxWorkflow(c *C) {
 	// First validator observes and attests the transaction
 	err := attestationGossips[0].AttestObservedTx(ctx, &testTx, true, false)
 	c.Assert(err, IsNil)
+	testKey, keyErr := observedTxKey(testTx, true, false)
+	c.Assert(keyErr, IsNil)
 
 	logger.Info().Msg("First validator attested")
 
@@ -314,7 +316,7 @@ func (s *ObserverSuite) TestAttestedTxWorkflow(c *C) {
 				atg.mu.Unlock()
 				return false
 			}
-			ots, ok := atg.observedTxs[txKey{Chain: common.BTCChain, ID: testTx.Tx.ID, UniqueHash: testTx.Tx.Hash(1), Finalized: false, Inbound: true}]
+			ots, ok := atg.observedTxs[testKey]
 			if !ok {
 				atg.mu.Unlock()
 				return false
@@ -404,10 +406,32 @@ func (s *ObserverSuite) TestAttestedTxWorkflow(c *C) {
 		}
 	}
 
+	// Injection readiness only proves that quorum arrived. The final
+	// post-quorum delivery on each gossip instance is asynchronous, so wait for
+	// every local state to finish flushing before asserting its sent markers.
+	pollForCondition(c, "all validators to flush attestation evidence", func() bool {
+		for _, atg := range attestationGossips {
+			atg.mu.Lock()
+			ots, ok := atg.observedTxs[testKey]
+			if !ok {
+				atg.mu.Unlock()
+				return false
+			}
+			ots.mu.Lock()
+			flushed := ots.UnsentCount() == 0
+			ots.mu.Unlock()
+			atg.mu.Unlock()
+			if !flushed {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, 100*time.Millisecond)
+
 	for _, atg := range attestationGossips {
 		atg.mu.Lock()
 		c.Assert(len(atg.observedTxs), Equals, 1)
-		ots, ok := atg.observedTxs[txKey{Chain: common.BTCChain, ID: testTx.Tx.ID, UniqueHash: testTx.Tx.Hash(1), Finalized: false, Inbound: true}]
+		ots, ok := atg.observedTxs[testKey]
 		c.Assert(ok, Equals, true)                    // Should have the tx in the observed txs map
 		ots.mu.Lock()                                 // Should have the tx in the observed txs map
 		c.Assert(ots.attestations, HasLen, 4)         // Should have 4 attestations

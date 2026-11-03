@@ -74,7 +74,7 @@ func TestXMRCommittedAuthorityImmediateImport(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("three source-vault shares must authorize import even when the first two are committed")
 	}
-	require.True(t, observedXMRPayloadApplied(t, ag, observedTxKey(observed, false, false)))
+	require.True(t, observedXMRPayloadApplied(t, ag, mustObservedTxKey(t, observed, false, false)))
 }
 
 func TestXMRCommittedAuthorityReconciliation(t *testing.T) {
@@ -101,7 +101,7 @@ func TestXMRCommittedAuthorityReconciliation(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return len(ag.applySpentRefsSem) == 0 }, time.Second, time.Millisecond)
 	commitAuthorityTestShares(t, ag, observed, shares[0].Attestation, shares[1].Attestation, shares[2].Attestation)
-	key := observedTxKey(observed, false, false)
+	key := mustObservedTxKey(t, observed, false, false)
 	state := ag.observedTxs[key]
 	state.mu.Lock()
 	remaining := state.AttestationsCopy()
@@ -192,7 +192,7 @@ func TestXMRCommittedAuthorityHistoricalCombination(t *testing.T) {
 		t.Fatal("committed live shares and the historical certificate must combine to authorize import")
 	}
 	require.Len(t, ag.historicalXMRSpentRefAttestations(payloadHash), 2)
-	require.True(t, observedXMRPayloadApplied(t, ag, observedTxKey(observed, false, false)))
+	require.True(t, observedXMRPayloadApplied(t, ag, mustObservedTxKey(t, observed, false, false)))
 }
 
 func TestXMRCommittedAuthorityRetention(t *testing.T) {
@@ -246,7 +246,11 @@ func TestXMRCommittedAuthorityRetention(t *testing.T) {
 			assert.True(t, state.ExpiredAfterQuorum(lateTimeout, nonQuorumTimeout))
 			state.firstAttestationObserved = time.Now().Add(-nonQuorumTimeout - time.Second)
 			state.quorumAttestationsSent = time.Now()
-			assert.False(t, state.ExpiredAfterQuorum(lateTimeout, nonQuorumTimeout), "other observations must retain their existing expiry rules")
+			// Never-delivered buckets are bounded by first-observation age: the
+			// fork's attestation-integrity hardening expires states whose evidence
+			// was never successfully delivered after NonQuorumTimeout, whatever
+			// the item type (recovery is the documented restart and re-share path).
+			assert.True(t, state.ExpiredAfterQuorum(lateTimeout, nonQuorumTimeout), "never-delivered observations expire NonQuorumTimeout after first observation")
 		})
 	}
 	fee := NewAttestationStatePool[*common.NetworkFee]().NewAttestationState(&common.NetworkFee{Chain: common.XMRChain})
@@ -254,7 +258,7 @@ func TestXMRCommittedAuthorityRetention(t *testing.T) {
 	assert.True(t, fee.ExpiredAfterQuorum(lateTimeout, nonQuorumTimeout))
 	fee.firstAttestationObserved = time.Now().Add(-nonQuorumTimeout - time.Second)
 	fee.quorumAttestationsSent = time.Now()
-	assert.False(t, fee.ExpiredAfterQuorum(lateTimeout, nonQuorumTimeout), "other item types must retain their existing expiry rules")
+	assert.True(t, fee.ExpiredAfterQuorum(lateTimeout, nonQuorumTimeout), "never-delivered buckets of any item type expire NonQuorumTimeout after first observation")
 }
 
 func committedAuthorityTestShares(t *testing.T, observed common.ObservedTx) (common.PubKeys, []common.AttestTx) {

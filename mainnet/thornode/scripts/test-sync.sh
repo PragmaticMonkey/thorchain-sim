@@ -61,6 +61,9 @@ if [ ! -d "${NET_DIR}/data" ]; then
 fi
 
 # build and start thornode
+# Must match the name the Makefile tags: CI_REGISTRY_IMAGE when set (a fork's
+# own registry), the upstream published name otherwise.
+IMAGE_NAME=${CI_REGISTRY_IMAGE:-registry.gitlab.com/thorchain/thornode}
 BUILDTAG=${NET} BRANCH=${NET} make docker-gitlab-build
 docker run --rm "${EXTRA_ARGS[@]}" \
   -v "$(pwd)/${NET_DIR}/data:/root/.thornode" \
@@ -68,4 +71,4 @@ docker run --rm "${EXTRA_ARGS[@]}" \
   -e "NET=${NET}" \
   -p 1317:1317 \
   -p 27147:27147 \
-  "registry.gitlab.com/thorchain/thornode:${NET}"
+  "${IMAGE_NAME}:${NET}"

@@ -939,7 +939,7 @@ func (vm *SwapQueueAdv) EndBlock(ctx cosmos.Context, mgr Manager, telemetryEnabl
 
 			// make the primary swap using the cached context
 			var settleMsg string
-			_, emit, effectiveInput, handleErr := swapHandler.runWithEmitAndInput(cacheCtx, msg)
+			_, emit, effectiveInput, intermediateRune, handleErr := swapHandler.runWithEmitAndInput(cacheCtx, msg)
 			// Every handler invocation consumes execution budget. State progression
 			// may still be skipped for failed market swaps on rapid iterations, but
 			// failures must not make MaxSwapsPerBlock ineffective as a CPU bound.
@@ -975,6 +975,7 @@ func (vm *SwapQueueAdv) EndBlock(ctx cosmos.Context, mgr Manager, telemetryEnabl
 				// Update state for successful swap execution (in memory only)
 				msg.State.In = msg.State.In.Add(effectiveInput)
 				msg.State.Out = msg.State.Out.Add(emit)
+				msg.State.IntermediateRune = msg.State.GetIntermediateRuneOrZero().Add(intermediateRune)
 
 				// Update count/height and save swap state in the cache context so
 				// it commits atomically with pool changes. This prevents state

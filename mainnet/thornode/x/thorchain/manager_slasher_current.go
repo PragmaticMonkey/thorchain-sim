@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -307,6 +308,14 @@ func (s *SlasherImpl) LackSigning(ctx cosmos.Context, mgr Manager) error {
 		}
 	}
 
+	// Parked items are rechecked whatever MaxOutboundAttempts is now: changing
+	// it must not release an item that another vault's payment still holds.
+	if parked, err := s.keeper.GetParkedOutboundHeight(ctx); err != nil || parked >= ctx.BlockHeight() {
+		if err := s.recheckParkedOutbounds(ctx, mgr, signingTransPeriod); err != nil {
+			resultErr = err
+		}
+	}
+
 	// Each pass examines a different TxOut batch and processes items whose
 	// timing class matches the pass. Standard outbounds are checked at the
 	// SigningTransactionPeriod. XMR, EVM aggregator, and EVM token outbounds
@@ -517,7 +526,22 @@ func (s *SlasherImpl) LackSigning(ctx cosmos.Context, mgr Manager) error {
 						}
 					}
 					vaultBalance := vault.GetCoin(toi.Coin.Asset).Amount
-					if vaultBalance.GTE(requiredAmount) {
+					// EndBlock never re-prices a retired vault refund: its payout
+					// may already be signed, and the vault holds only the inbound.
+					// While attempts remain, the refund stays on the vault that
+					// holds its coins, since the signer tolerates some gas rise and
+					// gas falls again. On its last attempt, a gas budget that
+					// current gas has outgrown cannot be signed there, so let
+					// active-vault recovery fund the outbound rather than drop it.
+					gasBudgetFits := true
+					if toi.Coin.Asset.IsGasAsset() && attempts+1 >= maxRetiredVaultRecoveryAttempts {
+						latestMaxGas, gasErr := mgr.GasMgr().GetMaxGas(ctx, toi.Chain)
+						if gasErr == nil && latestMaxGas.Asset.Equals(toi.Coin.Asset) {
+							budget := toi.MaxGas.ToCoins().GetCoin(toi.Coin.Asset).Amount
+							gasBudgetFits = latestMaxGas.Amount.LTE(budget)
+						}
+					}
+					if vaultBalance.GTE(requiredAmount) && gasBudgetFits {
 						// Vault still has funds — reschedule to the same vault for signing.
 						err = mgr.TxOutStore().UnSafeAddTxOutItem(ctx, mgr, toi, rescheduleHeight)
 						if err != nil {
@@ -534,14 +558,30 @@ func (s *SlasherImpl) LackSigning(ctx cosmos.Context, mgr Manager) error {
 						continue
 					}
 
-					// Vault has been drained — fall through to active vault selection.
-					ctx.Logger().Info("inactive vault has insufficient funds, reassigning to active vault",
+					// Vault has been drained, or the refund's gas budget is outgrown —
+					// fall through to active vault selection.
+					ctx.Logger().Info("inactive vault cannot fund outbound, reassigning to active vault",
+						"gas_budget_fits", gasBudgetFits,
 						"hash", toi.InHash,
 						"vault", vault.PubKey,
 						"asset", toi.Coin.Asset,
 						"required", requiredAmount,
 						"available", vaultBalance)
 				}
+
+				// The observed-outbound evidence is read at most once per item and
+				// shared by the recovery and reassignment decisions below.
+				var evidence *outboundObservationEvidence
+				observationEvidence := func() outboundObservationEvidence {
+					if evidence == nil {
+						e := s.evaluateOutboundObservations(ctx, mgr, vault, itemSigningTransPeriod, toi)
+						evidence = &e
+					}
+					return *evidence
+				}
+				keepVaultForRecovery := false
+				itemRescheduleHeight := rescheduleHeight
+				parked := false
 
 				if maxOutboundAttempts > 0 && durableKeepVault {
 					// A durable copy may still land, so there is no treasury recovery; surface
@@ -563,51 +603,131 @@ func (s *SlasherImpl) LackSigning(ctx cosmos.Context, mgr Manager) error {
 				if maxOutboundAttempts > 0 && !durableKeepVault {
 					age := ctx.BlockHeight() - voter.FinalisedHeight
 					attempts := age / itemSigningTransPeriod
+					// Each batch is examined exactly once, so leaving this branch
+					// with a bare continue would end the item: neither paid, nor
+					// recovered, nor examined again. When recovery has to wait, or
+					// cannot be queued, the item falls through to the normal
+					// reschedule and comes back next signing period for a fresh
+					// decision; attempts keeps counting from the inbound, so
+					// recovery runs as soon as nothing holds it back.
+					//
+					// The assigned vault's own payment earns a reschedule: that
+					// keeps the item on the same vault, whose UTXOs, nonce and
+					// signer cache stop a second payment. Durable evidence of
+					// another payment (another vault's committed payment, a
+					// finalised payment, a recorded OutTx, an unreadable voter)
+					// cannot stay with the vault that paid, and a reschedule would
+					// reassign the item to a fresh vault and pay it again, so the
+					// item is dropped, as it was before deferral existed. A lone
+					// report that another vault paid is not durable: any active
+					// node can file one, so it only holds recovery while its window
+					// is open. Meanwhile the item stays on its assigned vault but is
+					// parked rather than signed, since that vault's signers may not
+					// know of the other payment; recheckParkedOutbounds decides
+					// again before it becomes signable.
+					//
+					// Durable evidence is bounded by twice MaxOutboundAttempts:
+					// it can outlive the observation window and must not retry
+					// forever. A sub-majority window expires on its own clock, so
+					// it keeps being checked even if the inbound is already old.
+					// Recovering on real evidence would pay a second time.
 					if attempts >= maxOutboundAttempts {
-						// Skip treasury recovery if there's already an outbound associated or
-						// a non-stale observation of the outbound (outbound is in progress).
-						hasOutboundAssociated := len(voter.OutTxs) > 0
-						hasOutboundObservation := s.hasActiveOutboundObservation(ctx, mgr, itemSigningTransPeriod, voter.FinalisedHeight, toi.InHash)
-						if hasOutboundAssociated || hasOutboundObservation {
-							ctx.Logger().Info("skipping treasury recovery, outbound in progress",
+						hasOutboundAssociated := voterOutTxsMayPayItem(ctx, mgr, voter, toi)
+						deferRecovery := hasOutboundAssociated || observationEvidence().blocksRecovery()
+						switch {
+						case deferRecovery && attempts >= 2*maxOutboundAttempts &&
+							(hasOutboundAssociated || observationEvidence().durableRecoveryEvidence()):
+							ctx.Logger().Info("txn dropped, treasury recovery deferred past max attempts",
 								"hash", toi.InHash,
-								"has_outbound", hasOutboundAssociated,
-								"has_observation", hasOutboundObservation)
+								"attempts", attempts,
+								"has_outbound", hasOutboundAssociated)
+							telemetry.IncrCounterWithLabels(
+								[]string{"thornode", "outbound", "abandoned"},
+								float32(1),
+								[]metrics.Label{
+									telemetry.NewLabel("chain", toi.Chain.String()),
+									telemetry.NewLabel("asset", toi.Coin.Asset.String()),
+									telemetry.NewLabel("reason", "recovery_deferred_max_attempts"),
+								},
+							)
 							continue
-						}
-
-						// For user-facing outbounds (refund, outbound, ragnarok), send to treasury recovery
-						if memo.IsOutbound() {
+						case deferRecovery && !observationEvidence().blocksReassignment() &&
+							(hasOutboundAssociated || observationEvidence().durableRecoveryEvidence()):
+							ctx.Logger().Info("txn dropped, outbound may have been paid by another vault",
+								"hash", toi.InHash,
+								"attempts", attempts,
+								"has_outbound", hasOutboundAssociated)
+							telemetry.IncrCounterWithLabels(
+								[]string{"thornode", "outbound", "abandoned"},
+								float32(1),
+								[]metrics.Label{
+									telemetry.NewLabel("chain", toi.Chain.String()),
+									telemetry.NewLabel("asset", toi.Coin.Asset.String()),
+									telemetry.NewLabel("reason", "recovery_evidence_unattributed"),
+								},
+							)
+							continue
+						case deferRecovery:
+							ctx.Logger().Info("deferring treasury recovery, assigned vault may have sent the outbound",
+								"hash", toi.InHash,
+								"has_outbound", hasOutboundAssociated)
+							keepVaultForRecovery = true
+							if !observationEvidence().assignedCommitted() &&
+								(hasOutboundAssociated || observationEvidence().durableRecoveryEvidence() ||
+									observationEvidence().otherVaultEvidence()) {
+								// Another payment may already cover the item, and its
+								// assigned vault's signers may not know of it. A
+								// sub-majority report that the assigned vault paid
+								// does not change that: any active node can file one.
+								// Park it a signing period ahead instead of asking for
+								// a signature now; recheckParkedOutbounds decides
+								// again, on the same evidence, before it becomes
+								// signable.
+								itemRescheduleHeight = max(rescheduleHeight, ctx.BlockHeight()+parkedOutboundBlocks(ctx, s.keeper))
+								parked = true
+							}
+						case memo.IsOutbound():
+							// For user-facing outbounds (refund, outbound, ragnarok), send to treasury recovery
 							treasuryErr := s.sendFailedOutboundToTreasury(ctx, mgr, toi, vault, memo)
-							switch {
-							case errors.Is(treasuryErr, errRecoveryTxIDExhausted):
-								// Every recovery ID for this height is taken; reschedule so
-								// recovery is retried at a later height with fresh IDs.
+							if treasuryErr == nil {
+								txs.TxArray[i].OutHash = common.BlankTxID
+								continue
+							}
+							if errors.Is(treasuryErr, errRecoveryTxIDExhausted) {
+								// Every recovery ID for this height is taken; the item is
+								// rescheduled below so recovery is retried at a later
+								// height with fresh IDs. The failure is height-scoped, so
+								// the retry limit below does not apply to it.
 								ctx.Logger().Info("recovery swap ids exhausted, rescheduling for retry", "hash", toi.InHash)
-								err = mgr.TxOutStore().UnSafeAddTxOutItem(ctx, mgr, toi, rescheduleHeight)
-								if err != nil {
-									ctx.Logger().Error("fail to add outbound to queue for recovery retry", "error", err)
-									resultErr = fmt.Errorf("failed to add outbound to queue for recovery retry: %w", err)
-								} else {
-									txs.TxArray[i].OutHash = common.BlankTxID
-								}
-							case treasuryErr != nil:
-								ctx.Logger().Error("failed to send outbound to treasury recovery", "error", treasuryErr, "hash", toi.InHash)
-								// max attempts reached AND recovery could not be
-								// queued: the funds are stranded with no further
-								// mechanism
+								keepVaultForRecovery = true
+								break
+							}
+							if attempts >= 2*maxOutboundAttempts {
+								ctx.Logger().Error("txn dropped, treasury recovery retry limit reached", "hash", toi.InHash, "error", treasuryErr)
 								telemetry.IncrCounterWithLabels(
-									[]string{"thornode", "outbound", "treasury_recovery_failed"},
-									float32(1),
+									[]string{"thornode", "outbound", "abandoned"}, float32(1),
 									[]metrics.Label{
 										telemetry.NewLabel("chain", toi.Chain.String()),
 										telemetry.NewLabel("asset", toi.Coin.Asset.String()),
+										telemetry.NewLabel("reason", "treasury_recovery_retry_limit"),
 									},
 								)
-							default:
-								txs.TxArray[i].OutHash = common.BlankTxID
+								continue
 							}
-						} else {
+							keepVaultForRecovery = true
+							ctx.Logger().Error("failed to send outbound to treasury recovery, rescheduling", "error", treasuryErr, "hash", toi.InHash)
+							// max attempts reached AND recovery could not be
+							// queued: the item is rescheduled below and recovery
+							// is retried next signing period
+							telemetry.IncrCounterWithLabels(
+								[]string{"thornode", "outbound", "treasury_recovery_failed"},
+								float32(1),
+								[]metrics.Label{
+									telemetry.NewLabel("chain", toi.Chain.String()),
+									telemetry.NewLabel("asset", toi.Coin.Asset.String()),
+								},
+							)
+						default:
 							// For non-outbound transactions (shouldn't happen often), just log and drop
 							ctx.Logger().Info("txn dropped, too many attempts (non-outbound)", "hash", toi.InHash)
 							telemetry.IncrCounterWithLabels(
@@ -619,12 +739,12 @@ func (s *SlasherImpl) LackSigning(ctx cosmos.Context, mgr Manager) error {
 									telemetry.NewLabel("reason", "non_outbound_max_attempts"),
 								},
 							)
+							continue
 						}
-						continue
 					}
 				}
 
-				if !frozen && !durableKeepVault && s.needsNewVault(ctx, mgr, vault, itemSigningTransPeriod, voter.FinalisedHeight, toi) {
+				if !frozen && !durableKeepVault && !keepVaultForRecovery && !observationEvidence().blocksReassignment() {
 					var active types.Vaults
 					active, err = s.keeper.GetAsgardVaultsByStatus(ctx, ActiveVault)
 					if err != nil {
@@ -787,7 +907,11 @@ func (s *SlasherImpl) LackSigning(ctx cosmos.Context, mgr Manager) error {
 				// Apply memoless outbound logic before rescheduling
 				applyMemolessOutboundLogic(mgr.GetVersion(), &toi, enableMemolessOutbound)
 
-				err = mgr.TxOutStore().UnSafeAddTxOutItem(ctx, mgr, toi, rescheduleHeight)
+				if parked {
+					err = parkOutbound(ctx, mgr, toi, itemRescheduleHeight)
+				} else {
+					err = mgr.TxOutStore().UnSafeAddTxOutItem(ctx, mgr, toi, itemRescheduleHeight)
+				}
 				if err != nil {
 					ctx.Logger().Error("fail to add outbound to queue", "error", err)
 					resultErr = fmt.Errorf("failed to add outbound to queue: %w", err)
@@ -833,6 +957,139 @@ func (s *SlasherImpl) LackSigning(ctx cosmos.Context, mgr Manager) error {
 	}
 
 	return resultErr
+}
+
+// parkedOutboundBlocks is how far ahead LackSigning parks an item that another
+// vault's payment report holds. It stays within MaxTxOutOffset so the
+// pending-liability scan, which stops at the first empty block past that
+// offset, still counts the parked item; outbound matching looks this far ahead
+// so a late payment of a parked item still matches it.
+func parkedOutboundBlocks(ctx cosmos.Context, k keeper.Keeper) int64 {
+	blocks := k.GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+	if offset := k.GetConfigInt64(ctx, constants.MaxTxOutOffset); offset > 0 && offset < blocks {
+		blocks = offset
+	}
+	return max(blocks, 1)
+}
+
+// parkedOutboundLookahead is how far ahead outbound matching must look for a
+// parked item: up to the furthest height any item is parked at. It follows the
+// recorded parked items, not MaxOutboundAttempts, so items parked before the
+// setting is turned off still match a late payment; with nothing parked ahead
+// it is zero.
+func parkedOutboundLookahead(ctx cosmos.Context, k keeper.Keeper) int64 {
+	parked, err := k.GetParkedOutboundHeight(ctx)
+	if err != nil {
+		ctx.Logger().Error("fail to get parked outbound height", "error", err)
+		return parkedOutboundBlocks(ctx, k)
+	}
+	return max(parked-ctx.BlockHeight(), 0)
+}
+
+// parkOutbound queues toi at height as a parked item, and records the height so
+// outbound matching keeps looking that far ahead and recheckParkedOutbounds
+// runs when it comes due.
+func parkOutbound(ctx cosmos.Context, mgr Manager, toi TxOutItem, height int64) error {
+	toi.Parked = true
+	if err := mgr.TxOutStore().UnSafeAddTxOutItem(ctx, mgr, toi, height); err != nil {
+		return err
+	}
+	parked, err := mgr.Keeper().GetParkedOutboundHeight(ctx)
+	if err != nil {
+		ctx.Logger().Error("fail to get parked outbound height", "error", err)
+	}
+	if height > parked {
+		mgr.Keeper().SetParkedOutboundHeight(ctx, height)
+	}
+	return nil
+}
+
+// recheckParkedOutbounds decides again on the parked items that become
+// signable at this height, before bifrost can read them. LackSigning parks an
+// item past MaxOutboundAttempts that another vault may have paid, rather than
+// have its assigned vault sign it while that payment may still land; the
+// evidence can resolve while it is parked. Items are recognised by their
+// parked mark, not by MaxOutboundAttempts, so changing that setting cannot
+// release one unchecked.
+//
+// Once another payment is committed, finalised or recorded, the item is
+// dropped as LackSigning drops it. While another vault's report is still in
+// its window, or a sub-majority report that the assigned vault paid stands
+// against durable evidence, the item is parked for another signing period:
+// that report may be forged, but it may also be the payment that this item
+// still needs to match. Otherwise the item is left to be signed and examined by
+// LackSigning as usual.
+func (s *SlasherImpl) recheckParkedOutbounds(ctx cosmos.Context, mgr Manager, signingTransPeriod int64) error {
+	txs, err := s.keeper.GetTxOut(ctx, ctx.BlockHeight())
+	if err != nil {
+		return fmt.Errorf("fail to get txout from block height(%d): %w", ctx.BlockHeight(), err)
+	}
+	changed := false
+	for i, toi := range txs.TxArray {
+		if !toi.Parked || !toi.OutHash.IsEmpty() {
+			continue
+		}
+		release := func() {
+			txs.TxArray[i].Parked = false
+			changed = true
+		}
+		voter, err := s.keeper.GetObservedTxInVoter(ctx, toi.InHash)
+		if err != nil {
+			release()
+			continue
+		}
+		vault, err := s.keeper.GetVault(ctx, toi.VaultPubKey)
+		if err != nil {
+			release()
+			continue
+		}
+		// No SOL durable-nonce check here: an item at this height has not been
+		// signable since it was parked or scheduled, so no copy of it can have
+		// been issued that keeping it on its vault would protect. A copy that
+		// landed is finalised evidence, which drops the item below.
+		evidence := s.evaluateOutboundObservations(ctx, mgr, vault, txOutSigningPeriod(toi, signingTransPeriod), toi)
+		if evidence.assignedCommitted() {
+			release()
+			continue
+		}
+		hasOutboundAssociated := voterOutTxsMayPayItem(ctx, mgr, voter, toi)
+		durable := hasOutboundAssociated || evidence.durableRecoveryEvidence()
+		if durable && !evidence.assignedWindow {
+			ctx.Logger().Info("parked txn dropped, outbound may have been paid by another vault",
+				"hash", toi.InHash,
+				"has_outbound", hasOutboundAssociated)
+			telemetry.IncrCounterWithLabels(
+				[]string{"thornode", "outbound", "abandoned"},
+				float32(1),
+				[]metrics.Label{
+					telemetry.NewLabel("chain", toi.Chain.String()),
+					telemetry.NewLabel("asset", toi.Coin.Asset.String()),
+					telemetry.NewLabel("reason", "recovery_evidence_unattributed"),
+				},
+			)
+			txs.TxArray[i].OutHash = common.BlankTxID
+			changed = true
+			continue
+		}
+		if !durable && !evidence.otherVaultWindow {
+			release()
+			continue
+		}
+		if err := parkOutbound(ctx, mgr, toi, ctx.BlockHeight()+parkedOutboundBlocks(ctx, s.keeper)); err != nil {
+			// Leave the item where it is; LackSigning examines it next period.
+			ctx.Logger().Error("fail to park outbound", "hash", toi.InHash, "error", err)
+			release()
+			continue
+		}
+		txs.TxArray[i].OutHash = common.BlankTxID
+		changed = true
+	}
+	if changed {
+		if err := s.keeper.SetTxOut(ctx, txs); err != nil {
+			return fmt.Errorf("fail to save tx out : %w", err)
+		}
+	}
+	return nil
 }
 
 // getOriginalSwapDetails retrieves the original swap transaction details for a failed outbound
@@ -1364,36 +1621,301 @@ func (s *SlasherImpl) updatePoolFromSlash(ctx cosmos.Context, pool types.Pool, s
 	}
 }
 
-// hasActiveOutboundObservation reports whether an observed link should still
-// block MaxOutboundAttempts recovery. Fresh or finalised observations remain a
-// double-send guard; only stale non-finalised observations are ignored.
-func (s *SlasherImpl) hasActiveOutboundObservation(ctx cosmos.Context, mgr Manager, staleSigningTransPeriod, startHeight int64, inHash common.TxID) bool {
-	outhashes := mgr.Keeper().GetObservedLink(ctx, inHash)
-	for _, hash := range outhashes {
+// outboundObservationEvidence summarises what the observed outbound links for
+// an inbound say about whether a scheduled TxOutItem has already left a vault.
+//
+// A link is recorded on the first attestation of an outbound, before its voter
+// reaches consensus, so a link on its own proves nothing. Each observation is
+// weighed by who attests it: the active set's consensus, or a majority of the
+// sending vault's own members. Only observations whose own memo names the
+// inbound and whose payload fulfils the item are counted.
+type outboundObservationEvidence struct {
+	// unreadable is set when a linked outbound voter could not be read.
+	unreadable bool
+	// finalised is set when a finalised consensus observation pays the item.
+	finalised bool
+	// otherVaultFinalised is set when that finalised observation names a
+	// sender other than the assigned vault.
+	otherVaultFinalised bool
+	// assignedConsensus is set when the active set reached non-final consensus
+	// that the assigned vault paid the item.
+	assignedConsensus bool
+	// assignedMajority is set when a simple majority of the assigned vault's
+	// members report that it paid the item.
+	assignedMajority bool
+	// assignedWindow is set while a sub-majority report that the assigned vault
+	// paid the item is inside its bounded waiting window.
+	assignedWindow bool
+	// otherVaultCommitted is set when consensus, or a majority of the sending
+	// vault's own members, reports that another vault paid the item.
+	otherVaultCommitted bool
+	// otherVaultWindow is set while a sub-majority report that another vault
+	// paid the item is inside that vault's bounded waiting window.
+	otherVaultWindow bool
+}
+
+// blocksReassignment reports whether the item must stay with its assigned
+// vault. Only a payment from the assigned vault fulfils the item, so a payment
+// from any other vault (for instance the finalised sibling of a split outbound)
+// leaves it unfulfilled and still reassignable.
+func (e outboundObservationEvidence) blocksReassignment() bool {
+	return e.assignedCommitted() || e.assignedWindow
+}
+
+// assignedCommitted reports whether consensus, or a majority of the assigned
+// vault's own members, reports that the assigned vault paid the item. Unlike a
+// sub-majority report, no single node can forge it.
+func (e outboundObservationEvidence) assignedCommitted() bool {
+	return e.assignedConsensus || e.assignedMajority
+}
+
+// otherVaultEvidence reports whether another vault may have paid the item.
+func (e outboundObservationEvidence) otherVaultEvidence() bool {
+	return e.otherVaultCommitted || e.otherVaultWindow || e.otherVaultFinalised
+}
+
+// blocksRecovery reports whether MaxOutboundAttempts treasury recovery must be
+// deferred. Recovery cannot be undone, so it takes the wider net: anything that
+// blocks reassignment, a finalised payment, another vault's committed payment
+// or report still inside its waiting window, or a linked voter that could not
+// be read.
+func (e outboundObservationEvidence) blocksRecovery() bool {
+	return e.blocksReassignment() || e.finalised || e.otherVaultCommitted || e.otherVaultWindow || e.unreadable
+}
+
+// A waiting window closes on its outbound observation clock. It must not
+// permanently abandon an item merely because its inbound is already old.
+func (e outboundObservationEvidence) durableRecoveryEvidence() bool {
+	return e.assignedConsensus || e.assignedMajority || e.finalised || e.otherVaultCommitted || e.unreadable
+}
+
+// evaluateOutboundObservations weighs every observed outbound link for
+// toi.InHash against toi and the vault it is assigned to.
+//
+// Non-finalised observations only count while fresh: they expire
+// staleOutboundObservationSigningPeriods signing periods after the outbound
+// voter reached consensus or, before consensus, after it was first observed.
+// The age is measured on the outbound's own clock, never on the inbound's, so
+// a broadcast made long after its inbound still gets the full window.
+//
+// A sub-majority report from the assigned vault only earns a bounded waiting
+// window for the rest of the observations to arrive. That window is anchored
+// on the earliest such link, whether or not it is still fresh, so it runs once
+// per inbound and later links cannot extend it. A sub-majority report from any
+// other vault (for instance one the item was reassigned away from) earns that
+// vault its own such window, anchored on the earliest link its own members
+// signed; only those members count, so a node can open windows only for the
+// vaults it belongs to, and a link naming another vault cannot close or extend
+// it. These windows hold only recovery, since a payment from another vault
+// never fulfils the item.
+//
+// A finalised payment, or another vault's committed one, counts only if every
+// look-alike action of the inbound (an equal split part to the same
+// destination) can have such a payment of its own: otherwise the payment may be
+// a twin's and says nothing about toi.
+func (s *SlasherImpl) evaluateOutboundObservations(ctx cosmos.Context, mgr Manager, vault Vault, signingTransPeriod int64, toi TxOutItem) outboundObservationEvidence {
+	var evidence outboundObservationEvidence
+	assignedMembers := vaultMemberAddresses(vault)
+	namesInbound := outboundMemoNamesInbound(ctx, mgr, toi.InHash)
+
+	windowAnchor := int64(0)
+	// Each other vault's window, keyed by its pubkey, and whether it is open.
+	otherWindowAnchors := make(map[string]int64)
+	otherWindowOpen := make(map[string]bool)
+	var finalisedPayments []ObservedTx
+	// committedPayments holds one payment per non-finalised voter that
+	// consensus, or a majority of its sending vault, commits to. A payment
+	// that fits toi counts only from another vault: the assigned vault's is
+	// assignedConsensus. A payment that does not fit toi is kept as a
+	// sibling's, which can show that a payment fitting both is toi's.
+	var committedPayments []ObservedTx
+	for _, hash := range mgr.Keeper().GetObservedLink(ctx, toi.InHash) {
 		voter, err := mgr.Keeper().GetObservedTxOutVoter(ctx, hash)
 		if err != nil {
 			ctx.Logger().Error("fail to get txout voter", "hash", hash, "error", err)
-			return true
-		}
-		staleStatus := s.staleNonFinalOutboundObservation(ctx, voter, staleSigningTransPeriod, startHeight)
-		if staleStatus.stale {
-			// The observed link proves only that signers reported a broadcast.
-			// If it never finalises, continuing to treat it as in progress blocks
-			// both reassignment and MaxOutboundAttempts recovery indefinitely.
-			logStaleOutboundObservation(ctx, staleStatus, "ignoring stale non-finalised outbound observation",
-				"inhash", inHash,
-				"outhash", hash,
-				"start_height", startHeight,
-				"observation_height", staleStatus.observationHeight,
-				"voter_height", voter.Height,
-				"unfinalized_height", voter.UnfinalizedHeight,
-				"stale_since_height", staleStatus.staleSinceHeight,
-				"reason", "non-finalised observation exceeded stale window and no longer proves outbound is in progress")
+			evidence.unreadable = true
 			continue
 		}
-		return true
+		if voter.FinalisedHeight > 0 {
+			// Kept even if it cannot pay toi: a sibling's own payment shows
+			// that a payment fitting both is toi's.
+			if namesInbound(voter.Tx.Tx.Memo) {
+				finalisedPayments = append(finalisedPayments, voter.Tx)
+			}
+			continue
+		}
+
+		// Group the matching signers by the vault each observation names as
+		// the sender, keeping senders in first-appearance order.
+		assignedSigners := make(map[string]bool)
+		var otherSenders []common.PubKey
+		otherSigners := make(map[string]map[string]bool)
+		for _, tx1 := range voter.Txs {
+			if !namesInbound(tx1.Tx.Memo) || !outboundObservationFulfils(ctx, mgr, tx1, toi) {
+				continue
+			}
+			signers := assignedSigners
+			if !txOutPubKeyMatchesObserved(toi.Chain, tx1.ObservedPubKey, toi) {
+				sender := tx1.ObservedPubKey.String()
+				if _, ok := otherSigners[sender]; !ok {
+					otherSigners[sender] = make(map[string]bool)
+					otherSenders = append(otherSenders, tx1.ObservedPubKey)
+				}
+				signers = otherSigners[sender]
+			}
+			for _, signer := range tx1.Signers {
+				signers[signer] = true
+			}
+		}
+
+		firstHeight, clockHeight := s.outboundObservationHeights(ctx, mgr, &voter)
+		staleStatus := staleNonFinalOutboundObservation(ctx, clockHeight, signingTransPeriod)
+
+		windowOpen := func(signers int) bool {
+			windowEnd := firstHeight + (int64(signers)+1)*signingTransPeriod
+			return !staleStatus.stale && windowEnd >= ctx.BlockHeight()
+		}
+		if len(assignedSigners) > 0 && (windowAnchor == 0 || firstHeight < windowAnchor) {
+			windowAnchor = firstHeight
+			evidence.assignedWindow = windowOpen(len(assignedSigners))
+		}
+
+		// Another vault's report is weighed only by that vault's own members,
+		// and each vault's window is anchored on its own earliest such link.
+		senderVaults := make([]Vault, len(otherSenders))
+		for i, sender := range otherSenders {
+			senderVault, err := mgr.Keeper().GetVault(ctx, sender)
+			if err != nil {
+				ctx.Logger().Error("fail to get sender vault", "pubkey", sender, "error", err)
+				continue
+			}
+			senderVaults[i] = senderVault
+			members := countVaultMembers(vaultMemberAddresses(senderVault), otherSigners[sender.String()])
+			key := senderVault.PubKey.String()
+			if anchor, ok := otherWindowAnchors[key]; members == 0 || (ok && anchor <= firstHeight) {
+				continue
+			}
+			otherWindowAnchors[key] = firstHeight
+			otherWindowOpen[key] = windowOpen(members)
+		}
+
+		if staleStatus.stale {
+			logStaleOutboundObservation(ctx, staleStatus, "ignoring stale non-finalised outbound observation",
+				"inhash", toi.InHash,
+				"outhash", hash,
+				"first_observed_height", voter.FirstObservedHeight,
+				"unfinalized_height", voter.UnfinalizedHeight,
+				"observation_height", staleStatus.observationHeight,
+				"stale_since_height", staleStatus.staleSinceHeight)
+			continue
+		}
+
+		var committed *ObservedTx
+		if outboundConsensusHeight(voter) > 0 && namesInbound(voter.Tx.Tx.Memo) {
+			switch {
+			case !outboundObservationFulfils(ctx, mgr, voter.Tx, toi):
+				committed = &voter.Tx
+			case txOutPubKeyMatchesObserved(toi.Chain, voter.Tx.ObservedPubKey, toi):
+				evidence.assignedConsensus = true
+			default:
+				committed = &voter.Tx
+			}
+		}
+
+		// If a simple majority of the vault's members say it sent the outbound,
+		// it sent it, and another vault must not be asked to send it again.
+		if hasVaultMajority(assignedMembers, len(vault.Membership), assignedSigners) {
+			evidence.assignedMajority = true
+		}
+		for i, sender := range otherSenders {
+			senderVault := senderVaults[i]
+			if senderVault.PubKey.IsEmpty() {
+				continue
+			}
+			if committed == nil && hasVaultMajority(vaultMemberAddresses(senderVault), len(senderVault.Membership), otherSigners[sender.String()]) {
+				for j := range voter.Txs {
+					tx1 := voter.Txs[j]
+					if tx1.ObservedPubKey.Equals(sender) && namesInbound(tx1.Tx.Memo) && outboundObservationFulfils(ctx, mgr, tx1, toi) {
+						committed = &voter.Txs[j]
+						break
+					}
+				}
+			}
+		}
+		if committed != nil {
+			committedPayments = append(committedPayments, *committed)
+		}
 	}
-	return false
+
+	// analyze-ignore(map-iteration) - reduces to a boolean OR; order is irrelevant
+	for _, open := range otherWindowOpen {
+		evidence.otherVaultWindow = evidence.otherVaultWindow || open
+	}
+
+	// Payments that fit toi count only if every look-alike action of the inbound
+	// can have one of its own.
+	var inboundActions []TxOutItem
+	if len(finalisedPayments) > 0 || len(committedPayments) > 0 {
+		if inVoter, err := mgr.Keeper().GetObservedTxInVoter(ctx, toi.InHash); err != nil {
+			ctx.Logger().Error("fail to get inbound voter", "hash", toi.InHash, "error", err)
+		} else {
+			inboundActions = inVoter.Actions
+		}
+	}
+	fits := func(payment ObservedTx, item TxOutItem) bool {
+		return item.Chain.Equals(toi.Chain) && outboundObservationFulfils(ctx, mgr, payment, item)
+	}
+	fitsToi := func(payment ObservedTx) bool { return fits(payment, toi) }
+	// A finalised payment may itself be a twin's, so it counts alongside the
+	// committed ones.
+	if slices.ContainsFunc(committedPayments, fitsToi) &&
+		paymentsCoverItem(append(slices.Clone(committedPayments), finalisedPayments...), inboundActions, toi, fits) {
+		evidence.otherVaultCommitted = true
+	}
+	if paymentsCoverItem(finalisedPayments, inboundActions, toi, fits) {
+		evidence.finalised = true
+		for _, payment := range finalisedPayments {
+			if fitsToi(payment) && !txOutPubKeyMatchesObserved(toi.Chain, payment.ObservedPubKey, toi) {
+				evidence.otherVaultFinalised = true
+			}
+		}
+	}
+
+	return evidence
+}
+
+// outboundObservationHeights returns the height an outbound voter was first
+// observed at, and the height its staleness is measured from: the height it
+// reached consensus, or before consensus the height it was first observed.
+//
+// Voters recorded before the first observation height was tracked are given
+// one on their first evaluation, so they get a full window from then and expire
+// normally afterwards rather than being judged on any unrelated clock.
+func (s *SlasherImpl) outboundObservationHeights(ctx cosmos.Context, mgr Manager, voter *ObservedTxVoter) (firstHeight, clockHeight int64) {
+	consensusHeight := outboundConsensusHeight(*voter)
+	if voter.FirstObservedHeight == 0 {
+		if consensusHeight > 0 {
+			voter.FirstObservedHeight = consensusHeight
+		} else {
+			voter.FirstObservedHeight = ctx.BlockHeight()
+			mgr.Keeper().SetObservedTxOutVoter(ctx, *voter)
+		}
+	}
+	firstHeight = voter.FirstObservedHeight
+	clockHeight = consensusHeight
+	if clockHeight == 0 {
+		clockHeight = firstHeight
+	}
+	return firstHeight, clockHeight
+}
+
+// outboundConsensusHeight returns the height a non-finalised outbound voter
+// first reached consensus, or zero if it has not.
+func outboundConsensusHeight(voter ObservedTxVoter) int64 {
+	if voter.UnfinalizedHeight > 0 {
+		return voter.UnfinalizedHeight
+	}
+	return voter.Height
 }
 
 // staleOutboundObservationStatus carries the height metadata used to decide
@@ -1408,22 +1930,9 @@ type staleOutboundObservationStatus struct {
 // staleNonFinalOutboundObservation bounds the "vault says it sent it" heuristic.
 // A non-finalised outbound observation that never reaches finality should not
 // pin reassignment or recovery forever.
-func (s *SlasherImpl) staleNonFinalOutboundObservation(ctx cosmos.Context, voter ObservedTxVoter, signingTransPeriod, startHeight int64) staleOutboundObservationStatus {
+func staleNonFinalOutboundObservation(ctx cosmos.Context, observationHeight, signingTransPeriod int64) staleOutboundObservationStatus {
 	status := staleOutboundObservationStatus{}
-	if signingTransPeriod <= 0 || voter.FinalisedHeight > 0 {
-		return status
-	}
-
-	// Prefer the consensus height for voters that reached non-final consensus.
-	// Fall back to the inbound/retry clock for sub-consensus signer observations.
-	observationHeight := voter.UnfinalizedHeight
-	if observationHeight == 0 {
-		observationHeight = voter.Height
-	}
-	if observationHeight == 0 {
-		observationHeight = startHeight
-	}
-	if observationHeight <= 0 {
+	if signingTransPeriod <= 0 || observationHeight <= 0 {
 		return status
 	}
 
@@ -1469,6 +1978,78 @@ func outboundObservationFulfils(ctx cosmos.Context, mgr Manager, tx ObservedTx, 
 		outboundObservationAmountMatches(ctx, mgr, tx.Tx, toi)
 }
 
+// voterOutTxsMayPayItem reports whether any payment recorded on the inbound
+// voter could be the payment of toi.
+//
+// OutTxs collects every payment that fulfilled any of the inbound's actions and
+// is never cleared, so a sibling's payment (the other half of a split outbound,
+// or another action of a multi-action inbound) says nothing about this item.
+// Only a payment to the same destination with an amount the outbound handler
+// would accept for toi counts. The sending vault is not compared: recovery
+// cannot be undone, so any payment that could be this item holds it back.
+// OutTxs is kept as evidence alongside the observed links because a memoless
+// outbound leaves no observed link behind.
+//
+// Several actions of one inbound can look alike: split parts of equal amount to
+// the same destination, or unequal parts that gas tolerances let one payment
+// fit. toi, still unpaid in the queue, counts as possibly paid only when every
+// action its payments could be has a payment that could be its own; see
+// paymentsCoverItem.
+func voterOutTxsMayPayItem(ctx cosmos.Context, mgr Manager, voter ObservedTxVoter, toi TxOutItem) bool {
+	paysLike := func(out common.Tx, item TxOutItem) bool {
+		return item.Chain.Equals(toi.Chain) &&
+			(common.SameOutboundDestination(item.Chain, item.ToAddress, out.ToAddress) ||
+				common.EquivalentAddresses(item.Chain, out.ToAddress, item.ToAddress)) &&
+			outboundObservationAmountMatches(ctx, mgr, out, item)
+	}
+	return paymentsCoverItem(voter.OutTxs, voter.Actions, toi, paysLike)
+}
+
+// paymentsCoverItem reports whether payments show that toi may be paid, where
+// fits reports whether a payment could pay an item.
+//
+// Each payment pays one action of the inbound and each action is paid at most
+// once. toi, still unpaid in the queue, could be any action that looks like it
+// (an equal split part to the same destination), so it counts as paid only
+// when no such assignment of the payments leaves one of those unpaid; see
+// common.PaymentsCoverTargets. One payment against two look-alike parts leaves
+// toi unpaid, while a payment for each covers it. A payment that only a
+// sibling's amount fits also counts: with gas tolerances, one payment can fit
+// two unequal legs while the sibling's own payment fits only the sibling, and
+// together they show both legs are paid. If no action looks like toi, toi is
+// weighed as an action of its own.
+func paymentsCoverItem[P any](payments []P, actions []TxOutItem, toi TxOutItem, fits func(P, TxOutItem) bool) bool {
+	actions = slices.Clone(actions)
+	var targets []int
+	for i, action := range actions {
+		if actionLooksLike(action, toi) {
+			targets = append(targets, i)
+		}
+	}
+	if len(targets) == 0 {
+		targets = append(targets, len(actions))
+		actions = append(actions, toi)
+	}
+	actionFits := make([][]int, len(payments))
+	for p, payment := range payments {
+		for i, action := range actions {
+			if fits(payment, action) {
+				actionFits[p] = append(actionFits[p], i)
+			}
+		}
+	}
+	return common.PaymentsCoverTargets(actionFits, len(actions), targets)
+}
+
+// actionLooksLike reports whether action is one an unpaid queued toi could be:
+// the same payment to the same destination, whatever vault it was assigned to.
+func actionLooksLike(action, toi TxOutItem) bool {
+	return action.Chain.Equals(toi.Chain) &&
+		common.EquivalentAddresses(toi.Chain, action.ToAddress, toi.ToAddress) &&
+		action.Coin.Equals(toi.Coin) &&
+		strings.EqualFold(action.GetMemo(), toi.GetMemo())
+}
+
 // outboundObservationAmountMatches applies the amount tolerances
 // CommonOutboundTxHandler already allows when deciding that an observed
 // transaction is the scheduled outbound: the exact amount, the amount rounded
@@ -1481,6 +2062,11 @@ func outboundObservationFulfils(ctx cosmos.Context, mgr Manager, tx ObservedTx, 
 // vault, and they have. Treating an overspending broadcast as "not this
 // outbound" would invite a second payment, which is the failure this guard
 // exists to prevent.
+//
+// An amount outside these tolerances is not this outbound. The handler never
+// marks such a payment as done and slashes the sending vault for it, so the item
+// stays unfulfilled and must remain reassignable; once that payment finalises it
+// would no longer hold the item back in any case.
 func outboundObservationAmountMatches(ctx cosmos.Context, mgr Manager, tx common.Tx, toi TxOutItem) bool {
 	scheduled := common.Coins{toi.Coin}
 	if tx.Coins.EqualsEx(scheduled) {
@@ -1516,88 +2102,13 @@ func outboundObservationAmountMatches(ctx cosmos.Context, mgr Manager, tx common
 // another vault.
 //
 // Reassignment sends the outbound a second time if the assigned vault did in
-// fact broadcast it, so every observed link is weighed before deciding - not
-// just the first. A link is written on the first attestation, before the
-// outbound voter reaches consensus, so any single node can have an arbitrary
-// hash linked to this inbound; if that stray link is examined first, returning
-// on it hides the assigned vault's own majority observation recorded under a
-// later hash, and the outbound is paid twice.
-//
-// Only members of the assigned vault carry weight for the majority: that is the
-// strong "the vault says it sent it" signal. Every matching signer earns the
-// bounded waiting window though - outbound observations are submitted by any
-// active observer, not just vault members, so an outsider majority attesting
-// that funds left this vault's address is exactly what a reassignment would
-// pay twice. staleNonFinalOutboundObservation caps how long that window runs.
-func (s *SlasherImpl) needsNewVault(ctx cosmos.Context, mgr Manager, vault Vault, signingTransPeriod, startHeight int64, toi TxOutItem) bool {
-	for _, hash := range mgr.Keeper().GetObservedLink(ctx, toi.InHash) {
-		voter, err := mgr.Keeper().GetObservedTxOutVoter(ctx, hash)
-		if err != nil {
-			ctx.Logger().Error("fail to get txout voter", "hash", hash, "error", err)
-			continue
-		}
-		if voter.FinalisedHeight > 0 {
-			// Finalised observed txouts should have nothing to do with unfulfilled TxOutItems.
-			// This finalised txout might for instance be from an output
-			// that was split into multiple outbounds from initially-different vaults.
-			continue
-		}
-		// in the event there are multiple observed txouts for a given inhash, we
-		// focus on the observations that could actually be this outbound: the
-		// assigned vault as sender, and a payload the handlers would accept as
-		// fulfilling the item.
-		signers := make(map[string]bool)
-		for _, tx1 := range voter.Txs {
-			if !txOutPubKeyMatchesObserved(toi.Chain, tx1.ObservedPubKey, toi) ||
-				!outboundObservationFulfils(ctx, mgr, tx1, toi) {
-				continue
-			}
-
-			for _, signer := range tx1.Signers {
-				signers[signer] = true
-			}
-		}
-		if len(signers) == 0 {
-			continue
-		}
-
-		staleStatus := s.staleNonFinalOutboundObservation(ctx, voter, signingTransPeriod, startHeight)
-		if staleStatus.stale {
-			logStaleOutboundObservation(ctx, staleStatus, "allowing vault reassignment for stale non-finalised outbound observation",
-				"inhash", toi.InHash,
-				"outhash", hash,
-				"start_height", startHeight,
-				"observation_height", staleStatus.observationHeight,
-				"voter_height", voter.Height,
-				"unfinalized_height", voter.UnfinalizedHeight,
-				"stale_since_height", staleStatus.staleSinceHeight)
-			continue
-		}
-
-		count := vaultSignerCount(vault, signers)
-
-		// if a simple majority of vault members have observed the outbound,
-		// then we should not reschedule. If a vault says it sent it, it
-		// sent it and shouldn't get another vault to send it (potentially
-		// a second time)
-		if count > 0 && HasSimpleMajority(count, len(vault.Membership)) {
-			return false
-		}
-
-		// A sub-majority observation is not yet the vault saying it sent the
-		// outbound, so it only earns a bounded window for the remaining
-		// observations to arrive. Active nodes outside the vault watch this
-		// chain too and their attestation that funds left the vault's address
-		// is what a reassignment would double-spend, so they earn the window as
-		// well; staleNonFinalOutboundObservation already bounds it. Keep
-		// scanning: a later link may still hold the majority this one lacks.
-		maxHeight := startHeight + ((int64(len(signers)) + 1) * signingTransPeriod)
-		if maxHeight >= ctx.BlockHeight() {
-			return false
-		}
-	}
-
-	return true
+// fact broadcast it, so every observed link is weighed before deciding (see
+// evaluateOutboundObservations). The item stays with its vault while the
+// active set has reached consensus that the vault sent it, while a majority of
+// the vault's members say it sent it, or while a sub-majority report is inside
+// its bounded waiting window.
+func (s *SlasherImpl) needsNewVault(ctx cosmos.Context, mgr Manager, vault Vault, signingTransPeriod int64, toi TxOutItem) bool {
+	return !s.evaluateOutboundObservations(ctx, mgr, vault, signingTransPeriod, toi).blocksReassignment()
 }
 
 // solDurableReissue decides how LackSigning may re-issue a SOL outbound toi,
@@ -1741,10 +2252,26 @@ func (s *SlasherImpl) solMatchedOutHashes(ctx cosmos.Context, mgr Manager, inHas
 	return matched
 }
 
-// vaultSignerCount counts the members of the given vault that are among the
-// given observation signers.
-func vaultSignerCount(vault Vault, signers map[string]bool) int {
-	var count int
+// outboundMemoNamesInbound returns a predicate reporting whether an observed
+// outbound memo references inHash. It parses memos the same way
+// processTxOutAttestation does when it records an observed link.
+func outboundMemoNamesInbound(ctx cosmos.Context, mgr Manager, inHash common.TxID) func(memo string) bool {
+	parsed := make(map[string]bool)
+	return func(memo string) bool {
+		if names, ok := parsed[memo]; ok {
+			return names
+		}
+		m, err := ParseMemoWithTHORNames(ctx, mgr.Keeper(), memo)
+		names := err == nil && !inHash.IsEmpty() && m.GetTxID().Equals(inHash)
+		parsed[memo] = names
+		return names
+	}
+}
+
+// vaultMemberAddresses returns the THORChain addresses of the vault's members,
+// in membership order.
+func vaultMemberAddresses(vault Vault) []string {
+	addrs := make([]string, 0, len(vault.Membership))
 	for _, member := range vault.Membership {
 		pk, err := common.NewPubKey(member)
 		if err != nil {
@@ -1754,9 +2281,26 @@ func vaultSignerCount(vault Vault, signers map[string]bool) int {
 		if err != nil {
 			continue
 		}
-		if signers[addr.String()] {
+		addrs = append(addrs, addr.String())
+	}
+	return addrs
+}
+
+// countVaultMembers returns how many of a vault's members are among the given
+// observation signers.
+func countVaultMembers(memberAddrs []string, signers map[string]bool) int {
+	var count int
+	for _, addr := range memberAddrs {
+		if signers[addr] {
 			count++
 		}
 	}
 	return count
+}
+
+// hasVaultMajority reports whether a simple majority of a vault's members are
+// among the given observation signers.
+func hasVaultMajority(memberAddrs []string, membershipSize int, signers map[string]bool) bool {
+	count := countVaultMembers(memberAddrs, signers)
+	return count > 0 && HasSimpleMajority(count, membershipSize)
 }

@@ -69,10 +69,10 @@ func (h BanHandler) handle(ctx cosmos.Context, msg MsgBan) (*cosmos.Result, erro
 	}
 
 	switch toBan.Status {
-	case NodeActive, NodeStandby:
-		// we can ban an active or standby node
+	case NodeActive, NodeStandby, NodeReady:
+		// Ready nodes can hold keygen shares before becoming active.
 	default:
-		return nil, errorsmod.Wrap(errInternal, "cannot ban a node account that is not currently active or standby")
+		return nil, errorsmod.Wrap(errInternal, "cannot ban a node account that is not currently active, standby or ready")
 	}
 
 	banner, err := h.mgr.Keeper().GetNodeAccount(ctx, msg.Signer)

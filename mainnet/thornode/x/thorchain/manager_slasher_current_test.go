@@ -464,6 +464,94 @@ func (s *SlashingSuite) TestInactiveVaultDrainedReroute(c *C) {
 	c.Assert(keeper.txOut.TxArray[0].OutHash.IsEmpty(), Equals, false)
 }
 
+// TestInactiveVaultRefundReroutesWhenGasOutgrowsBudget keeps a funded retired
+// vault refund on the vault holding its coins through routine gas rises. EndBlock
+// never re-prices such a refund, so on its last attempt a budget current gas has
+// outgrown cannot be signed there and the refund must reach an active vault.
+func (s *SlashingSuite) TestInactiveVaultRefundReroutesWhenGasOutgrowsBudget(c *C) {
+	ver := GetCurrentVersion()
+	constAccessor := constants.GetConstantValues(ver)
+	signingTransactionPeriod := constAccessor.GetInt64Value(constants.SigningTransactionPeriod)
+
+	probeCtx, _ := setupKeeperForTest(c)
+	latestMaxGas, err := NewDummyMgr().GasMgr().GetMaxGas(probeCtx, common.ETHChain)
+	c.Assert(err, IsNil)
+	c.Assert(latestMaxGas.Amount.IsZero(), Equals, false)
+
+	for _, tc := range []struct {
+		name        string
+		budget      cosmos.Uint
+		lastAttempt bool
+		staysOnIt   bool
+	}{
+		// A one-unit rise is routine; the refund keeps its funded vault.
+		{"gas rises while attempts remain", latestMaxGas.Amount.SubUint64(1), false, true},
+		{"budget covers current gas on the last attempt", latestMaxGas.Amount, true, true},
+		// Above the frozen budget but far below the whole refund.
+		{"current gas outgrows budget on the last attempt", latestMaxGas.Amount.QuoUint64(2), true, false},
+	} {
+		ctx, _ := setupKeeperForTest(c)
+		na := GetRandomValidatorNode(NodeActive)
+		inHash := GetRandomTxHash()
+
+		payout := cosmos.NewUint(10 * common.One)
+		inactiveVault := GetRandomVault()
+		inactiveVault.Type = AsgardVault
+		inactiveVault.Status = InactiveVault
+		inactiveVault.Coins = common.Coins{common.NewCoin(common.ETHAsset, payout.Add(tc.budget))}
+
+		activeVault := GetRandomVault()
+		activeVault.Type = AsgardVault
+		activeVault.Status = ActiveVault
+		activeVault.Coins = common.Coins{common.NewCoin(common.ETHAsset, cosmos.NewUint(500000*common.One))}
+
+		txOutItem := TxOutItem{
+			Chain:       common.ETHChain,
+			InHash:      inHash,
+			VaultPubKey: inactiveVault.PubKey,
+			ToAddress:   GetRandomETHAddress(),
+			Coin:        common.NewCoin(common.ETHAsset, payout),
+			MaxGas:      common.Gas{common.NewCoin(common.ETHAsset, tc.budget)},
+			Memo:        "REFUND:" + inHash.String(),
+		}
+		txOut := NewTxOut(3)
+		txOut.TxArray = append(txOut.TxArray, txOutItem)
+
+		keeper := &TestSlashingLackKeeper{
+			txOut:  txOut,
+			na:     na,
+			vaults: Vaults{inactiveVault, activeVault},
+			voter: ObservedTxVoter{
+				Actions:         []TxOutItem{txOutItem},
+				FinalisedHeight: 3,
+			},
+			slashPts: make(map[string]int64),
+		}
+
+		attempts := int64(1)
+		if tc.lastAttempt {
+			attempts = keeper.GetConfigInt64(ctx, constants.MaxRetiredVaultRecoveryAttempts) - 1
+		}
+		ctx = ctx.WithBlockHeight(3 + attempts*signingTransactionPeriod)
+		txOutStore := NewTxStoreDummy()
+		// The test keeper serves the real signing period and attempt limit.
+		mgr := NewDummyMgrWithKeeper(keeper)
+		mgr.txOutStore = txOutStore
+		slasher := newSlasher(keeper, NewDummyEventMgr())
+		c.Assert(slasher.LackSigning(ctx, mgr), IsNil, Commentf(tc.name))
+
+		outItems, err := txOutStore.GetOutboundItems(ctx)
+		c.Assert(err, IsNil)
+		c.Assert(outItems, HasLen, 1, Commentf(tc.name))
+		if tc.staysOnIt {
+			c.Check(outItems[0].VaultPubKey.Equals(inactiveVault.PubKey), Equals, true, Commentf(tc.name))
+			c.Check(outItems[0].Coin.Equals(txOutItem.Coin), Equals, true, Commentf(tc.name))
+		} else {
+			c.Check(outItems[0].VaultPubKey.Equals(activeVault.PubKey), Equals, true, Commentf(tc.name))
+		}
+	}
+}
+
 // TestLackSigningReassignsAwayFromCompromisedVault covers the retry loop called
 // out in review: bifrost refuses the original compromised vault, then LackSigning
 // must reassign to a safe Active vault instead of picking the flagged one again.
@@ -1202,6 +1290,7 @@ func (s *SlashingSuite) TestNeedsNewVault(c *C) {
 	pk := GetRandomPubKey()
 	tx := GetRandomTx()
 	tx.ID = outhash
+	tx.Memo = "OUT:" + inhash.String()
 	obs := NewObservedTx(tx, 0, pk, 0)
 	obs.ObservedPubKey = pk
 	obs.Signers = []string{sig1.String(), sig2.String(), sig3.String()}
@@ -1219,22 +1308,23 @@ func (s *SlashingSuite) TestNeedsNewVault(c *C) {
 		VaultPubKey: pk,
 	}
 
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, 1, toi), Equals, true)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, toi), Equals, true)
 
 	voter := NewObservedTxVoter(outhash, []common.ObservedTx{obs})
+	voter.FirstObservedHeight = 1
 	mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
 
 	mgr.Keeper().SetObservedLink(ctx, inhash, outhash)
 
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, 1, toi), Equals, false)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, toi), Equals, false)
 	ctx = ctx.WithBlockHeight(600)
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, 1, toi), Equals, false)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, toi), Equals, false)
 	ctx = ctx.WithBlockHeight(900)
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, 1, toi), Equals, false)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, toi), Equals, false)
 
 	// A non-finalised observation cannot pin reassignment forever.
 	ctx = ctx.WithBlockHeight(902)
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, 1, toi), Equals, true)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, toi), Equals, true)
 }
 
 func (s *SlashingSuite) TestNeedsNewVaultEdDSA(c *C) {
@@ -1255,6 +1345,7 @@ func (s *SlashingSuite) TestNeedsNewVaultEdDSA(c *C) {
 
 	tx := GetRandomTx()
 	tx.ID = outhash
+	tx.Memo = "OUT:" + inhash.String()
 	obs := NewObservedTx(tx, 0, eddsaPK, 0)
 	obs.ObservedPubKey = eddsaPK // observation uses the EdDSA key (as SOL bifrost would)
 	obs.Signers = []string{sig1.String(), sig2.String(), sig3.String()}
@@ -1274,19 +1365,20 @@ func (s *SlashingSuite) TestNeedsNewVaultEdDSA(c *C) {
 	}
 
 	// No observation yet, should need new vault.
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, 1, toi), Equals, true)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, toi), Equals, true)
 
 	voter := NewObservedTxVoter(outhash, []common.ObservedTx{obs})
+	voter.FirstObservedHeight = 1
 	mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
 	mgr.Keeper().SetObservedLink(ctx, inhash, outhash)
 
 	// Observation exists with EdDSA key matching toi.VaultPubKeyEddsa,
 	// even though it doesn't match toi.VaultPubKey (ECDSA). Should NOT need new vault.
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, 1, toi), Equals, false)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, toi), Equals, false)
 
 	// The EdDSA observation pins while fresh, then expires like other non-final observations.
 	ctx = ctx.WithBlockHeight(902)
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, 1, toi), Equals, true)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, 300, toi), Equals, true)
 }
 
 func (s *SlashingSuite) TestNeedsNewVaultFrost(c *C) {
@@ -1310,6 +1402,7 @@ func (s *SlashingSuite) TestNeedsNewVaultFrost(c *C) {
 	tx.ID = outhash
 	tx.Chain = common.XMRChain
 	tx.Coins = common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(common.One)))
+	tx.Memo = "OUT:" + inhash.String()
 	obs := NewObservedTx(tx, 0, frostPK, 0)
 	obs.ObservedPubKey = frostPK
 	obs.Signers = []string{sig1.String(), sig2.String(), sig3.String()}
@@ -1330,66 +1423,235 @@ func (s *SlashingSuite) TestNeedsNewVaultFrost(c *C) {
 	}
 	xmrSigningTransPeriod := txOutSigningPeriod(toi, signingTransPeriod)
 
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, xmrSigningTransPeriod, startHeight, toi), Equals, true)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, xmrSigningTransPeriod, toi), Equals, true)
 
 	voter := NewObservedTxVoter(outhash, []common.ObservedTx{obs})
+	voter.FirstObservedHeight = startHeight
 	mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
 	mgr.Keeper().SetObservedLink(ctx, inhash, outhash)
 
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, xmrSigningTransPeriod, startHeight, toi), Equals, false)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, xmrSigningTransPeriod, toi), Equals, false)
 	ctx = ctx.WithBlockHeight(startHeight + staleOutboundObservationSigningPeriods*signingTransPeriod + 1)
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, xmrSigningTransPeriod, startHeight, toi), Equals, false)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, xmrSigningTransPeriod, toi), Equals, false)
 	ctx = ctx.WithBlockHeight(startHeight + staleOutboundObservationSigningPeriods*xmrSigningTransPeriod + 1)
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, xmrSigningTransPeriod, startHeight, toi), Equals, true)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, xmrSigningTransPeriod, toi), Equals, true)
 }
 
-func (s *SlashingSuite) TestActiveOutboundObservationExpiresStaleNonFinalized(c *C) {
-	ctx, mgr := setupManagerForTest(c)
-	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+func (s *SlashingSuite) TestStaleNonFinalOutboundObservation(c *C) {
+	ctx, _ := setupManagerForTest(c)
 
 	signingTransPeriod := int64(300)
-	startHeight := int64(100)
-	inhash := GetRandomTxHash()
-	outhash := GetRandomTxHash()
-	tx := GetRandomTx()
-	tx.ID = outhash
-	obs := NewObservedTx(tx, 0, GetRandomPubKey(), 0)
-	voter := NewObservedTxVoter(outhash, []common.ObservedTx{obs})
-	mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
-	mgr.Keeper().SetObservedLink(ctx, inhash, outhash)
-
-	expiryHeight := startHeight + staleOutboundObservationSigningPeriods*signingTransPeriod
+	observed := int64(100)
+	expiryHeight := observed + staleOutboundObservationSigningPeriods*signingTransPeriod
 	firstStaleHeight := expiryHeight + 1
 
-	ctx = ctx.WithBlockHeight(expiryHeight)
-	status := slasher.staleNonFinalOutboundObservation(ctx, voter, signingTransPeriod, startHeight)
+	status := staleNonFinalOutboundObservation(ctx.WithBlockHeight(expiryHeight), observed, signingTransPeriod)
 	c.Check(status.stale, Equals, false)
 	c.Check(status.firstStaleWindow, Equals, false)
-	c.Check(status.observationHeight, Equals, startHeight)
+	c.Check(status.observationHeight, Equals, observed)
 	c.Check(status.staleSinceHeight, Equals, firstStaleHeight)
-	c.Check(slasher.hasActiveOutboundObservation(ctx, mgr, signingTransPeriod, startHeight, inhash), Equals, true)
 
-	ctx = ctx.WithBlockHeight(firstStaleHeight)
-	status = slasher.staleNonFinalOutboundObservation(ctx, voter, signingTransPeriod, startHeight)
+	status = staleNonFinalOutboundObservation(ctx.WithBlockHeight(firstStaleHeight), observed, signingTransPeriod)
 	c.Check(status.stale, Equals, true)
 	c.Check(status.firstStaleWindow, Equals, true)
 	c.Check(status.staleSinceHeight, Equals, firstStaleHeight)
-	c.Check(slasher.hasActiveOutboundObservation(ctx, mgr, signingTransPeriod, startHeight, inhash), Equals, false)
 
-	ctx = ctx.WithBlockHeight(firstStaleHeight + signingTransPeriod)
-	status = slasher.staleNonFinalOutboundObservation(ctx, voter, signingTransPeriod, startHeight)
+	status = staleNonFinalOutboundObservation(ctx.WithBlockHeight(firstStaleHeight+signingTransPeriod), observed, signingTransPeriod)
 	c.Check(status.stale, Equals, true)
 	c.Check(status.firstStaleWindow, Equals, false)
-	c.Check(slasher.hasActiveOutboundObservation(ctx, mgr, signingTransPeriod, startHeight, inhash), Equals, false)
 
-	voter.UnfinalizedHeight = ctx.BlockHeight()
-	mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
-	c.Check(slasher.hasActiveOutboundObservation(ctx, mgr, signingTransPeriod, startHeight, inhash), Equals, true)
+	c.Check(staleNonFinalOutboundObservation(ctx.WithBlockHeight(firstStaleHeight), 0, signingTransPeriod).stale, Equals, false)
+	c.Check(staleNonFinalOutboundObservation(ctx.WithBlockHeight(firstStaleHeight), observed, 0).stale, Equals, false)
+}
 
-	voter.UnfinalizedHeight = 0
-	voter.FinalisedHeight = startHeight
-	mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
-	c.Check(slasher.hasActiveOutboundObservation(ctx, mgr, signingTransPeriod, startHeight, inhash), Equals, true)
+// Treasury recovery cannot be undone, so it waits on evidence from whichever
+// vault an observation names as the sender, but never on a claim that no vault
+// majority or consensus stands behind.
+func (s *SlashingSuite) TestOutboundObservationEvidenceBlocksRecovery(c *C) {
+	const signingTransPeriod = int64(300)
+
+	newVault := func() (Vault, []string) {
+		vault := GetRandomVault()
+		vault.Membership = nil
+		var signers []string
+		for i := 0; i < 3; i++ {
+			member := GetRandomPubKey()
+			vault.Membership = append(vault.Membership, member.String())
+			addr, err := member.GetThorAddress()
+			c.Assert(err, IsNil)
+			signers = append(signers, addr.String())
+		}
+		return vault, signers
+	}
+	outsider, err := GetRandomPubKey().GetThorAddress()
+	c.Assert(err, IsNil)
+
+	type observation struct {
+		sender          common.PubKey
+		signers         []string
+		firstObserved   int64
+		consensusHeight int64
+		finalised       bool
+		memoInHash      common.TxID
+	}
+
+	for _, tc := range []struct {
+		name          string
+		height        int64
+		observations  func(assigned, previous Vault, assignedSigners, previousSigners []string) []observation
+		blocksReassig bool
+		blocksRecover bool
+	}{
+		{
+			name:   "no observation",
+			height: 1000,
+			observations: func(Vault, Vault, []string, []string) []observation {
+				return nil
+			},
+		},
+		{
+			name:   "a lone fresh claim",
+			height: 1000,
+			observations: func(assigned, _ Vault, _, _ []string) []observation {
+				return []observation{{sender: assigned.PubKey, signers: []string{outsider.String()}, firstObserved: 999}}
+			},
+			// The bounded waiting window holds both decisions until it closes.
+			blocksReassig: true,
+			blocksRecover: true,
+		},
+		{
+			name:   "a lone claim past its window",
+			height: 1000,
+			observations: func(assigned, _ Vault, _, _ []string) []observation {
+				return []observation{{sender: assigned.PubKey, signers: []string{outsider.String()}, firstObserved: 399}}
+			},
+		},
+		{
+			name:   "a lone fresh claim naming another vault",
+			height: 1000,
+			observations: func(_, previous Vault, _, previousSigners []string) []observation {
+				return []observation{{sender: previous.PubKey, signers: previousSigners[:1], firstObserved: 999}}
+			},
+			// The other vault's waiting window holds recovery, but a payment from
+			// another vault never fulfils the item, so it can still be reassigned.
+			blocksRecover: true,
+		},
+		{
+			name:   "a lone fresh claim naming another vault by a non-member",
+			height: 1000,
+			observations: func(_, previous Vault, _, _ []string) []observation {
+				return []observation{{sender: previous.PubKey, signers: []string{outsider.String()}, firstObserved: 999}}
+			},
+		},
+		{
+			name:   "a lone claim naming another vault past its window",
+			height: 1000,
+			observations: func(_, previous Vault, _, previousSigners []string) []observation {
+				return []observation{{sender: previous.PubKey, signers: previousSigners[:1], firstObserved: 399}}
+			},
+		},
+		{
+			name:   "a later claim naming another vault does not reopen its window",
+			height: 1000,
+			observations: func(_, previous Vault, _, previousSigners []string) []observation {
+				return []observation{
+					{sender: previous.PubKey, signers: previousSigners[:1], firstObserved: 399},
+					{sender: previous.PubKey, signers: previousSigners[1:2], firstObserved: 999},
+				}
+			},
+		},
+		{
+			name:   "a majority of a previously assigned vault",
+			height: 1000,
+			observations: func(_, previous Vault, _, previousSigners []string) []observation {
+				return []observation{{sender: previous.PubKey, signers: previousSigners[:2], firstObserved: 999}}
+			},
+			blocksRecover: true,
+		},
+		{
+			name:   "a stale majority of a previously assigned vault",
+			height: 1000,
+			observations: func(_, previous Vault, _, previousSigners []string) []observation {
+				return []observation{{sender: previous.PubKey, signers: previousSigners[:2], firstObserved: 99}}
+			},
+		},
+		{
+			name:   "consensus that a previously assigned vault paid",
+			height: 1000,
+			observations: func(_, previous Vault, _, _ []string) []observation {
+				return []observation{{sender: previous.PubKey, signers: []string{outsider.String()}, firstObserved: 99, consensusHeight: 900}}
+			},
+			blocksRecover: true,
+		},
+		{
+			name:   "a finalised payment from any vault",
+			height: 1000,
+			observations: func(_, previous Vault, _, _ []string) []observation {
+				return []observation{{sender: previous.PubKey, signers: []string{outsider.String()}, firstObserved: 1, finalised: true}}
+			},
+			blocksRecover: true,
+		},
+		{
+			name:   "a finalised payment whose memo names another inbound",
+			height: 1000,
+			observations: func(_, previous Vault, _, _ []string) []observation {
+				return []observation{{sender: previous.PubKey, signers: []string{outsider.String()}, firstObserved: 1, finalised: true, memoInHash: GetRandomTxHash()}}
+			},
+		},
+		{
+			name:   "a majority of the assigned vault",
+			height: 1000,
+			observations: func(assigned, _ Vault, assignedSigners, _ []string) []observation {
+				return []observation{{sender: assigned.PubKey, signers: assignedSigners[:2], firstObserved: 399}}
+			},
+			blocksReassig: true,
+			blocksRecover: true,
+		},
+	} {
+		ctx, mgr := setupManagerForTest(c)
+		slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+		assigned, assignedSigners := newVault()
+		previous, previousSigners := newVault()
+		c.Assert(mgr.Keeper().SetVault(ctx, assigned), IsNil)
+		c.Assert(mgr.Keeper().SetVault(ctx, previous), IsNil)
+
+		inhash := GetRandomTxHash()
+		toi := TxOutItem{
+			Chain:       common.BTCChain,
+			InHash:      inhash,
+			Coin:        common.NewCoin(common.BTCAsset, cosmos.NewUint(common.One)),
+			ToAddress:   GetRandomBTCAddress(),
+			VaultPubKey: assigned.PubKey,
+		}
+		for _, o := range tc.observations(assigned, previous, assignedSigners, previousSigners) {
+			memoInHash := inhash
+			if !o.memoInHash.IsEmpty() {
+				memoInHash = o.memoInHash
+			}
+			outhash := GetRandomTxHash()
+			tx := common.NewTx(outhash, GetRandomBTCAddress(), toi.ToAddress, common.NewCoins(toi.Coin), nil, "OUT:"+memoInHash.String())
+			obs := NewObservedTx(tx, 0, o.sender, 0)
+			obs.Signers = o.signers
+			voter := NewObservedTxVoter(outhash, []common.ObservedTx{obs})
+			voter.FirstObservedHeight = o.firstObserved
+			if o.consensusHeight > 0 {
+				voter.Height = o.consensusHeight
+				voter.UnfinalizedHeight = o.consensusHeight
+				voter.Tx = obs
+			}
+			if o.finalised {
+				voter.FinalisedHeight = o.firstObserved
+				voter.Tx = obs
+			}
+			mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
+			mgr.Keeper().SetObservedLink(ctx, inhash, outhash)
+		}
+
+		ctx = ctx.WithBlockHeight(tc.height)
+		evidence := slasher.evaluateOutboundObservations(ctx, mgr, assigned, signingTransPeriod, toi)
+		c.Check(evidence.blocksReassignment(), Equals, tc.blocksReassig, Commentf("case %q", tc.name))
+		c.Check(evidence.blocksRecovery(), Equals, tc.blocksRecover, Commentf("case %q", tc.name))
+	}
 }
 
 func (s *SlashingSuite) TestTreasuryRecoveryForMaxAttempts(c *C) {
@@ -2088,11 +2350,13 @@ func (s *SlashingSuite) TestNeedsNewVaultMatchesDestination(c *C) {
 		tx.Chain = toi.Chain
 		tx.ToAddress = observedTo
 		tx.Coins = common.NewCoins(toi.Coin)
+		tx.Memo = "OUT:" + inhash.String()
 		obs := NewObservedTx(tx, 0, pk, 0)
 		obs.ObservedPubKey = pk
 		obs.Signers = []string{sig1.String(), sig2.String(), sig3.String()}
 
 		voter := NewObservedTxVoter(outhash, []common.ObservedTx{obs})
+		voter.FirstObservedHeight = ctx.BlockHeight()
 		mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
 		mgr.Keeper().SetObservedLink(ctx, inhash, outhash)
 		return outhash
@@ -2143,11 +2407,11 @@ func (s *SlashingSuite) TestNeedsNewVaultMatchesDestination(c *C) {
 	c.Check(slasherNeedsNewVault(c, mgr, ctx, vaultOf(pk1, pk2, pk3), zecToi), Equals, false)
 }
 
-// slasherNeedsNewVault runs needsNewVault with the fixture's signing period and
-// start height, keeping the destination assertions above readable.
+// slasherNeedsNewVault runs needsNewVault with the fixture's signing period,
+// keeping the destination assertions above readable.
 func slasherNeedsNewVault(c *C, mgr Manager, ctx cosmos.Context, vault Vault, toi TxOutItem) bool {
 	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
-	return slasher.needsNewVault(ctx, mgr, vault, 300, 1, toi)
+	return slasher.needsNewVault(ctx, mgr, vault, 300, toi)
 }
 
 // A link is written on the first attestation, long before the outbound voter
@@ -2184,6 +2448,14 @@ func (s *SlashingSuite) TestNeedsNewVaultWeighsEveryLink(c *C) {
 		amount         *cosmos.Uint
 		finalised      bool
 		observedPubKey *common.PubKey
+		// firstObserved defaults to startHeight; -1 records a voter from
+		// before first observation heights were tracked.
+		firstObserved int64
+		// consensusHeight marks the voter as having reached non-final
+		// consensus on this observation at that height.
+		consensusHeight int64
+		// memoInHash names another inbound in the observation's own memo.
+		memoInHash common.TxID
 	}
 
 	// setup records the given links against a fresh inbound hash and returns
@@ -2220,6 +2492,10 @@ func (s *SlashingSuite) TestNeedsNewVaultWeighsEveryLink(c *C) {
 			}
 			tx.Coins = common.NewCoins(common.NewCoin(toi.Coin.Asset, amount))
 			tx.Gas = common.Gas{common.NewCoin(common.BTCAsset, cosmos.NewUint(1_000))}
+			tx.Memo = "OUT:" + inhash.String()
+			if !l.memoInHash.IsEmpty() {
+				tx.Memo = "OUT:" + l.memoInHash.String()
+			}
 
 			observedPubKey := toi.VaultPubKey
 			if l.observedPubKey != nil {
@@ -2230,6 +2506,17 @@ func (s *SlashingSuite) TestNeedsNewVaultWeighsEveryLink(c *C) {
 			obs.Signers = l.signers
 
 			voter := NewObservedTxVoter(outhash, []common.ObservedTx{obs})
+			switch {
+			case l.firstObserved == 0:
+				voter.FirstObservedHeight = startHeight
+			case l.firstObserved > 0:
+				voter.FirstObservedHeight = l.firstObserved
+			}
+			if l.consensusHeight > 0 {
+				voter.Height = l.consensusHeight
+				voter.UnfinalizedHeight = l.consensusHeight
+				voter.Tx = obs
+			}
 			if l.finalised {
 				voter.FinalisedHeight = startHeight
 				voter.Tx = obs
@@ -2249,6 +2536,10 @@ func (s *SlashingSuite) TestNeedsNewVaultWeighsEveryLink(c *C) {
 
 	strangerKey := GetRandomPubKey()
 	unrelatedAmount := cosmos.NewUint(7 * common.One)
+
+	// An outbound broadcast long after its inbound was finalised: the age of
+	// its observation is measured from when it was first observed.
+	lateBroadcast := int64(20_000)
 
 	for _, tc := range []struct {
 		name    string
@@ -2342,17 +2633,158 @@ func (s *SlashingSuite) TestNeedsNewVaultWeighsEveryLink(c *C) {
 			links:   []link{{signers: memberSigners[:3], finalised: true}, {signers: memberSigners[:3]}},
 			expects: false,
 		},
+		{
+			// A late broadcast still reported by a sub-majority gets its
+			// waiting window from when it was first observed.
+			name:    "late broadcast inside its window",
+			height:  lateBroadcast + signingTransPeriod,
+			links:   []link{{signers: memberSigners[:1], firstObserved: lateBroadcast}},
+			expects: false,
+		},
+		{
+			name:    "late broadcast after its window",
+			height:  lateBroadcast + 2*signingTransPeriod + 1,
+			links:   []link{{signers: memberSigners[:1], firstObserved: lateBroadcast}},
+			expects: true,
+		},
+		{
+			name:    "late majority before it goes stale",
+			height:  lateBroadcast + staleOutboundObservationSigningPeriods*signingTransPeriod,
+			links:   []link{{signers: memberSigners[:3], firstObserved: lateBroadcast}},
+			expects: false,
+		},
+		{
+			name:    "late majority once stale",
+			height:  lateBroadcast + staleOutboundObservationSigningPeriods*signingTransPeriod + 1,
+			links:   []link{{signers: memberSigners[:3], firstObserved: lateBroadcast}},
+			expects: true,
+		},
+		{
+			// Only the earliest sub-majority link opens the window, so a later
+			// one does not reopen it.
+			name:   "a later sub-majority link does not extend the window",
+			height: liveHeight,
+			links: []link{
+				{signers: outsiderSigners[:1]},
+				{signers: outsiderSigners[1:2], firstObserved: liveHeight - 1},
+			},
+			expects: true,
+		},
+		{
+			name:   "the earliest sub-majority link is weighed whatever its position",
+			height: liveHeight,
+			links: []link{
+				{signers: outsiderSigners[1:2], firstObserved: liveHeight - 1},
+				{signers: outsiderSigners[:1]},
+			},
+			expects: true,
+		},
+		{
+			name:    "a lone link inside its window",
+			height:  liveHeight,
+			links:   []link{{signers: outsiderSigners[:1], firstObserved: liveHeight - 1}},
+			expects: false,
+		},
+		{
+			// Active-set consensus that the assigned vault paid pins the item
+			// even when none of its members' observations have landed yet.
+			name:    "active-set consensus without the vault's members",
+			height:  1250,
+			links:   []link{{signers: outsiderSigners[:1], consensusHeight: 400}},
+			expects: false,
+		},
+		{
+			name:    "active-set consensus once stale",
+			height:  400 + staleOutboundObservationSigningPeriods*signingTransPeriod + 1,
+			links:   []link{{signers: outsiderSigners[:1], consensusHeight: 400}},
+			expects: true,
+		},
+		{
+			// A vault majority decides on its own once the window has closed.
+			name:    "a majority after the window has closed",
+			height:  1250,
+			links:   []link{{signers: memberSigners[:3], firstObserved: 400}},
+			expects: false,
+		},
+		{
+			name:    "a sub-majority after the window has closed",
+			height:  1250,
+			links:   []link{{signers: memberSigners[:1], firstObserved: 400}},
+			expects: true,
+		},
+		{
+			// Observations only count for the inbound their own memo names,
+			// whatever inbound the link was recorded under.
+			name:    "majority whose memo names another inbound",
+			height:  liveHeight,
+			links:   []link{{signers: memberSigners[:3], memoInHash: GetRandomTxHash()}},
+			expects: true,
+		},
+		{
+			// A voter recorded before first observation heights were tracked
+			// gets a full window from its first evaluation.
+			name:    "legacy majority",
+			height:  lateBroadcast,
+			links:   []link{{signers: memberSigners[:3], firstObserved: -1}},
+			expects: false,
+		},
 	} {
 		ctx, mgr := setupManagerForTest(c)
 		slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
 		vault, toi := setup(ctx, mgr, tc.links)
 		ctx = ctx.WithBlockHeight(tc.height)
 		c.Check(
-			slasher.needsNewVault(ctx, mgr, vault, signingTransPeriod, startHeight, toi),
+			slasher.needsNewVault(ctx, mgr, vault, signingTransPeriod, toi),
 			Equals, tc.expects,
 			Commentf("case %q", tc.name),
 		)
 	}
+}
+
+// A voter recorded before first observation heights were tracked is given one
+// on its first evaluation, so it is judged from then and expires normally.
+func (s *SlashingSuite) TestNeedsNewVaultLegacyObservationExpires(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	const signingTransPeriod = int64(300)
+
+	members := []common.PubKey{GetRandomPubKey(), GetRandomPubKey(), GetRandomPubKey()}
+	vault := GetRandomVault()
+	vault.Membership = nil
+	var signers []string
+	for _, member := range members {
+		vault.Membership = append(vault.Membership, member.String())
+		addr, err := member.GetThorAddress()
+		c.Assert(err, IsNil)
+		signers = append(signers, addr.String())
+	}
+
+	inhash := GetRandomTxHash()
+	outhash := GetRandomTxHash()
+	toi := TxOutItem{
+		Chain:       common.BTCChain,
+		InHash:      inhash,
+		Coin:        common.NewCoin(common.BTCAsset, cosmos.NewUint(common.One)),
+		ToAddress:   GetRandomBTCAddress(),
+		VaultPubKey: vault.PubKey,
+	}
+	tx := common.NewTx(outhash, GetRandomBTCAddress(), toi.ToAddress, common.NewCoins(toi.Coin), nil, "OUT:"+inhash.String())
+	obs := NewObservedTx(tx, 0, vault.PubKey, 0)
+	obs.Signers = signers
+	mgr.Keeper().SetObservedTxOutVoter(ctx, NewObservedTxVoter(outhash, []common.ObservedTx{obs}))
+	mgr.Keeper().SetObservedLink(ctx, inhash, outhash)
+
+	evaluated := int64(50_000)
+	ctx = ctx.WithBlockHeight(evaluated)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, signingTransPeriod, toi), Equals, false)
+	voter, err := mgr.Keeper().GetObservedTxOutVoter(ctx, outhash)
+	c.Assert(err, IsNil)
+	c.Check(voter.FirstObservedHeight, Equals, evaluated)
+
+	ctx = ctx.WithBlockHeight(evaluated + staleOutboundObservationSigningPeriods*signingTransPeriod)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, signingTransPeriod, toi), Equals, false)
+	ctx = ctx.WithBlockHeight(evaluated + staleOutboundObservationSigningPeriods*signingTransPeriod + 1)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, signingTransPeriod, toi), Equals, true)
 }
 
 func (s *SlashingSuite) TestOutboundObservationAmountMatches(c *C) {
@@ -2439,7 +2871,7 @@ func (s *SlashingSuite) TestLackSigningSurvivesOversizedObservation(c *C) {
 	txOut.TxArray = append(txOut.TxArray, toi)
 	c.Assert(mgr.Keeper().SetTxOut(ctx, txOut), IsNil)
 	inVoter := NewObservedTxVoter(inHash, nil)
-	inVoter.FinalisedHeight = 1
+	inVoter.FinalisedHeight = scheduledHeight
 	inVoter.Actions = []TxOutItem{toi}
 	mgr.Keeper().SetObservedTxInVoter(ctx, inVoter)
 
@@ -2464,13 +2896,15 @@ func (s *SlashingSuite) TestLackSigningSurvivesOversizedObservation(c *C) {
 	c.Assert(outVoter.Height, Equals, int64(0))
 	c.Assert(outVoter.UnfinalizedHeight, Equals, int64(0))
 	c.Assert(outVoter.FinalisedHeight, Equals, int64(0))
+	// The first attestation starts the outbound's own clock.
+	c.Assert(outVoter.FirstObservedHeight, Equals, ctx.BlockHeight())
 
 	// Re-read the persisted report at the next signing boundary. It cannot
 	// match this outbound or panic the check called from EndBlock.
 	ctx = ctx.WithBlockHeight(scheduledHeight + signingTransPeriod)
 	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
 	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
-	c.Check(slasher.needsNewVault(ctx, mgr, vault, signingTransPeriod, inVoter.FinalisedHeight, toi), Equals, true)
+	c.Check(slasher.needsNewVault(ctx, mgr, vault, signingTransPeriod, toi), Equals, true)
 	after, err := mgr.Keeper().GetTxOut(ctx, scheduledHeight)
 	c.Assert(err, IsNil)
 	c.Assert(after.TxArray, HasLen, 1)
@@ -2776,117 +3210,1067 @@ func (s *SlashingSuite) TestRecoverySwapIDExhaustionDoesNotOverwrite(c *C) {
 func (s *SlashingSuite) TestLackSigningRetriesRecoveryAfterIDExhaustion(c *C) {
 	for _, reverseSwap := range []bool{false, true} {
 		for _, advQueue := range []int64{0, 1} {
-			c.Logf("reverseSwap=%t EnableAdvSwapQueue=%d", reverseSwap, advQueue)
-			ctx, mgr := setupManagerForTest(c)
-			ctx = ctx.WithBlockHeight(500)
-			mgr.Keeper().SetMimir(ctx, constants.MaxOutboundAttempts.String(), 1)
-			mgr.Keeper().SetMimir(ctx, constants.EnableAdvSwapQueue.String(), advQueue)
+			// delayed reaches its first recovery past twice MaxOutboundAttempts:
+			// exhausted IDs are height-scoped, so it must still be retried.
+			for _, delayed := range []bool{false, true} {
+				c.Logf("reverseSwap=%t EnableAdvSwapQueue=%d delayed=%t", reverseSwap, advQueue, delayed)
+				ctx, mgr := setupManagerForTest(c)
+				ctx = ctx.WithBlockHeight(500)
+				mgr.Keeper().SetMimir(ctx, constants.MaxOutboundAttempts.String(), 1)
+				mgr.Keeper().SetMimir(ctx, constants.EnableAdvSwapQueue.String(), advQueue)
 
-			for _, asset := range []common.Asset{common.BTCAsset, common.ETHAsset} {
-				pool := NewPool()
-				pool.Asset = asset
-				pool.Decimals = 8
-				pool.BalanceRune = cosmos.NewUint(1000 * common.One)
-				pool.BalanceAsset = cosmos.NewUint(1000 * common.One)
-				pool.Status = PoolAvailable
-				c.Assert(mgr.Keeper().SetPool(ctx, pool), IsNil)
-			}
-
-			signingTransPeriod := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
-			c.Assert(signingTransPeriod > 0, Equals, true)
-			scheduledHeight := ctx.BlockHeight() - signingTransPeriod
-
-			vault := GetRandomVault()
-			vault.Coins = common.Coins{common.NewCoin(common.BTCAsset, cosmos.NewUint(1000*common.One))}
-			c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
-
-			inHash := GetRandomTxHash()
-			sender := GetRandomETHAddress()
-			dest := GetRandomBTCAddress()
-			toi := TxOutItem{
-				Chain:       common.BTCChain,
-				InHash:      inHash,
-				VaultPubKey: vault.PubKey,
-				ToAddress:   dest,
-				Coin:        common.NewCoin(common.BTCAsset, cosmos.NewUint(common.One)),
-				MaxGas:      common.Gas{common.NewCoin(common.BTCAsset, cosmos.NewUint(1000))},
-				Memo:        "OUT:" + inHash.String(),
-			}
-			txOut := NewTxOut(scheduledHeight)
-			for i := 0; i <= maxRecoveryTxIDNonce; i++ {
-				txOut.TxArray = append(txOut.TxArray, toi)
-			}
-			c.Assert(mgr.Keeper().SetTxOut(ctx, txOut), IsNil)
-			voter := NewObservedTxVoter(inHash, nil)
-			if reverseSwap {
-				// Original swap: ETH -> BTC.
-				observed := ObservedTx{
-					Tx: common.Tx{
-						ID:          inHash,
-						Chain:       common.ETHChain,
-						FromAddress: sender,
-						ToAddress:   GetRandomETHAddress(),
-						Coins:       common.Coins{common.NewCoin(common.ETHAsset, cosmos.NewUint(200*common.One))},
-						Memo:        fmt.Sprintf("=:BTC.BTC:%s", dest),
-						Gas:         common.Gas{common.NewCoin(common.ETHAsset, cosmos.NewUint(1000000))},
-					},
-					Status:         common.Status_done,
-					BlockHeight:    1,
-					FinaliseHeight: 1,
+				for _, asset := range []common.Asset{common.BTCAsset, common.ETHAsset} {
+					pool := NewPool()
+					pool.Asset = asset
+					pool.Decimals = 8
+					pool.BalanceRune = cosmos.NewUint(1000 * common.One)
+					pool.BalanceAsset = cosmos.NewUint(1000 * common.One)
+					pool.Status = PoolAvailable
+					c.Assert(mgr.Keeper().SetPool(ctx, pool), IsNil)
 				}
-				voter = NewObservedTxVoter(inHash, []ObservedTx{observed})
-				voter.Tx = observed
-			}
-			voter.FinalisedHeight = 1
-			voter.Actions = txOut.TxArray
-			mgr.Keeper().SetObservedTxInVoter(ctx, voter)
 
-			slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
-			c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+				signingTransPeriod := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+				c.Assert(signingTransPeriod > 0, Equals, true)
+				if delayed {
+					ctx = ctx.WithBlockHeight(1 + 3*signingTransPeriod)
+				}
+				scheduledHeight := ctx.BlockHeight() - signingTransPeriod
 
-			// Every item is handled: maxRecoveryTxIDNonce recovered, one rescheduled.
-			after, err := mgr.Keeper().GetTxOut(ctx, scheduledHeight)
-			c.Assert(err, IsNil)
-			c.Assert(after.TxArray, HasLen, maxRecoveryTxIDNonce+1)
-			for _, item := range after.TxArray {
-				c.Check(item.OutHash.Equals(common.BlankTxID), Equals, true)
-			}
-			c.Check(affiliateIntegrationQueuedSwaps(c, ctx, mgr.Keeper()), HasLen, maxRecoveryTxIDNonce)
+				vault := GetRandomVault()
+				vault.Coins = common.Coins{common.NewCoin(common.BTCAsset, cosmos.NewUint(1000*common.One))}
+				c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
 
-			retryHeight := ctx.BlockHeight()
-			retry, err := mgr.Keeper().GetTxOut(ctx, retryHeight)
-			c.Assert(err, IsNil)
-			c.Assert(retry.TxArray, HasLen, 1)
-			c.Check(retry.TxArray[0].OutHash.IsEmpty(), Equals, true)
-			c.Check(retry.TxArray[0].Coin.Equals(toi.Coin), Equals, true)
-
-			// Next signing period: the retry recovers with fresh, height-scoped IDs.
-			ctx = ctx.WithBlockHeight(retryHeight + signingTransPeriod)
-			c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
-
-			retry, err = mgr.Keeper().GetTxOut(ctx, retryHeight)
-			c.Assert(err, IsNil)
-			c.Assert(retry.TxArray, HasLen, 1)
-			c.Check(retry.TxArray[0].OutHash.Equals(common.BlankTxID), Equals, true)
-			swaps := affiliateIntegrationQueuedSwaps(c, ctx, mgr.Keeper())
-			c.Assert(swaps, HasLen, maxRecoveryTxIDNonce+1)
-			total := cosmos.ZeroUint()
-			for _, swap := range swaps {
-				total = total.Add(swap.Tx.Coins[0].Amount)
+				inHash := GetRandomTxHash()
+				sender := GetRandomETHAddress()
+				dest := GetRandomBTCAddress()
+				toi := TxOutItem{
+					Chain:       common.BTCChain,
+					InHash:      inHash,
+					VaultPubKey: vault.PubKey,
+					ToAddress:   dest,
+					Coin:        common.NewCoin(common.BTCAsset, cosmos.NewUint(common.One)),
+					MaxGas:      common.Gas{common.NewCoin(common.BTCAsset, cosmos.NewUint(1000))},
+					Memo:        "OUT:" + inHash.String(),
+				}
+				txOut := NewTxOut(scheduledHeight)
+				for i := 0; i <= maxRecoveryTxIDNonce; i++ {
+					txOut.TxArray = append(txOut.TxArray, toi)
+				}
+				c.Assert(mgr.Keeper().SetTxOut(ctx, txOut), IsNil)
+				voter := NewObservedTxVoter(inHash, nil)
 				if reverseSwap {
-					c.Check(swap.TargetAsset.Equals(common.ETHAsset), Equals, true)
-					c.Check(swap.Destination.Equals(sender), Equals, true)
-				} else {
-					c.Check(swap.TargetAsset.IsRune(), Equals, true)
-					c.Check(swap.Destination.Equals(common.TreasuryAddress), Equals, true)
+					// Original swap: ETH -> BTC.
+					observed := ObservedTx{
+						Tx: common.Tx{
+							ID:          inHash,
+							Chain:       common.ETHChain,
+							FromAddress: sender,
+							ToAddress:   GetRandomETHAddress(),
+							Coins:       common.Coins{common.NewCoin(common.ETHAsset, cosmos.NewUint(200*common.One))},
+							Memo:        fmt.Sprintf("=:BTC.BTC:%s", dest),
+							Gas:         common.Gas{common.NewCoin(common.ETHAsset, cosmos.NewUint(1000000))},
+						},
+						Status:         common.Status_done,
+						BlockHeight:    1,
+						FinaliseHeight: 1,
+					}
+					voter = NewObservedTxVoter(inHash, []ObservedTx{observed})
+					voter.Tx = observed
 				}
-			}
-			c.Check(total.String(), Equals, cosmos.NewUint(uint64(maxRecoveryTxIDNonce+1)*common.One).String())
+				voter.FinalisedHeight = 1
+				voter.Actions = txOut.TxArray
+				mgr.Keeper().SetObservedTxInVoter(ctx, voter)
 
-			// Nothing is left to retry at the next height.
-			next, err := mgr.Keeper().GetTxOut(ctx, ctx.BlockHeight())
-			c.Assert(err, IsNil)
-			c.Check(next.TxArray, HasLen, 0)
+				slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+				c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+
+				// Every item is handled: maxRecoveryTxIDNonce recovered, one rescheduled.
+				after, err := mgr.Keeper().GetTxOut(ctx, scheduledHeight)
+				c.Assert(err, IsNil)
+				c.Assert(after.TxArray, HasLen, maxRecoveryTxIDNonce+1)
+				for _, item := range after.TxArray {
+					c.Check(item.OutHash.Equals(common.BlankTxID), Equals, true)
+				}
+				c.Check(affiliateIntegrationQueuedSwaps(c, ctx, mgr.Keeper()), HasLen, maxRecoveryTxIDNonce)
+
+				retryHeight := ctx.BlockHeight()
+				retry, err := mgr.Keeper().GetTxOut(ctx, retryHeight)
+				c.Assert(err, IsNil)
+				c.Assert(retry.TxArray, HasLen, 1)
+				c.Check(retry.TxArray[0].OutHash.IsEmpty(), Equals, true)
+				c.Check(retry.TxArray[0].Coin.Equals(toi.Coin), Equals, true)
+				c.Check(retry.TxArray[0].VaultPubKey.Equals(vault.PubKey), Equals, true)
+
+				// Next signing period: the retry recovers with fresh, height-scoped IDs.
+				ctx = ctx.WithBlockHeight(retryHeight + signingTransPeriod)
+				c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+
+				retry, err = mgr.Keeper().GetTxOut(ctx, retryHeight)
+				c.Assert(err, IsNil)
+				c.Assert(retry.TxArray, HasLen, 1)
+				c.Check(retry.TxArray[0].OutHash.Equals(common.BlankTxID), Equals, true)
+				swaps := affiliateIntegrationQueuedSwaps(c, ctx, mgr.Keeper())
+				c.Assert(swaps, HasLen, maxRecoveryTxIDNonce+1)
+				total := cosmos.ZeroUint()
+				for _, swap := range swaps {
+					total = total.Add(swap.Tx.Coins[0].Amount)
+					if reverseSwap {
+						c.Check(swap.TargetAsset.Equals(common.ETHAsset), Equals, true)
+						c.Check(swap.Destination.Equals(sender), Equals, true)
+					} else {
+						c.Check(swap.TargetAsset.IsRune(), Equals, true)
+						c.Check(swap.Destination.Equals(common.TreasuryAddress), Equals, true)
+					}
+				}
+				c.Check(total.String(), Equals, cosmos.NewUint(uint64(maxRecoveryTxIDNonce+1)*common.One).String())
+
+				// Nothing is left to retry at the next height.
+				next, err := mgr.Keeper().GetTxOut(ctx, ctx.BlockHeight())
+				c.Assert(err, IsNil)
+				c.Check(next.TxArray, HasLen, 0)
+			}
 		}
 	}
+}
+
+// lackSigningRecoveryFixture schedules one BTC outbound from a three member
+// vault whose inbound reaches MaxOutboundAttempts (one) signing period at
+// checkHeight, and returns what the recovery tests need to observe and check it.
+type lackSigningRecoveryFixture struct {
+	vault           Vault
+	memberSigners   []string
+	toi             TxOutItem
+	scheduledHeight int64
+	checkHeight     int64
+}
+
+func newLackSigningRecoveryFixture(c *C, ctx cosmos.Context, mgr Manager) lackSigningRecoveryFixture {
+	mgr.Keeper().SetMimir(ctx, constants.MaxOutboundAttempts.String(), 1)
+
+	vault := GetRandomVault()
+	vault.Type = AsgardVault
+	vault.Status = ActiveVault
+	vault.Coins = common.Coins{common.NewCoin(common.BTCAsset, cosmos.NewUint(100*common.One))}
+	vault.Membership = nil
+	var memberSigners []string
+	for i := 0; i < 3; i++ {
+		member := GetRandomPubKey()
+		vault.Membership = append(vault.Membership, member.String())
+		addr, err := member.GetThorAddress()
+		c.Assert(err, IsNil)
+		memberSigners = append(memberSigners, addr.String())
+	}
+	c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
+
+	pool := NewPool()
+	pool.Asset = common.BTCAsset
+	pool.Decimals = 8
+	pool.BalanceAsset = cosmos.NewUint(1000 * common.One)
+	pool.BalanceRune = cosmos.NewUint(1000 * common.One)
+	pool.Status = PoolAvailable
+	c.Assert(mgr.Keeper().SetPool(ctx, pool), IsNil)
+
+	signingTransPeriod := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+	c.Assert(signingTransPeriod > 0, Equals, true)
+	scheduledHeight := 10 * signingTransPeriod
+	inHash := GetRandomTxHash()
+	toi := TxOutItem{
+		Chain:       common.BTCChain,
+		InHash:      inHash,
+		VaultPubKey: vault.PubKey,
+		ToAddress:   GetRandomBTCAddress(),
+		Coin:        common.NewCoin(common.BTCAsset, cosmos.NewUint(common.One)),
+		MaxGas:      common.Gas{common.NewCoin(common.BTCAsset, cosmos.NewUint(1000))},
+		Memo:        "OUT:" + inHash.String(),
+	}
+	txOut := NewTxOut(scheduledHeight)
+	txOut.TxArray = append(txOut.TxArray, toi)
+	c.Assert(mgr.Keeper().SetTxOut(ctx, txOut), IsNil)
+
+	inTx := GetRandomTx()
+	inTx.ID = inHash
+	inVoter := NewObservedTxVoter(inHash, []common.ObservedTx{NewObservedTx(inTx, 1, vault.PubKey, 1)})
+	inVoter.Tx = inVoter.Txs[0]
+	inVoter.FinalisedHeight = scheduledHeight
+	inVoter.Actions = []TxOutItem{toi}
+	mgr.Keeper().SetObservedTxInVoter(ctx, inVoter)
+
+	return lackSigningRecoveryFixture{
+		vault:           vault,
+		memberSigners:   memberSigners,
+		toi:             toi,
+		scheduledHeight: scheduledHeight,
+		checkHeight:     scheduledHeight + signingTransPeriod,
+	}
+}
+
+// observe records a non-finalised observation of a payment for the item, sent
+// by sender, first observed at firstObserved.
+func (f lackSigningRecoveryFixture) observe(ctx cosmos.Context, mgr Manager, sender common.PubKey, signers []string, firstObserved int64) {
+	outhash := GetRandomTxHash()
+	tx := common.NewTx(outhash, GetRandomBTCAddress(), f.toi.ToAddress, common.NewCoins(f.toi.Coin), f.toi.MaxGas, f.toi.Memo)
+	obs := NewObservedTx(tx, 0, sender, 0)
+	obs.Signers = signers
+	voter := NewObservedTxVoter(outhash, []common.ObservedTx{obs})
+	voter.FirstObservedHeight = firstObserved
+	mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
+	mgr.Keeper().SetObservedLink(ctx, f.toi.InHash, outhash)
+}
+
+func recoverySwapQueued(ctx cosmos.Context, mgr Manager) bool {
+	iter := mgr.Keeper().GetSwapQueueIterator(ctx)
+	defer iter.Close()
+	if iter.Valid() {
+		return true
+	}
+	advIter := mgr.Keeper().GetAdvSwapQueueItemIterator(ctx)
+	defer advIter.Close()
+	return advIter.Valid()
+}
+
+// When an outbound may still be in flight, MaxOutboundAttempts recovery waits
+// and the item is rescheduled for a fresh decision next signing period, rather
+// than being left neither paid nor recovered.
+func (s *SlashingSuite) TestLackSigningDefersRecoveryWhileOutboundInFlight(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	f.observe(ctx, mgr, f.vault.PubKey, f.memberSigners[:2], f.checkHeight-1)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	before, err := mgr.Keeper().GetTxOut(ctx, f.scheduledHeight)
+	c.Assert(err, IsNil)
+	c.Assert(before.TxArray, HasLen, 1)
+	c.Check(before.TxArray[0].OutHash.Equals(common.BlankTxID), Equals, true)
+	rescheduled, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Assert(rescheduled.TxArray, HasLen, 1)
+	c.Check(rescheduled.TxArray[0].VaultPubKey.Equals(f.vault.PubKey), Equals, true)
+	c.Check(rescheduled.TxArray[0].OutHash.IsEmpty(), Equals, true)
+}
+
+// A claim that neither a vault majority nor consensus stands behind does not
+// hold back MaxOutboundAttempts recovery once its waiting window has closed.
+func (s *SlashingSuite) TestLackSigningRecoversPastUnbackedClaim(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	signingTransPeriod := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	outsider, err := GetRandomPubKey().GetThorAddress()
+	c.Assert(err, IsNil)
+	other := GetRandomVault()
+	c.Assert(mgr.Keeper().SetVault(ctx, other), IsNil)
+	f.observe(ctx, mgr, other.PubKey, []string{outsider.String()}, f.checkHeight-2*signingTransPeriod-1)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, true)
+	before, err := mgr.Keeper().GetTxOut(ctx, f.scheduledHeight)
+	c.Assert(err, IsNil)
+	c.Assert(before.TxArray, HasLen, 1)
+	c.Check(before.TxArray[0].OutHash.Equals(common.BlankTxID), Equals, true)
+	rescheduled, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Check(rescheduled.TxArray, HasLen, 0)
+}
+
+// recordOutTx records a finalised payment on the item's inbound voter, as the
+// outbound handler does once a payment for one of its actions is observed.
+func (f lackSigningRecoveryFixture) recordOutTx(c *C, ctx cosmos.Context, mgr Manager, coin common.Coin) {
+	inVoter, err := mgr.Keeper().GetObservedTxInVoter(ctx, f.toi.InHash)
+	c.Assert(err, IsNil)
+	inVoter.OutTxs = append(inVoter.OutTxs, common.NewTx(GetRandomTxHash(), GetRandomBTCAddress(), f.toi.ToAddress, common.NewCoins(coin), f.toi.MaxGas, f.toi.Memo))
+	mgr.Keeper().SetObservedTxInVoter(ctx, inVoter)
+}
+
+// A sibling's payment recorded on the inbound voter (here the other half of a
+// split outbound, for a different amount) cannot be this item's payment, so it
+// does not hold back MaxOutboundAttempts recovery.
+func (s *SlashingSuite) TestLackSigningRecoversPastSiblingOutTx(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	f.recordOutTx(c, ctx, mgr, common.NewCoin(common.BTCAsset, cosmos.NewUint(3*common.One)))
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, true)
+	rescheduled, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Check(rescheduled.TxArray, HasLen, 0)
+}
+
+// A payment recorded on the inbound voter that could be this item's own holds
+// back MaxOutboundAttempts recovery. It is not tied to the assigned vault, so
+// the item is dropped rather than rescheduled, which could hand it to a fresh
+// vault and pay it again.
+func (s *SlashingSuite) TestLackSigningDropsItemWithMatchingOutTx(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	f.recordOutTx(c, ctx, mgr, f.toi.Coin)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	rescheduled, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Check(rescheduled.TxArray, HasLen, 0)
+}
+
+// When a majority of another vault's members report that it paid the item,
+// MaxOutboundAttempts recovery is held back and the item is dropped. It must
+// not be reassigned to a further vault that would pay it a second time.
+func (s *SlashingSuite) TestLackSigningDropsItemPaidByAnotherVault(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+
+	other := GetRandomVault()
+	other.Type = AsgardVault
+	other.Status = ActiveVault
+	other.Coins = common.Coins{common.NewCoin(common.BTCAsset, cosmos.NewUint(100*common.One))}
+	other.Membership = nil
+	var otherSigners []string
+	for i := 0; i < 3; i++ {
+		member := GetRandomPubKey()
+		other.Membership = append(other.Membership, member.String())
+		addr, err := member.GetThorAddress()
+		c.Assert(err, IsNil)
+		otherSigners = append(otherSigners, addr.String())
+	}
+	c.Assert(mgr.Keeper().SetVault(ctx, other), IsNil)
+	f.observe(ctx, mgr, other.PubKey, otherSigners[:2], f.checkHeight-1)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	rescheduled, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Check(rescheduled.TxArray, HasLen, 0)
+}
+
+// An item reassigned away from a vault whose late payment only a minority has
+// reported yet must not be recovered while that report is inside its waiting
+// window: recovery cannot be undone, and the payment may still confirm. Its
+// assigned vault may not know of that payment, so the item is parked on that
+// vault until the report's window closes, then signed or recovered.
+func (s *SlashingSuite) TestLackSigningHoldsRecoveryForPreviousVaultReport(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+
+	previous := GetRandomVault()
+	previous.Type = AsgardVault
+	previous.Status = RetiringVault
+	previous.Membership = nil
+	var previousSigners []string
+	for i := 0; i < 3; i++ {
+		member := GetRandomPubKey()
+		previous.Membership = append(previous.Membership, member.String())
+		addr, err := member.GetThorAddress()
+		c.Assert(err, IsNil)
+		previousSigners = append(previousSigners, addr.String())
+	}
+	c.Assert(mgr.Keeper().SetVault(ctx, previous), IsNil)
+	f.observe(ctx, mgr, previous.PubKey, previousSigners[:1], f.checkHeight-1)
+
+	// A lone report that another vault paid holds recovery, but it cannot end
+	// the item. Its assigned vault may not know of that payment, so the item is
+	// parked a signing period ahead instead of being signed now.
+	period := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	now, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Check(now.TxArray, HasLen, 0)
+	parked, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight+period)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+	c.Check(parked.TxArray[0].VaultPubKey.Equals(f.vault.PubKey), Equals, true)
+	parkedHeight, err := mgr.Keeper().GetParkedOutboundHeight(ctx)
+	c.Assert(err, IsNil)
+	c.Check(parkedHeight, Equals, f.checkHeight+period)
+
+	// Before it becomes signable the report's window is still open, so it is
+	// parked for another period.
+	ctx = ctx.WithBlockHeight(f.checkHeight + period)
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	parked, err = mgr.Keeper().GetTxOut(ctx, f.checkHeight+period)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+	c.Check(parked.TxArray[0].OutHash.Equals(common.BlankTxID), Equals, true)
+
+	// Once the window closes unconfirmed, the item is left to be signed, and
+	// recovery runs when it goes unsigned.
+	ctx = ctx.WithBlockHeight(f.checkHeight + 2*period)
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	released, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight+2*period)
+	c.Assert(err, IsNil)
+	c.Assert(released.TxArray, HasLen, 1)
+	c.Check(released.TxArray[0].OutHash.IsEmpty(), Equals, true)
+	c.Check(released.TxArray[0].VaultPubKey.Equals(f.vault.PubKey), Equals, true)
+	ctx = ctx.WithBlockHeight(f.checkHeight + 3*period)
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, true)
+}
+
+// When another vault's reported payment is committed while the item is
+// parked, the item is dropped before it ever becomes signable.
+func (s *SlashingSuite) TestLackSigningDropsParkedItemOnceAnotherVaultCommits(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+
+	previous := GetRandomVault()
+	previous.Type = AsgardVault
+	previous.Status = RetiringVault
+	previous.Membership = nil
+	var previousSigners []string
+	for i := 0; i < 3; i++ {
+		member := GetRandomPubKey()
+		previous.Membership = append(previous.Membership, member.String())
+		addr, err := member.GetThorAddress()
+		c.Assert(err, IsNil)
+		previousSigners = append(previousSigners, addr.String())
+	}
+	c.Assert(mgr.Keeper().SetVault(ctx, previous), IsNil)
+	f.observe(ctx, mgr, previous.PubKey, previousSigners[:1], f.checkHeight-1)
+
+	period := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	parked, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight+period)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+
+	// A majority of the previous vault's members now report the payment.
+	f.observe(ctx, mgr, previous.PubKey, previousSigners[:2], f.checkHeight)
+
+	for _, height := range []int64{f.checkHeight + period, f.checkHeight + 2*period, f.checkHeight + 3*period} {
+		ctx = ctx.WithBlockHeight(height)
+		c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+		c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	}
+	parked, err = mgr.Keeper().GetTxOut(ctx, f.checkHeight+period)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+	c.Check(parked.TxArray[0].OutHash.Equals(common.BlankTxID), Equals, true)
+	later, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight+2*period)
+	c.Assert(err, IsNil)
+	c.Check(later.TxArray, HasLen, 0)
+}
+
+// A majority of another vault's members reporting its payment is durable: the
+// item is neither recovered nor moved to a vault that would pay it again.
+func (s *SlashingSuite) TestLackSigningDropsItemAnotherVaultPaid(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+
+	previous := GetRandomVault()
+	previous.Type = AsgardVault
+	previous.Status = RetiringVault
+	previous.Membership = nil
+	var previousSigners []string
+	for i := 0; i < 3; i++ {
+		member := GetRandomPubKey()
+		previous.Membership = append(previous.Membership, member.String())
+		addr, err := member.GetThorAddress()
+		c.Assert(err, IsNil)
+		previousSigners = append(previousSigners, addr.String())
+	}
+	c.Assert(mgr.Keeper().SetVault(ctx, previous), IsNil)
+	f.observe(ctx, mgr, previous.PubKey, previousSigners[:2], f.checkHeight-1)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	rescheduled, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Check(rescheduled.TxArray, HasLen, 0)
+}
+
+// Deferral is bounded: once the assigned vault's report of a payment has held
+// recovery back for twice MaxOutboundAttempts, the item is dropped rather than
+// rescheduled forever, and it is not recovered either, since the payment may be
+// real.
+func (s *SlashingSuite) TestLackSigningDropsItemDeferredPastMaxAttempts(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	signingTransPeriod := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+	inVoter, err := mgr.Keeper().GetObservedTxInVoter(ctx, f.toi.InHash)
+	c.Assert(err, IsNil)
+	inVoter.FinalisedHeight = f.checkHeight - 2*signingTransPeriod
+	mgr.Keeper().SetObservedTxInVoter(ctx, inVoter)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	f.observe(ctx, mgr, f.vault.PubKey, f.memberSigners[:2], f.checkHeight-1)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	rescheduled, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Check(rescheduled.TxArray, HasLen, 0)
+}
+
+// A freshly reported, sub-majority claim must not strand a delayed outbound
+// just because its inbound passed the retry cap before this item was examined.
+func (s *SlashingSuite) TestLackSigningKeepsWaitingWindowPastRetryCap(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	period := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+	inVoter, err := mgr.Keeper().GetObservedTxInVoter(ctx, f.toi.InHash)
+	c.Assert(err, IsNil)
+	inVoter.FinalisedHeight = f.checkHeight - 2*period
+	mgr.Keeper().SetObservedTxInVoter(ctx, inVoter)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	outsider, err := GetRandomPubKey().GetThorAddress()
+	c.Assert(err, IsNil)
+	f.observe(ctx, mgr, f.vault.PubKey, []string{outsider.String()}, f.checkHeight-1)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	retry, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Assert(retry.TxArray, HasLen, 1)
+	c.Check(retry.TxArray[0].VaultPubKey.Equals(f.vault.PubKey), Equals, true)
+
+	ctx = ctx.WithBlockHeight(f.checkHeight + period)
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	ctx = ctx.WithBlockHeight(f.checkHeight + 2*period)
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, true)
+}
+
+// A recovery error that cannot clear must not move the item to fresh vaults
+// indefinitely. An invalid stored vault key makes its recovery address fail.
+func (s *SlashingSuite) TestLackSigningBoundsPermanentRecoveryError(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	period := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+	badKey := common.PubKey("invalid-vault-key")
+	vault := f.vault
+	vault.PubKey = badKey
+	_, err := vault.GetAddress(common.BTCChain)
+	c.Assert(err, NotNil)
+	c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
+	txOut, err := mgr.Keeper().GetTxOut(ctx, f.scheduledHeight)
+	c.Assert(err, IsNil)
+	txOut.TxArray[0].VaultPubKey = badKey
+	c.Assert(mgr.Keeper().SetTxOut(ctx, txOut), IsNil)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	retry, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Assert(retry.TxArray, HasLen, 1)
+	c.Check(retry.TxArray[0].VaultPubKey.Equals(badKey), Equals, true)
+
+	ctx = ctx.WithBlockHeight(f.checkHeight + period)
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	next, err := mgr.Keeper().GetTxOut(ctx, ctx.BlockHeight())
+	c.Assert(err, IsNil)
+	c.Check(next.TxArray, HasLen, 0)
+}
+
+// parkOnPreviousVaultReport has a lone member of a previous vault report paying
+// the fixture's item, then runs LackSigning at the check height, which parks it.
+func parkOnPreviousVaultReport(c *C, ctx cosmos.Context, mgr Manager, f lackSigningRecoveryFixture) *SlasherImpl {
+	previous := GetRandomVault()
+	previous.Type = AsgardVault
+	previous.Status = RetiringVault
+	member := GetRandomPubKey()
+	previous.Membership = []string{member.String(), GetRandomPubKey().String(), GetRandomPubKey().String()}
+	signer, err := member.GetThorAddress()
+	c.Assert(err, IsNil)
+	c.Assert(mgr.Keeper().SetVault(ctx, previous), IsNil)
+	f.observe(ctx, mgr, previous.PubKey, []string{signer.String()}, f.checkHeight-1)
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	return slasher
+}
+
+// A parked item is still owed, so it must stay where the pending-liability
+// scan finds it: that scan stops at the first empty block past MaxTxOutOffset.
+func (s *SlashingSuite) TestLackSigningParksWithinPendingLiabilityScan(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	mgr.Keeper().SetMimir(ctx, constants.MaxTxOutOffset.String(), 10)
+
+	parkOnPreviousVaultReport(c, ctx, mgr, f)
+
+	pending := mgr.Keeper().GetPendingOutbounds(ctx, f.toi.Coin.Asset)
+	c.Assert(pending, HasLen, 1)
+	c.Check(pending[0].InHash.Equals(f.toi.InHash), Equals, true)
+}
+
+// A parked SOL item has not been signable since it was parked, so its vault's
+// durable nonce record must not release it while the report's window is open.
+func (s *SlashingSuite) TestRecheckKeepsParkedSOLItemParked(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	solTo, err := GetRandomEd25519PubKey().GetAddress(common.SOLChain)
+	c.Assert(err, IsNil)
+	f.toi.Chain = common.SOLChain
+	f.toi.ToAddress = solTo
+	f.toi.Coin = common.NewCoin(common.SOLAsset, cosmos.NewUint(common.One))
+	f.toi.MaxGas = common.Gas{common.NewCoin(common.SOLAsset, cosmos.NewUint(5000))}
+	txOut := NewTxOut(f.scheduledHeight)
+	txOut.TxArray = append(txOut.TxArray, f.toi)
+	c.Assert(mgr.Keeper().SetTxOut(ctx, txOut), IsNil)
+	inVoter, err := mgr.Keeper().GetObservedTxInVoter(ctx, f.toi.InHash)
+	c.Assert(err, IsNil)
+	inVoter.Actions = []TxOutItem{f.toi}
+	mgr.Keeper().SetObservedTxInVoter(ctx, inVoter)
+	pool := NewPool()
+	pool.Asset = common.SOLAsset
+	pool.Decimals = 8
+	pool.BalanceAsset = cosmos.NewUint(1000 * common.One)
+	pool.BalanceRune = cosmos.NewUint(1000 * common.One)
+	pool.Status = PoolAvailable
+	c.Assert(mgr.Keeper().SetPool(ctx, pool), IsNil)
+	// The vault's nonce advanced after the item's batch, so LackSigning parks
+	// rather than keeping a durable copy on the vault.
+	mgr.Keeper().SetSolVaultNonce(ctx, SolVaultNonce{VaultPubKey: f.vault.PubKey, NonceAccount: "acct", Nonce: "nonce", Slot: 1, UpdatedHeight: f.checkHeight})
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+
+	slasher := parkOnPreviousVaultReport(c, ctx, mgr, f)
+	parkedAt := f.checkHeight + parkedOutboundBlocks(ctx, mgr.Keeper())
+	parked, err := mgr.Keeper().GetTxOut(ctx, parkedAt)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+
+	// At the parked height the report's window is still open.
+	ctx = ctx.WithBlockHeight(parkedAt)
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	parked, err = mgr.Keeper().GetTxOut(ctx, parkedAt)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+	c.Check(parked.TxArray[0].OutHash.Equals(common.BlankTxID), Equals, true)
+}
+
+// Equal split parts to one destination look alike: one recorded payment can be
+// either part, so it does not make the other, unpaid part look paid.
+func (s *SlashingSuite) TestVoterOutTxsMayPayItemCountsLookAlikeActions(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	payment := common.NewTx(GetRandomTxHash(), GetRandomBTCAddress(), f.toi.ToAddress, common.NewCoins(f.toi.Coin), f.toi.MaxGas, f.toi.Memo)
+	sibling := f.toi
+	sibling.VaultPubKey = GetRandomPubKey()
+
+	voter := ObservedTxVoter{Actions: []TxOutItem{f.toi}, OutTxs: common.Txs{payment}}
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, f.toi), Equals, true)
+
+	voter.Actions = []TxOutItem{f.toi, sibling}
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, f.toi), Equals, false)
+
+	second := payment
+	second.ID = GetRandomTxHash()
+	voter.OutTxs = append(voter.OutTxs, second)
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, f.toi), Equals, true)
+}
+
+// Each vault's report earns that vault one window, counting only its own
+// members: a link naming another vault cannot close it, a node cannot open one
+// for a vault it does not belong to, and a later report cannot extend it.
+func (s *SlashingSuite) TestLackSigningOtherVaultWindowPerVault(c *C) {
+	type report struct {
+		vault         int  // which of two previous vaults the report names
+		member        bool // whether it is signed by a member of that vault
+		periodsBefore int64
+	}
+	for _, tc := range []struct {
+		name    string
+		reports []report
+		held    bool
+	}{
+		{
+			name:    "an earlier closed window of another vault leaves this vault's open",
+			reports: []report{{vault: 1, member: true, periodsBefore: 3}, {vault: 0, member: true}},
+			held:    true,
+		},
+		{
+			name:    "an earlier non-member report leaves this vault's window open",
+			reports: []report{{vault: 0, member: false, periodsBefore: 3}, {vault: 0, member: true}},
+			held:    true,
+		},
+		{
+			name:    "a non-member report opens no window",
+			reports: []report{{vault: 0, member: false}},
+		},
+		{
+			name:    "a vault's window runs once per inbound",
+			reports: []report{{vault: 0, member: true, periodsBefore: 3}, {vault: 0, member: true}},
+		},
+	} {
+		c.Log(tc.name)
+		ctx, mgr := setupManagerForTest(c)
+		f := newLackSigningRecoveryFixture(c, ctx, mgr)
+		period := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+		ctx = ctx.WithBlockHeight(f.checkHeight)
+		vaults := make([]Vault, 2)
+		members := make([][]string, 2)
+		for i := range vaults {
+			vaults[i] = GetRandomVault()
+			vaults[i].Type = AsgardVault
+			vaults[i].Status = RetiringVault
+			vaults[i].Membership = nil
+			for j := 0; j < 3; j++ {
+				member := GetRandomPubKey()
+				vaults[i].Membership = append(vaults[i].Membership, member.String())
+				addr, err := member.GetThorAddress()
+				c.Assert(err, IsNil)
+				members[i] = append(members[i], addr.String())
+			}
+			c.Assert(mgr.Keeper().SetVault(ctx, vaults[i]), IsNil)
+		}
+		for i, r := range tc.reports {
+			signer := members[r.vault][i%3]
+			if !r.member {
+				signer = GetRandomBech32Addr().String()
+			}
+			f.observe(ctx, mgr, vaults[r.vault].PubKey, []string{signer}, f.checkHeight-1-r.periodsBefore*period)
+		}
+
+		slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+		c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+		c.Check(recoverySwapQueued(ctx, mgr), Equals, !tc.held, Commentf(tc.name))
+		parked, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight+parkedOutboundBlocks(ctx, mgr.Keeper()))
+		c.Assert(err, IsNil)
+		if tc.held {
+			c.Check(parked.TxArray, HasLen, 1, Commentf(tc.name))
+		} else {
+			c.Check(parked.TxArray, HasLen, 0, Commentf(tc.name))
+		}
+	}
+}
+
+// A finalised payment of one of two equal split parts may be either part's, so
+// it does not count as the payment of the part still unpaid.
+func (s *SlashingSuite) TestFinalisedPaymentCountsLookAlikeActions(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	finalise := func() {
+		outhash := GetRandomTxHash()
+		tx := common.NewTx(outhash, GetRandomBTCAddress(), f.toi.ToAddress, common.NewCoins(f.toi.Coin), f.toi.MaxGas, f.toi.Memo)
+		obs := NewObservedTx(tx, f.checkHeight-1, f.vault.PubKey, f.checkHeight-1)
+		voter := NewObservedTxVoter(outhash, []common.ObservedTx{obs})
+		voter.Tx = obs
+		voter.FinalisedHeight = f.checkHeight - 1
+		mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
+		mgr.Keeper().SetObservedLink(ctx, f.toi.InHash, outhash)
+	}
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	period := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+	finalise()
+	c.Check(slasher.evaluateOutboundObservations(ctx, mgr, f.vault, period, f.toi).finalised, Equals, true)
+
+	twin := f.toi
+	twin.VaultPubKey = GetRandomPubKey()
+	inVoter, err := mgr.Keeper().GetObservedTxInVoter(ctx, f.toi.InHash)
+	c.Assert(err, IsNil)
+	inVoter.Actions = []TxOutItem{f.toi, twin}
+	mgr.Keeper().SetObservedTxInVoter(ctx, inVoter)
+	c.Check(slasher.evaluateOutboundObservations(ctx, mgr, f.vault, period, f.toi).finalised, Equals, false)
+
+	finalise()
+	c.Check(slasher.evaluateOutboundObservations(ctx, mgr, f.vault, period, f.toi).finalised, Equals, true)
+}
+
+// Matching looks ahead for parked items only while parking can happen.
+func (s *SlashingSuite) TestParkedOutboundLookaheadFollowsParkedItems(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	ctx = ctx.WithBlockHeight(1000)
+	mgr.Keeper().SetMimir(ctx, constants.MaxOutboundAttempts.String(), 1)
+	// Nothing parked: no lookahead, even with MaxOutboundAttempts on.
+	c.Check(parkedOutboundLookahead(ctx, mgr.Keeper()), Equals, int64(0))
+
+	mgr.Keeper().SetParkedOutboundHeight(ctx, 1200)
+	c.Check(parkedOutboundLookahead(ctx, mgr.Keeper()), Equals, int64(200))
+	// Turning MaxOutboundAttempts off keeps the parked items in reach.
+	mgr.Keeper().SetMimir(ctx, constants.MaxOutboundAttempts.String(), 0)
+	c.Check(parkedOutboundLookahead(ctx, mgr.Keeper()), Equals, int64(200))
+	// Once every parked height has passed, the lookahead ends.
+	ctx = ctx.WithBlockHeight(1201)
+	c.Check(parkedOutboundLookahead(ctx, mgr.Keeper()), Equals, int64(0))
+}
+
+// A parked item is rechecked by its parked mark, whatever MaxOutboundAttempts
+// has become since: turning it off or raising it must not release the item
+// while another vault's report still holds it.
+func (s *SlashingSuite) TestRecheckFollowsParkedMarkNotMaxOutboundAttempts(c *C) {
+	for _, attempts := range []int64{0, 5} {
+		ctx, mgr := setupManagerForTest(c)
+		f := newLackSigningRecoveryFixture(c, ctx, mgr)
+		ctx = ctx.WithBlockHeight(f.checkHeight)
+		slasher := parkOnPreviousVaultReport(c, ctx, mgr, f)
+		parkedAt := f.checkHeight + parkedOutboundBlocks(ctx, mgr.Keeper())
+		parked, err := mgr.Keeper().GetTxOut(ctx, parkedAt)
+		c.Assert(err, IsNil)
+		c.Assert(parked.TxArray, HasLen, 1)
+		c.Check(parked.TxArray[0].Parked, Equals, true)
+
+		mgr.Keeper().SetMimir(ctx, constants.MaxOutboundAttempts.String(), attempts)
+		ctx = ctx.WithBlockHeight(parkedAt)
+		c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+		parked, err = mgr.Keeper().GetTxOut(ctx, parkedAt)
+		c.Assert(err, IsNil)
+		c.Assert(parked.TxArray, HasLen, 1)
+		c.Check(parked.TxArray[0].OutHash.Equals(common.BlankTxID), Equals, true, Commentf("attempts %d", attempts))
+		reparked, err := mgr.Keeper().GetTxOut(ctx, parkedAt+parkedOutboundBlocks(ctx, mgr.Keeper()))
+		c.Assert(err, IsNil)
+		c.Assert(reparked.TxArray, HasLen, 1)
+		c.Check(reparked.TxArray[0].Parked, Equals, true)
+	}
+}
+
+// A sub-majority report that the assigned vault paid can come from any one
+// node, so it must not leave the item signable while another vault's
+// committed payment holds it: the item is parked, and stays parked while that
+// report's window is open.
+func (s *SlashingSuite) TestLackSigningParksDespiteAssignedVaultMinorityReport(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+
+	other := GetRandomVault()
+	other.Type = AsgardVault
+	other.Status = RetiringVault
+	other.Membership = nil
+	var otherSigners []string
+	for i := 0; i < 3; i++ {
+		member := GetRandomPubKey()
+		other.Membership = append(other.Membership, member.String())
+		addr, err := member.GetThorAddress()
+		c.Assert(err, IsNil)
+		otherSigners = append(otherSigners, addr.String())
+	}
+	c.Assert(mgr.Keeper().SetVault(ctx, other), IsNil)
+	f.observe(ctx, mgr, other.PubKey, otherSigners[:2], f.checkHeight-1)
+	f.observe(ctx, mgr, f.vault.PubKey, f.memberSigners[:1], f.checkHeight-1)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	now, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Check(now.TxArray, HasLen, 0)
+	parkedAt := f.checkHeight + parkedOutboundBlocks(ctx, mgr.Keeper())
+	parked, err := mgr.Keeper().GetTxOut(ctx, parkedAt)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+	c.Check(parked.TxArray[0].Parked, Equals, true)
+
+	ctx = ctx.WithBlockHeight(parkedAt)
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	parked, err = mgr.Keeper().GetTxOut(ctx, parkedAt)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+	c.Check(parked.TxArray[0].OutHash.Equals(common.BlankTxID), Equals, true)
+}
+
+// A payment already recorded for the item, with a sub-majority report that the
+// assigned vault paid, must not leave the item signable: the report can come
+// from any one node. LackSigning parks it, as the recheck does on the same
+// evidence, and it stays parked while that report's window is open.
+func (s *SlashingSuite) TestLackSigningParksRecordedPaymentDespiteAssignedMinorityReport(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	f.recordOutTx(c, ctx, mgr, f.toi.Coin)
+	f.observe(ctx, mgr, f.vault.PubKey, f.memberSigners[:1], f.checkHeight-1)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	now, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Check(now.TxArray, HasLen, 0)
+	parkedAt := f.checkHeight + parkedOutboundBlocks(ctx, mgr.Keeper())
+	parked, err := mgr.Keeper().GetTxOut(ctx, parkedAt)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+	c.Check(parked.TxArray[0].Parked, Equals, true)
+
+	ctx = ctx.WithBlockHeight(parkedAt)
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	parked, err = mgr.Keeper().GetTxOut(ctx, parkedAt)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+	c.Check(parked.TxArray[0].OutHash.Equals(common.BlankTxID), Equals, true)
+}
+
+// Another vault's committed payment of one of two equal split parts may be
+// either part's, so it does not count as the payment of the part still unpaid.
+func (s *SlashingSuite) TestOtherVaultCommittedCountsLookAlikeActions(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	other := GetRandomVault()
+	other.Type = AsgardVault
+	other.Status = ActiveVault
+	other.Membership = nil
+	var otherSigners []string
+	for i := 0; i < 3; i++ {
+		member := GetRandomPubKey()
+		other.Membership = append(other.Membership, member.String())
+		addr, err := member.GetThorAddress()
+		c.Assert(err, IsNil)
+		otherSigners = append(otherSigners, addr.String())
+	}
+	c.Assert(mgr.Keeper().SetVault(ctx, other), IsNil)
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	period := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+
+	f.observe(ctx, mgr, other.PubKey, otherSigners[:2], f.checkHeight-1)
+	c.Check(slasher.evaluateOutboundObservations(ctx, mgr, f.vault, period, f.toi).otherVaultCommitted, Equals, true)
+
+	twin := f.toi
+	twin.VaultPubKey = other.PubKey
+	inVoter, err := mgr.Keeper().GetObservedTxInVoter(ctx, f.toi.InHash)
+	c.Assert(err, IsNil)
+	inVoter.Actions = []TxOutItem{f.toi, twin}
+	mgr.Keeper().SetObservedTxInVoter(ctx, inVoter)
+	c.Check(slasher.evaluateOutboundObservations(ctx, mgr, f.vault, period, f.toi).otherVaultCommitted, Equals, false)
+
+	f.observe(ctx, mgr, other.PubKey, otherSigners[:2], f.checkHeight-1)
+	c.Check(slasher.evaluateOutboundObservations(ctx, mgr, f.vault, period, f.toi).otherVaultCommitted, Equals, true)
+}
+
+// unequalLegPayments returns a sibling of f.toi for slightly less, a payment
+// that gas tolerances let fit both legs, and the sibling's own payment, which
+// fits only the sibling.
+func unequalLegPayments(f lackSigningRecoveryFixture) (TxOutItem, common.Tx, common.Tx) {
+	sibling := f.toi
+	sibling.Coin.Amount = f.toi.Coin.Amount.SubUint64(500)
+	pay := func(gas uint64) common.Tx {
+		return common.NewTx(GetRandomTxHash(), GetRandomBTCAddress(), f.toi.ToAddress,
+			common.NewCoins(sibling.Coin), common.Gas{common.NewCoin(common.BTCAsset, cosmos.NewUint(gas))}, f.toi.Memo)
+	}
+	return sibling, pay(1500), pay(400)
+}
+
+// With unequal legs both paid, the sibling's own payment shows that the
+// payment fitting both legs is this item's, so the item counts as paid.
+func (s *SlashingSuite) TestVoterOutTxsMayPayItemCountsSiblingPayment(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	sibling, both, siblingOnly := unequalLegPayments(f)
+	voter := ObservedTxVoter{Actions: []TxOutItem{f.toi, sibling}}
+
+	voter.OutTxs = common.Txs{both}
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, f.toi), Equals, false)
+	voter.OutTxs = common.Txs{siblingOnly}
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, f.toi), Equals, false)
+	voter.OutTxs = common.Txs{both, siblingOnly}
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, f.toi), Equals, true)
+	voter.OutTxs = common.Txs{siblingOnly, both}
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, f.toi), Equals, true)
+}
+
+// The same holds for finalised payments linked to the inbound.
+func (s *SlashingSuite) TestFinalisedPaymentCountsSiblingPayment(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	sibling, both, siblingOnly := unequalLegPayments(f)
+	inVoter, err := mgr.Keeper().GetObservedTxInVoter(ctx, f.toi.InHash)
+	c.Assert(err, IsNil)
+	inVoter.Actions = []TxOutItem{f.toi, sibling}
+	mgr.Keeper().SetObservedTxInVoter(ctx, inVoter)
+	finalise := func(tx common.Tx) {
+		obs := NewObservedTx(tx, f.checkHeight-1, f.vault.PubKey, f.checkHeight-1)
+		voter := NewObservedTxVoter(tx.ID, []common.ObservedTx{obs})
+		voter.Tx = obs
+		voter.FinalisedHeight = f.checkHeight - 1
+		mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
+		mgr.Keeper().SetObservedLink(ctx, f.toi.InHash, tx.ID)
+	}
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	period := mgr.Keeper().GetConfigInt64(ctx, constants.SigningTransactionPeriod)
+
+	finalise(both)
+	c.Check(slasher.evaluateOutboundObservations(ctx, mgr, f.vault, period, f.toi).finalised, Equals, false)
+	finalise(siblingOnly)
+	c.Check(slasher.evaluateOutboundObservations(ctx, mgr, f.vault, period, f.toi).finalised, Equals, true)
+}
+
+// A late payment recorded after reassignment, with the sibling also paid, must
+// hold back MaxOutboundAttempts recovery: the item is dropped, not recovered.
+func (s *SlashingSuite) TestLackSigningDropsItemPaidAlongsideUnequalSibling(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	ctx = ctx.WithBlockHeight(f.checkHeight)
+	sibling, both, siblingOnly := unequalLegPayments(f)
+	inVoter, err := mgr.Keeper().GetObservedTxInVoter(ctx, f.toi.InHash)
+	c.Assert(err, IsNil)
+	inVoter.Actions = []TxOutItem{f.toi, sibling}
+	inVoter.OutTxs = common.Txs{both, siblingOnly}
+	mgr.Keeper().SetObservedTxInVoter(ctx, inVoter)
+
+	slasher := newSlasher(mgr.Keeper(), mgr.EventMgr())
+	c.Assert(slasher.LackSigning(ctx, mgr), IsNil)
+	c.Check(recoverySwapQueued(ctx, mgr), Equals, false)
+	rescheduled, err := mgr.Keeper().GetTxOut(ctx, f.checkHeight)
+	c.Assert(err, IsNil)
+	c.Check(rescheduled.TxArray, HasLen, 0)
+}
+
+// Two payments that can only pay toi's equal pair cover it, even when another
+// payment fitting that pair and a second, partly paid pair joins them.
+func (s *SlashingSuite) TestVoterOutTxsMayPayItemKeepsPaidPairCovered(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	other := f.toi
+	other.Coin.Amount = f.toi.Coin.Amount.SubUint64(500)
+	pay := func(amount cosmos.Uint, gas uint64) common.Tx {
+		return common.NewTx(GetRandomTxHash(), GetRandomBTCAddress(), f.toi.ToAddress,
+			common.NewCoins(common.NewCoin(common.BTCAsset, amount)),
+			common.Gas{common.NewCoin(common.BTCAsset, cosmos.NewUint(gas))}, f.toi.Memo)
+	}
+	// a and b fit only toi's pair; spanning fits both pairs.
+	a, b := pay(f.toi.Coin.Amount, 300), pay(f.toi.Coin.Amount, 300)
+	spanning := pay(other.Coin.Amount, 1500)
+	voter := ObservedTxVoter{Actions: []TxOutItem{f.toi, f.toi, other, other}}
+
+	voter.OutTxs = common.Txs{a, b, spanning}
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, f.toi), Equals, true)
+	// The other pair is only partly paid.
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, other), Equals, false)
+	// One payment of toi's pair and the spanning one leave toi possibly unpaid.
+	voter.OutTxs = common.Txs{a, spanning}
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, f.toi), Equals, false)
+}
+
+// A sibling paid twice does not make toi's unpaid look-alike legs look paid: the
+// one payment that could also be one of them covers at most one leg.
+func (s *SlashingSuite) TestVoterOutTxsMayPayItemIgnoresOverpaidSibling(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, ctx, mgr)
+	sibling, spanning, siblingOnly := unequalLegPayments(f)
+	again := siblingOnly
+	again.ID = GetRandomTxHash()
+	voter := ObservedTxVoter{
+		Actions: []TxOutItem{sibling, f.toi, f.toi},
+		OutTxs:  common.Txs{siblingOnly, again, spanning},
+	}
+	c.Check(voterOutTxsMayPayItem(ctx, mgr, voter, f.toi), Equals, false)
 }

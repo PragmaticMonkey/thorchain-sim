@@ -95,7 +95,17 @@ func TxInKey(txIn *types.TxIn) txInKey {
 }
 
 // Observer observer service
+type committedObservationRetry struct {
+	record  committedObservation
+	durable bool
+}
+
 type Observer struct {
+	pendingCommittedObservations map[string]*committedObservationRetry
+	committedObservationCursor   string
+	observationValidationMu      sync.Mutex
+	pendingLocalReobservations   map[types.ObservationOccurrence]bool
+
 	logger                zerolog.Logger
 	chains                map[common.Chain]chainclients.ChainClient
 	chainLifecycleMu      sync.Mutex
@@ -213,6 +223,11 @@ func NewObserver(pubkeyMgr *pubkeymanager.PubKeyManager,
 		// event client. Otherwise a fast committed event can race startup and
 		// leave a durable deck/outbox entry pending indefinitely.
 		attestationGossip.certificateObserver = observer
+		attestationGossip.observationValidationRequired = observer.requiresCanonicalObservation
+		attestationGossip.observationGeneration = observer.observationGeneration
+		attestationGossip.observationValidator = observer.validateCanonicalObservation
+		attestationGossip.observationReadinessBudget = observer.canonicalReadinessBudget
+		attestationGossip.observationTipValidator = observer.refreshCanonicalObservationTip
 		attestationGossip.SetObserverStorage(observer.storage)
 		attestationGossip.SetObserverHandleObservedTxCommitted(observer)
 		attestationGossip.SetObserverHandleErrataTxCommitted(observer)
@@ -269,6 +284,42 @@ func (o *Observer) IsChainClientStarted(chainID common.Chain) bool {
 // startRestoredChainClients validates shared history before starting any chain.
 // Only XMR waits for its historical quarantine writes and voter reconciliation.
 func (o *Observer) startRestoredChainClients() (bool, error) {
+	// Bind the dedicated local-only durability contract before any producer
+	// starts. It cannot be mistaken for the network errata queue by an old client.
+	for chainID, client := range o.chains {
+		binder, ok := client.(interface {
+			BindLocalObservationInvalidator(func(context.Context, types.ErrataBlock) error) error
+		})
+		if !ok {
+			continue
+		}
+		err := binder.BindLocalObservationInvalidator(func(ctx context.Context, block types.ErrataBlock) error {
+			if !block.LocalOnly || block.Persisted == nil {
+				return errors.New("local invalidation requires its dedicated persistence acknowledgment")
+			}
+			for _, tx := range block.Txs {
+				if !tx.Chain.Equals(chainID) {
+					return errors.New("local invalidation has the wrong chain")
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			err := o.filterLegacyErrataTx(block)
+			ackErrataPersistence(block, err)
+			if err != nil {
+				rejectErrataBlock(block, err)
+				return err
+			}
+			if block.OnStored != nil {
+				block.OnStored()
+			}
+			return nil
+		})
+		if err != nil {
+			return false, fmt.Errorf("bind %s local observation invalidator: %w", chainID, err)
+		}
+	}
 	tombstones, err := o.storage.getErrataTombstones()
 	if err != nil {
 		return false, fmt.Errorf("load observer errata startup state: %w", err)
@@ -305,12 +356,7 @@ func (o *Observer) stopStartedChainClients() {
 		close(o.stopChan)
 	}
 	started := make([]chainclients.ChainClient, 0, len(o.startedChains))
-	var xmrClient chainclients.ChainClient
-	for chainID, chain := range o.startedChains {
-		if chainID.Equals(common.XMRChain) {
-			xmrClient = chain
-			continue
-		}
+	for _, chain := range o.startedChains {
 		started = append(started, chain)
 	}
 	o.chainLifecycleMu.Unlock()
@@ -318,21 +364,20 @@ func (o *Observer) stopStartedChainClients() {
 	for _, chain := range started {
 		chain.Stop()
 	}
-	if xmrClient != nil {
-		// Maintenance may still use the XMR client. Let other chains stop first,
-		// then join without holding the lifecycle lock before stopping XMR.
-		if o.wg != nil {
-			o.wg.Wait()
-		}
-		xmrClient.Stop()
-	}
 }
 
-// maintainXMRErrata restores startup quarantine once, then owns ongoing cleanup.
-// Durable unresolved receipts survive missed ticks, failures and restart.
-func (o *Observer) maintainXMRErrata(ctx context.Context, restoreQuarantines bool) {
+// startDeferredXMRChain keeps historical quarantine and unresolved errata scoped to XMR.
+// Other chain clients remain operational while the durable voter outcome is
+// retried. Only an explicit Reverted result creates the permanent quarantine;
+// a false voter is never converted into an unsafe timeout-based terminal.
+func (o *Observer) startDeferredXMRChain(ctx context.Context) {
+	chain, ok := o.chains[common.XMRChain]
+	if !ok || chain == nil {
+		return
+	}
 	ticker := time.NewTicker(constants.ThorchainBlockTime)
 	defer ticker.Stop()
+	replayed := false
 	for {
 		select {
 		case <-o.stopChan:
@@ -341,17 +386,34 @@ func (o *Observer) maintainXMRErrata(ctx context.Context, restoreQuarantines boo
 			return
 		default:
 		}
-		if restoreQuarantines {
-			if err := o.replayPermanentErrataQuarantines(); err != nil {
-				if !errors.Is(err, context.Canceled) {
-					o.logger.Warn().Err(err).Msg("XMR startup quarantine restoration remains pending")
+		// Preserve restoration of the existing durable state. Once historical
+		// quarantine writes succeed, retries need only resolve pending receipts.
+		var err error
+		if !replayed {
+			err = o.replayPermanentErrataQuarantines()
+			replayed = err == nil
+		}
+		unresolved := 0
+		if err == nil {
+			unresolved, err = o.reconcileCommittedXMRErrata()
+		}
+		if err == nil && unresolved == 0 {
+			// A receipt can arrive during reconciliation. Do not establish
+			// readiness from a snapshot that omitted that unfinished work.
+			var pending []errataTombstone
+			pending, err = o.storage.getUnresolvedCommittedXMRErrata()
+			unresolved = len(pending)
+			if err == nil && unresolved == 0 {
+				if ctx.Err() == nil && o.startChainClient(common.XMRChain, chain) {
+					o.logger.Info().Msg("started XMR chain client after committed errata reconciliation")
 				}
-			} else {
-				restoreQuarantines = false
+				return
 			}
 		}
-		if !restoreQuarantines {
-			o.maintainXMRErrataOnce(ctx)
+		if err != nil {
+			o.logger.Warn().Err(err).
+				Int("unresolved", unresolved).
+				Msg("defer XMR chain client while committed errata reconciliation is unavailable")
 		}
 		select {
 		case <-o.stopChan:
@@ -360,44 +422,6 @@ func (o *Observer) maintainXMRErrata(ctx context.Context, restoreQuarantines boo
 			return
 		case <-ticker.C:
 		}
-	}
-}
-
-func (o *Observer) startXMRErrataMaintenance(ctx context.Context, restoreQuarantines bool) {
-	o.chainLifecycleMu.Lock()
-	defer o.chainLifecycleMu.Unlock()
-	if o.stopping || o.chains[common.XMRChain] == nil {
-		return
-	}
-	// Register before shutdown can close stopChan and wait for maintenance.
-	o.wg.Add(1)
-	go func() {
-		defer o.wg.Done()
-		o.maintainXMRErrata(ctx, restoreQuarantines)
-	}()
-}
-
-func (o *Observer) maintainXMRErrataOnce(ctx context.Context) {
-	unresolved, err := o.reconcileCommittedXMRErrata()
-	if err != nil {
-		o.logger.Warn().Err(err).Int("unresolved", unresolved).
-			Msg("committed XMR errata quarantine remains pending")
-		return
-	}
-	if unresolved != 0 {
-		o.logger.Debug().Int("unresolved", unresolved).
-			Msg("committed XMR errata reconciliation remains pending")
-		return
-	}
-	chain := o.chains[common.XMRChain]
-	if chain == nil || o.IsChainClientStarted(common.XMRChain) {
-		return
-	}
-	// Recheck receipts that arrived during reconciliation before starting XMR.
-	// Runtime receipts still use the normal admission and broadcast fences.
-	pending, err := o.storage.getUnresolvedCommittedXMRErrata()
-	if err == nil && len(pending) == 0 && ctx.Err() == nil {
-		o.startChainClient(common.XMRChain, chain)
 	}
 }
 
@@ -418,7 +442,13 @@ func (o *Observer) Start(ctx context.Context) error {
 	go o.deck(ctx)
 	go o.attestationGossip.Start(ctx)
 	go o.processPriceFeedQueue(ctx)
-	o.startXMRErrataMaintenance(ctx, deferXMR)
+	if deferXMR {
+		o.wg.Add(1)
+		go func() {
+			defer o.wg.Done()
+			o.startDeferredXMRChain(ctx)
+		}()
+	}
 	return nil
 }
 
@@ -439,6 +469,23 @@ func (o *Observer) ObserveSigned(txIn types.TxIn) {
 
 // restoreDeck initializes the memory cache with the ondeck txs from the storage
 func (o *Observer) restoreDeck() error {
+	committed, err := o.storage.PendingCommittedObservations()
+	if err != nil {
+		return fmt.Errorf("load committed observation retries: %w", err)
+	}
+	o.lock.Lock()
+	if o.pendingCommittedObservations == nil {
+		o.pendingCommittedObservations = make(map[string]*committedObservationRetry)
+	}
+	for _, record := range committed {
+		key, keyErr := committedObservationKey(record.Tx, record.AllowFutureObservation)
+		if keyErr != nil {
+			o.lock.Unlock()
+			return keyErr
+		}
+		o.pendingCommittedObservations[key] = &committedObservationRetry{record: record, durable: true}
+	}
+	o.lock.Unlock()
 	onDeckTxs, err := o.storage.GetOnDeckTxs()
 	if err != nil {
 		return fmt.Errorf("load durable on-deck transactions: %w", err)
@@ -458,10 +505,53 @@ func (o *Observer) restoreDeck() error {
 		}
 	}
 
+	pending, pendingErr := o.storage.PendingLocalReobservations()
+	if pendingErr != nil {
+		return pendingErr
+	}
+	for _, occurrence := range pending {
+		o.queueLocalReobservation(occurrence, true)
+	}
 	o.lock.Lock()
-	defer o.lock.Unlock()
 	for _, txIn := range onDeckTxs {
 		o.onDeck[TxInKey(txIn)] = txIn
+	}
+	o.lock.Unlock()
+	// Legacy claims have no original anchor. Never attach today's hash to
+	// them: persist cleanup and a rescan obligation before starting producers.
+	// Only this startup path grants legacy reuse after fresh canonical rebuild.
+	type legacyBlock struct {
+		chain  common.Chain
+		height int64
+	}
+	groups := make(map[legacyBlock]types.ErrataBlock)
+	for _, deck := range onDeckTxs {
+		if deck.MemPool || deck.AllowFutureObservation || !o.hasCanonicalObservationClient(deck.Chain) {
+			continue
+		}
+		for _, item := range deck.TxArray {
+			if item == nil || item.BlockHeight <= 0 || strings.TrimSpace(item.BlockHash) != "" {
+				continue
+			}
+			key := legacyBlock{deck.Chain, item.BlockHeight}
+			block := groups[key]
+			block.LocalOnly, block.Reobserve, block.Height = true, true, item.BlockHeight
+			required, requirementErr := confirmationRequirementAtFinaliseHeight(TxInKey(deck).height, item.BlockHeight)
+			if requirementErr != nil {
+				return fmt.Errorf("restore legacy %s observation: %w", deck.Chain, requirementErr)
+			}
+			block.ConfirmationRequired = max(block.ConfirmationRequired, required)
+			block.Txs = append(block.Txs, types.ErrataTx{Chain: deck.Chain, TxID: common.TxID(item.Tx)})
+			groups[key] = block
+		}
+	}
+	for key, block := range groups {
+		if err := o.filterErrataTxWithOutbox(block, false, true); err != nil {
+			return fmt.Errorf("persist legacy %s rescan: %w", key.chain, err)
+		}
+		for _, tx := range block.Txs {
+			o.queueLocalReobservation(types.ObservationOccurrence{Chain: tx.Chain, TxID: tx.TxID, Height: block.Height, ConfirmationRequired: block.ConfirmationRequired}, true)
+		}
 	}
 	return nil
 }
@@ -481,114 +571,209 @@ func (o *Observer) deck(ctx context.Context) {
 // handleObservedTxCommitted will be called when an observed tx has been committed to thorchain,
 // notified via AttestationGossip's grpc subscription to thornode..
 func (o *Observer) handleObservedTxCommitted(tx common.ObservedTx, allowFutureObservation bool) {
-	madeChanges := false
+	if err := o.acceptObservedTxCommitted(tx, allowFutureObservation); err != nil {
+		o.logger.Error().Err(err).Msg("could not accept committed observation")
+	}
+}
 
-	isFinal := tx.IsFinal()
-
+// acceptObservedTxCommitted uses a synced handoff only for clients with durable
+// callbacks. Ordinary clients retain their existing deck write policy.
+func (o *Observer) acceptObservedTxCommitted(tx common.ObservedTx, allowFutureObservation bool) error {
 	o.lock.Lock()
 	defer o.lock.Unlock()
-
-	k := txInKey{
-		chain:                  tx.Tx.Chain,
-		height:                 tx.FinaliseHeight,
-		allowFutureObservation: allowFutureObservation,
-	}
-
-	deck, ok := o.onDeck[k]
-	if !ok {
-		return
-	}
-
-	for j, txInItem := range deck.TxArray {
-		if !txInItem.EqualsObservedTx(tx) {
-			continue
+	chain, chainErr := o.getChain(tx.Tx.Chain)
+	_, needsRetry := chain.(durableObservedTxCommitter)
+	// A temporarily missing XMR client cannot skip its duplicate-payment guard.
+	needsRetry = needsRetry || (chainErr != nil && tx.Tx.Chain.Equals(common.XMRChain))
+	var key string
+	var err error
+	if needsRetry {
+		key, err = committedObservationKey(tx, allowFutureObservation)
+		if err != nil {
+			return err
 		}
-		if deck.Chain.UsesHeightScopedErrata() && !deck.MemPool && !deck.AllowFutureObservation {
-			// Different mining locations can share a finalization height. A late
-			// commit must not complete the replacement location or its callback.
-			minedHeight, ok := canonicalTxInMinedHeight(deck, txInItem)
-			committedHeight, err := tx.CanonicalMinedHeight()
-			if !ok || err != nil || minedHeight != committedHeight {
+	}
+	work := o.pendingCommittedObservations[key]
+	if work == nil {
+		deck := o.onDeck[txInKey{chain: tx.Tx.Chain, height: tx.FinaliseHeight, allowFutureObservation: allowFutureObservation}]
+		if deck == nil {
+			return nil
+		}
+		for _, item := range deck.TxArray {
+			if item == nil || !item.EqualsObservedTx(tx) {
 				continue
 			}
-		}
-		callbackItem := txInItem.Copy()
-		if !isFinal || deck.Chain.Equals(common.XMRChain) {
-			callbackItem.CommittedUnFinalised = !isFinal
-		}
-		chain, chainErr := o.getChain(deck.Chain)
-		if chainErr != nil {
-			o.logger.Error().Err(chainErr).Msg("chain not found")
-		}
-		durableCommitter, requiresDurableCommit := chain.(durableObservedTxCommitter)
-		if requiresDurableCommit {
-			if err := durableCommitter.OnObservedTxInDurable(*callbackItem, callbackItem.BlockHeight); err != nil {
-				o.logger.Error().Err(err).
-					Str("chain", deck.Chain.String()).
-					Str("txid", callbackItem.Tx).
-					Bool("final", isFinal).
-					Msg("chain client failed to durably accept committed observation; retaining observer deck item")
-				return
-			}
-		}
-		if isFinal {
-			o.logger.Debug().Msgf("tx final %s - %s removing from tx array", tx.Tx.Chain, tx.Tx.ID)
-			updated := *deck
-			updated.TxArray = slices.Delete(slices.Clone(deck.TxArray), j, j+1)
-			if len(updated.TxArray) == 0 {
-				o.logger.Debug().Msgf("deck is empty, removing from ondeck")
-				if err := o.storage.RemoveTx(deck, k.height); err != nil {
-					o.logger.Error().Err(err).Msg("fail to remove tx from storage")
-					return
+			if deck.Chain.UsesHeightScopedErrata() && !deck.MemPool && !deck.AllowFutureObservation {
+				height, heightErr := tx.CanonicalMinedHeight()
+				if heightErr != nil || item.BlockHeight != height {
+					continue
 				}
-				delete(o.onDeck, k)
-			} else {
-				if j == 0 {
-					// update block confirmation count
-					updated.ConfirmationRequired = k.height - updated.TxArray[0].BlockHeight
-				}
-				if err := o.storage.AddOrUpdateTx(&updated); err != nil {
-					o.logger.Error().Err(err).Msg("fail to update tx in storage")
-					return
-				}
-				o.onDeck[k] = &updated
 			}
-		} else {
-			updated := *deck
-			updated.TxArray = slices.Clone(deck.TxArray)
-			updated.TxArray[j] = callbackItem
-			if err := o.storage.AddOrUpdateTx(&updated); err != nil {
-				o.logger.Error().Err(err).Msg("fail to update tx in storage")
-				return
+			if !tx.IsFinal() && item.CommittedUnFinalised {
+				return nil
 			}
-			o.onDeck[k] = &updated
+			copyItem := item.Copy()
+			if !tx.IsFinal() || deck.Chain.Equals(common.XMRChain) {
+				copyItem.CommittedUnFinalised = !tx.IsFinal()
+			}
+			work = &committedObservationRetry{record: committedObservation{Tx: tx, Item: copyItem, MemPool: deck.MemPool, AllowFutureObservation: allowFutureObservation}}
+			if needsRetry {
+				if o.pendingCommittedObservations == nil {
+					o.pendingCommittedObservations = make(map[string]*committedObservationRetry)
+				}
+				o.pendingCommittedObservations[key] = work
+			}
+			break
 		}
-
-		if chainErr == nil && !requiresDurableCommit {
-			chain.OnObservedTxIn(*callbackItem, callbackItem.BlockHeight)
+		if work == nil {
+			return nil
 		}
-
-		madeChanges = true
-		break
+	} else if tx.IsFinal() && !work.record.Tx.IsFinal() {
+		// Keep the original item/hash when advancing to the final event.
+		work.record.Tx = tx
+		work.record.Item.CommittedUnFinalised = false
+		work.durable = false
 	}
+	if !needsRetry {
+		return o.applyCommittedObservationLocked("", work)
+	}
+	if !work.durable {
+		if err = o.storage.SaveCommittedObservation(work.record); err != nil {
+			return fmt.Errorf("persist committed observation retry: %w", err)
+		}
+		work.durable = true
+	}
+	if err = o.applyCommittedObservationLocked(key, work); err != nil {
+		o.logger.Error().Err(err).Str("txid", tx.Tx.ID.String()).Msg("committed observation remains in durable retry journal")
+	}
+	// Once fsynced, Observer owns retry independently of quorum/gossip expiry.
+	return nil
+}
 
-	if !madeChanges {
-		o.logger.Debug().Msgf("no changes made to ondeck, size: %d", len(o.onDeck))
+func (o *Observer) applyCommittedObservationLocked(key string, work *committedObservationRetry) error {
+	record := work.record
+	chain, chainErr := o.getChain(record.Tx.Tx.Chain)
+	// XMR cannot skip its durable duplicate-payment guard. Other unsupported
+	// chains retain the existing accepted-event deck-cleanup behavior.
+	if chainErr != nil && record.Tx.Tx.Chain.Equals(common.XMRChain) {
+		return chainErr
+	}
+	var err error
+	if key != "" {
+		tombstone, tombstoneErr := o.storage.getErrataTombstone(record.Tx.Tx.Chain, record.Tx.Tx.ID.String())
+		if tombstoneErr != nil {
+			return tombstoneErr
+		}
+		if tombstone != nil && tombstone.isPermanentlyReverted() {
+			// A confirmed THORNode reversal supersedes the old accepted event.
+			if err = o.storage.CompleteCommittedObservation(key, nil); err != nil {
+				return err
+			}
+			delete(o.pendingCommittedObservations, key)
+			return nil
+		}
+	}
+	committer, durableCallback := chain.(durableObservedTxCommitter)
+	if durableCallback {
+		if err = committer.OnObservedTxInDurable(*record.Item.Copy(), record.Item.BlockHeight); err != nil {
+			return err
+		}
+	}
+	deckKey := txInKey{chain: record.Tx.Tx.Chain, height: record.Tx.FinaliseHeight, allowFutureObservation: record.AllowFutureObservation}
+	deck := o.onDeck[deckKey]
+	var mutation *errataDeckMutation
+	var updated types.TxIn
+	if deck != nil && deck.MemPool == record.MemPool {
+		for i, item := range deck.TxArray {
+			if item == nil || !item.Equals(record.Item) {
+				continue
+			}
+			updated = *deck
+			updated.TxArray = slices.Clone(deck.TxArray)
+			if record.Tx.IsFinal() {
+				updated.TxArray = slices.Delete(updated.TxArray, i, i+1)
+				if i == 0 && len(updated.TxArray) != 0 {
+					updated.ConfirmationRequired = deckKey.height - updated.TxArray[0].BlockHeight
+				}
+			} else {
+				updated.TxArray[i] = record.Item.Copy()
+			}
+			mutation = &errataDeckMutation{key: deckKey, txIn: &updated}
+			if len(updated.TxArray) == 0 {
+				mutation.txIn = nil
+			}
+			break
+		}
+	}
+	if key != "" {
+		err = o.storage.CompleteCommittedObservation(key, mutation)
+	} else if mutation != nil {
+		// No fallible durable callback: keep the ordinary chain's existing
+		// async writes (or its explicit scanner-handoff durability policy).
+		if mutation.txIn == nil {
+			err = o.storage.RemoveTx(deck, deckKey.height)
+		} else {
+			err = o.storage.AddOrUpdateTx(&updated)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if mutation != nil {
+		if mutation.txIn == nil {
+			delete(o.onDeck, deckKey)
+		} else {
+			o.onDeck[deckKey] = &updated
+		}
+	}
+	delete(o.pendingCommittedObservations, key)
+	if !durableCallback && chainErr == nil {
+		chain.OnObservedTxIn(*record.Item.Copy(), record.Item.BlockHeight)
+	}
+	return nil
+}
+
+// Replay accepted work before active-set reads or canonical signing gates. A
+// churned-out node still completes its local bookkeeping without a new quorum.
+func (o *Observer) retryCommittedObservations(ctx context.Context) {
+	// Partially wired observers have no restored local state to replay.
+	if o.lock == nil {
 		return
 	}
-
-	o.logger.Debug().
-		Int("ondeck_size", len(o.onDeck)).
-		Str("id", tx.Tx.ID.String()).
-		Str("chain", tx.Tx.Chain.String()).
-		Int64("height", tx.BlockHeight).
-		Str("from", tx.Tx.FromAddress.String()).
-		Str("to", tx.Tx.ToAddress.String()).
-		Str("memo", tx.Tx.Memo).
-		Str("coins", tx.Tx.Coins.String()).
-		Str("gas", common.Coins(tx.Tx.Gas).String()).
-		Str("observed_vault_pubkey", tx.ObservedPubKey.String()).
-		Msg("observed tx committed to thorchain")
+	o.lock.Lock()
+	keys := make([]string, 0, len(o.pendingCommittedObservations))
+	for key := range o.pendingCommittedObservations {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	split := 0
+	for split < len(keys) && keys[split] <= o.committedObservationCursor {
+		split++
+	}
+	keys = append(slices.Clone(keys[split:]), keys[:split]...)
+	o.lock.Unlock()
+	for i, key := range keys {
+		if i >= 16 || ctx.Err() != nil {
+			return
+		}
+		o.lock.Lock()
+		o.committedObservationCursor = key
+		work := o.pendingCommittedObservations[key]
+		if work != nil {
+			var err error
+			if !work.durable {
+				err = o.storage.SaveCommittedObservation(work.record)
+				work.durable = err == nil
+			}
+			if err == nil {
+				err = o.applyCommittedObservationLocked(key, work)
+			}
+			if err != nil {
+				o.logger.Warn().Err(err).Str("txid", work.record.Tx.Tx.ID.String()).Msg("retry of committed observation remains pending")
+			}
+		}
+		o.lock.Unlock()
+	}
 }
 
 // handleErrataTxCommitted retires this node's attestation only after a durable
@@ -622,7 +807,15 @@ func (o *Observer) handleErrataTxCommitted(errata common.ErrataTx, outcome commo
 			Msg("fail to persist delivered errata receipt; outbox will remain pending")
 		return err
 	}
-	// Broad quarantine belongs to maintenance; the receipt is its durable retry.
+	if errata.Chain.Equals(common.XMRChain) && outcome != common.ErrataTxOutcome_ERRATA_TX_OUTCOME_NO_APPLICABLE_OBSERVATION {
+		// The terminal receipt permits quarantine without REST confirmation.
+		// A failed local quarantine remains durable and is retried separately.
+		if _, reconcileErr := o.reconcileCommittedXMRErrata(); reconcileErr != nil {
+			o.logger.Warn().Err(reconcileErr).
+				Str("txid", errata.Id.String()).
+				Msg("XMR errata quarantine is incomplete; will retry")
+		}
+	}
 	return nil
 }
 
@@ -675,13 +868,20 @@ func (o *Observer) replayPermanentErrataQuarantines() error {
 }
 
 func (o *Observer) sendDeck(ctx context.Context) {
+	o.retryCommittedObservations(ctx)
+	o.drainLocalReobservations()
 	// fetch and update active validator count on attestation gossip so it can calculate quorum
 	activeVals, err := o.thorchainBridge.FetchActiveNodes()
 	if err != nil {
+		o.attestationGossip.recordActiveValidatorRefresh(false)
 		o.logger.Error().Err(err).Msg("failed to get active node count")
 		return
 	}
 	o.attestationGossip.setActiveValidators(activeVals)
+
+	snapshots := o.snapshotDeck()
+	held := o.prepareCanonicalDeck(ctx, snapshots)
+	o.drainLocalReobservations()
 
 	// check if node is active
 	nodeStatus, err := o.thorchainBridge.FetchNodeStatus()
@@ -720,24 +920,60 @@ func (o *Observer) sendDeck(ctx context.Context) {
 		allowFuture bool
 	}
 	var prepared []preparedObservations
-	o.lock.Lock()
-	for k, deck := range o.onDeck {
-		chainClient, err := o.getChain(deck.Chain)
+	for _, work := range snapshots {
+		k, snapshot := work.key, work.snapshot
+		// Uncertain occurrences stay in the durable deck, without holding
+		// independently verified siblings at the same finalise height.
+		eligible := snapshot
+		var indices []int
+		if len(held) != 0 {
+			eligible.TxArray = make([]*types.TxInItem, 0, len(snapshot.TxArray))
+			indices = make([]int, 0, len(snapshot.TxArray))
+			for i, item := range snapshot.TxArray {
+				if !held[item] {
+					eligible.TxArray = append(eligible.TxArray, item)
+					indices = append(indices, i)
+				}
+			}
+			if len(eligible.TxArray) == 0 {
+				continue
+			}
+			if indices[0] != 0 {
+				// This is the original per-item requirement, not a new estimate
+				// from the smaller batch's value. Keep the signed finalise height.
+				eligible.ConfirmationRequired = k.height - eligible.TxArray[0].BlockHeight
+			}
+		}
+		chainClient, err := o.getChain(snapshot.Chain)
 		if err != nil {
 			o.logger.Error().Err(err).Msg("fail to retrieve chain client")
 			continue
 		}
-		final := chainClient.ConfirmationCountReady(*deck) && !deck.MemPool
+		// Clients may perform daemon reads here. The copied deck owns its
+		// data, and the live deck is rechecked after the read before conversion.
+		final := chainClient.ConfirmationCountReady(eligible) && !eligible.MemPool
+		o.lock.Lock()
+		deck := o.onDeck[k]
+		if deck != work.original || !sameDeckSnapshot(deck, &snapshot) {
+			o.lock.Unlock()
+			continue
+		}
 		// Conversion owns the outgoing fields. Apply positional errors while
 		// the source deck is locked, leaving its callbacks on the original items.
-		txs, invalid, err := o.getThorchainTxIns(deck, final, k.height)
+		txs, invalid, err := o.getThorchainTxIns(&eligible, final, k.height)
 		if err != nil {
 			o.logger.Error().Err(err).Msg("fail to convert txin to thorchain txins")
+			o.lock.Unlock()
 			continue
+		}
+		if indices != nil {
+			for i, index := range invalid {
+				invalid[i] = indices[index]
+			}
 		}
 		o.removeInvalidDeckItemsLocked(k, deck, invalid)
 		if len(txs) > 0 {
-			if deck.Chain.Equals(common.XMRChain) {
+			if deck.Chain.Equals(common.XMRChain) || o.requiresCanonicalObservation(deck.Chain) {
 				prepared = append(prepared, preparedObservations{txs, deck.AllowFutureObservation})
 			} else {
 				// Other chains retain submission serialized with TxID-wide
@@ -745,8 +981,8 @@ func (o *Observer) sendDeck(ctx context.Context) {
 				o.sendObservedTxs(txs, deck.AllowFutureObservation)
 			}
 		}
+		o.lock.Unlock()
 	}
-	o.lock.Unlock()
 
 	// XMR submission takes the errata reader. Release the deck before network
 	// work to preserve cleanup's barrier -> deck lock order.
@@ -944,7 +1180,11 @@ func (o *Observer) processObservedTx(txIn types.TxIn) error {
 		// If we're creating a new deck entry, set the confirmation required
 		chainClient, err := o.getChain(txIn.Chain)
 		if err == nil {
-			txIn.ConfirmationRequired = chainClient.GetConfirmationCount(txIn)
+			txIn.ConfirmationRequired, err = observationConfirmationCount(chainClient, txIn)
+			if err != nil {
+				rejectObservedTx(txIn.TxArray, err)
+				return fmt.Errorf("estimate observation confirmations: %w", err)
+			}
 		} else {
 			o.logger.Error().Err(err).Msg("fail to get chain client for confirmation count")
 		}
@@ -1133,7 +1373,11 @@ func (o *Observer) attestHistoricalXMRSpentRefCertificates(txIn types.TxIn) erro
 	// dropping their mempool form prevents a churned-out signing member from
 	// completing the same source-vault certificate as its active peers.
 	if !txIn.Filtered {
-		certificateTxIn.ConfirmationRequired = chainClient.GetConfirmationCount(certificateTxIn)
+		certificateTxIn.ConfirmationRequired, err = observationConfirmationCount(chainClient, certificateTxIn)
+		if err != nil {
+			rejectObservedTx(certificateItems, err)
+			return err
+		}
 	}
 	finaliseHeight := filtered[0].BlockHeight + certificateTxIn.ConfirmationRequired
 	finalized := chainClient.ConfirmationCountReady(certificateTxIn) && !certificateTxIn.MemPool
@@ -1419,6 +1663,19 @@ func (o *Observer) processErrataTx(ctx context.Context) {
 			if !more {
 				return
 			}
+
+			if errataBlock.LocalOnly {
+				processErr := o.filterLegacyErrataTx(errataBlock)
+				ackErrataPersistence(errataBlock, processErr)
+				if processErr != nil {
+					rejectErrataBlock(errataBlock, processErr)
+					continue
+				}
+				if errataBlock.OnStored != nil {
+					errataBlock.OnStored()
+				}
+				continue
+			}
 			// A producer opts into the scanner-owned durable delivery contract by
 			// supplying Persisted. This path resumes a scanner journal only after
 			// observer cleanup and outbox state are both durable.
@@ -1479,6 +1736,9 @@ func (o *Observer) processErrataTx(ctx context.Context) {
 func (o *Observer) processLegacyErrataBlock(ctx context.Context, errataBlock types.ErrataBlock) error {
 	if err := o.filterLegacyErrataTx(errataBlock); err != nil {
 		return err
+	}
+	if errataBlock.LocalOnly {
+		return nil
 	}
 	if o.attestationGossip == nil {
 		return fmt.Errorf("attestation gossip is not configured")
@@ -1681,6 +1941,9 @@ func (o *Observer) retryPendingErrataAt(ctx context.Context, now time.Time) {
 				Msg("fail to broadcast durable pending errata; will retry")
 		}
 	}
+	if _, err = o.reconcileCommittedXMRErrata(); err != nil {
+		o.logger.Warn().Err(err).Msg("committed XMR errata outcomes remain unresolved")
+	}
 }
 
 // reconcileCommittedXMRErrata promotes only an explicit on-chain Reverted
@@ -1697,11 +1960,6 @@ func (o *Observer) reconcileCommittedXMRErrata() (int, error) {
 	}
 	if len(pending) == 0 {
 		return 0, nil
-	}
-	select {
-	case <-o.stopChan:
-		return len(pending), nil
-	default:
 	}
 	// Only pre-outcome durable receipts need REST confirmation. New terminal
 	// outcomes already carry THORNode's result and must not wait for a query.
@@ -1726,14 +1984,7 @@ func (o *Observer) reconcileCommittedXMRErrata() (int, error) {
 
 	unresolved := 0
 	reconcileErrors := make([]error, 0)
-	for index, tombstone := range pending {
-		// Finish an in-flight operation, but leave unstarted records durable for
-		// restart instead of extending shutdown by the entire history backlog.
-		select {
-		case <-o.stopChan:
-			return unresolved + len(pending) - index, errors.Join(reconcileErrors...)
-		default:
-		}
+	for _, tombstone := range pending {
 		errata := common.ErrataTx{Chain: tombstone.Chain, Id: tombstone.TxID}
 		if tombstone.Outcome == common.ErrataTxOutcome_ERRATA_TX_OUTCOME_UNSPECIFIED {
 			if bridge == nil {
@@ -1801,9 +2052,9 @@ func (o *Observer) reconcileCommittedXMRErrata() (int, error) {
 			}
 		}
 
-		// New REVERTED receipts already block admission and the exact artifact.
-		// Legacy receipts still establish both stores here. Completion follows
-		// successful broad quarantine so partial writes remain retryable.
+		// Quarantine the exact signed artifact and scanner state before marking
+		// local quarantine complete. If the process crashes after this hook,
+		// both writes are idempotent and the unresolved outcome retries.
 		if err = o.quarantinePermanentErrata(tombstone); err != nil {
 			unresolved++
 			reconcileErrors = append(reconcileErrors, fmt.Errorf(
@@ -1862,14 +2113,35 @@ func (o *Observer) attestErrata(ctx context.Context, errata common.ErrataTx) err
 // the transaction that has been re-org out ,still in bifrost memory waiting for confirmation, as such, it should be
 // removed from ondeck tx queue, and not forward it to THORChain
 func (o *Observer) filterErrataTx(block types.ErrataBlock) error {
-	return o.filterErrataTxWithOutbox(block, true)
+	return o.filterErrataTxWithOutbox(block, true, false)
 }
 
 func (o *Observer) filterLegacyErrataTx(block types.ErrataBlock) error {
-	return o.filterErrataTxWithOutbox(block, false)
+	return o.filterErrataTxWithOutbox(block, false, false)
 }
 
-func (o *Observer) filterErrataTxWithOutbox(block types.ErrataBlock, durableOutbox bool) error {
+func (o *Observer) filterErrataTxWithOutbox(block types.ErrataBlock, durableOutbox, startupLegacy bool) error {
+	if block.LocalOnly {
+		seenChains := make(map[common.Chain]struct{})
+		for _, tx := range block.Txs {
+			if _, seen := seenChains[tx.Chain]; seen {
+				continue
+			}
+			seenChains[tx.Chain] = struct{}{}
+			if chain, err := o.getChain(tx.Chain); err == nil {
+				if verifier, ok := chain.(types.ObservationValidator); ok {
+					verifier.InvalidateObservationView()
+				}
+			}
+			if o.attestationGossip != nil {
+				o.attestationGossip.invalidateObservationValidations(tx.Chain)
+			}
+		}
+	}
+
+	if block.LocalOnly {
+		durableOutbox = false
+	}
 	// Cleanup wins either before an observation is admitted, or after its
 	// protected send functions return. Transport-queued requests may arrive later.
 	// Shared locks and mux teardown can delay cleanup and scanner acknowledgement;
@@ -1889,14 +2161,39 @@ func (o *Observer) filterErrataTxWithOutbox(block types.ErrataBlock, durableOutb
 		errataIDs[key] = struct{}{}
 	}
 
-	mutations, updated, removedItems := o.collectErrataDeckMutations(errataIDs, block.Height, false)
-
-	var persistErr error
-	if durableOutbox {
-		persistErr = o.storage.applyErrata(block, mutations)
-	} else {
-		persistErr = o.storage.applyLegacyErrata(block, mutations)
+	mutations, updated, removedItems := o.collectErrataDeckMutations(errataIDs, block.Height, false, block)
+	if block.LocalOnly {
+		block.FinaliseHeights = make(map[string][]int64)
+		for _, mutation := range mutations {
+			original := o.onDeck[mutation.key]
+			if original == nil {
+				continue
+			}
+			for _, item := range original.TxArray {
+				if item == nil || item.BlockHeight != block.Height || (item.BlockHash != "" && !strings.EqualFold(item.BlockHash, block.BlockHash)) {
+					continue
+				}
+				key := errataObservationKey(original.Chain, item.Tx)
+				if _, removed := errataIDs[key]; !removed {
+					continue
+				}
+				required, requirementErr := confirmationRequirementAtFinaliseHeight(mutation.key.height, item.BlockHeight)
+				if requirementErr != nil {
+					o.lock.Unlock()
+					unlock()
+					return requirementErr
+				}
+				block.ConfirmationRequired = max(block.ConfirmationRequired, required)
+				if !slices.Contains(block.FinaliseHeights[key], mutation.key.height) {
+					block.FinaliseHeights[key] = append(block.FinaliseHeights[key], mutation.key.height)
+				}
+			}
+		}
 	}
+
+	// Startup legacy permission and any history-exhaustion hold share the
+	// synchronous tombstone/deck transition. No volatile purge uses an uncommitted result.
+	exhausted, persistErr := o.storage.applyObservationCleanup(block, mutations, durableOutbox, startupLegacy)
 	if persistErr != nil {
 		o.lock.Unlock()
 		unlock()
@@ -1907,8 +2204,14 @@ func (o *Observer) filterErrataTxWithOutbox(block types.ErrataBlock, durableOutb
 	o.lock.Unlock()
 	if o.attestationGossip != nil {
 		for _, tx := range block.Txs {
-			if tx.Chain.Equals(common.XMRChain) {
-				o.attestationGossip.removeObservedTxsForErrata(common.ErrataTx{Chain: tx.Chain, Id: tx.TxID}, block.Height)
+			if block.LocalOnly || tx.Chain.Equals(common.XMRChain) {
+				height, localOnly := block.Height, block.LocalOnly
+				if _, held := exhausted[errataObservationKey(tx.Chain, tx.TxID.String())]; held {
+					// Exhaustion holds the entire TxID, including other mined heights and
+					// instant outbounds. This only purges local state; it creates no errata vote.
+					height, localOnly = 0, false
+				}
+				o.attestationGossip.removeObservedTxsForErrata(common.ErrataTx{Chain: tx.Chain, Id: tx.TxID}, height, localOnly)
 			}
 		}
 	}
@@ -1942,6 +2245,7 @@ func (o *Observer) collectErrataDeckMutations(
 	errataIDs map[string]struct{},
 	orphanHeight int64,
 	allHeights bool,
+	localBlocks ...types.ErrataBlock,
 ) (
 	[]errataDeckMutation,
 	map[txInKey]*types.TxIn,
@@ -1971,7 +2275,13 @@ func (o *Observer) collectErrataDeckMutations(
 			// the TxID-wide removal.
 			heightScoped := !allHeights && txIn.Chain.UsesHeightScopedErrata()
 			minedHeight, hasMinedHeight := canonicalTxInMinedHeight(txIn, item)
-			if !matchingErrata || (heightScoped && hasMinedHeight && minedHeight != orphanHeight) {
+			localMismatch := false
+			if len(localBlocks) > 0 && localBlocks[0].LocalOnly {
+				block := localBlocks[0]
+				localMismatch = txIn.MemPool || txIn.AllowFutureObservation || item.BlockHeight != block.Height ||
+					(item.BlockHash != "" && !strings.EqualFold(item.BlockHash, block.BlockHash))
+			}
+			if !matchingErrata || localMismatch || (heightScoped && hasMinedHeight && minedHeight != orphanHeight) {
 				kept = append(kept, item)
 				continue
 			}
@@ -2198,8 +2508,8 @@ func (o *Observer) Stop() error {
 	defer o.logger.Debug().Msg("observer stopped")
 
 	o.stopStartedChainClients()
-	// Startup restoration may still be running without a started XMR client.
-	// Join it before closing the Observer database it uses.
+	// Deferred startup can still be finishing a quarantine write. Join it
+	// before closing the Observer database it uses to establish readiness.
 	o.wg.Wait()
 	o.oracle.Stop()
 	if err := o.pubkeyMgr.Stop(); err != nil {
@@ -2284,4 +2594,408 @@ func (o *Observer) getOracleMimirs() (time.Duration, bool) {
 	}
 
 	return interval, halt
+}
+
+func (o *Observer) requiresCanonicalObservation(chain common.Chain) bool {
+	if chain.Equals(common.XMRChain) {
+		return true
+	}
+	client, err := o.getChain(chain)
+	if err != nil {
+		return false
+	}
+	_, supported := client.(types.ObservationValidator)
+	return supported
+}
+
+func (o *Observer) observationGeneration(chain common.Chain) uint64 {
+	client, err := o.getChain(chain)
+	if err != nil {
+		return 0
+	}
+	verifier, ok := client.(types.ObservationValidator)
+	if !ok {
+		return 0
+	}
+	return verifier.ObservationGeneration()
+}
+
+func (o *Observer) validateCanonicalObservation(ctx context.Context, tx common.ObservedTx, previous *types.ObservationValidation) (types.ObservationValidation, error) {
+	ctx, cancel := context.WithTimeout(ctx, o.canonicalReadinessBudget(tx.Tx.Chain))
+	defer cancel()
+	client, err := o.getChain(tx.Tx.Chain)
+	if err != nil {
+		return types.ObservationValidation{}, err
+	}
+	verifier, supported := client.(types.ObservationValidator)
+	if !supported {
+		return types.ObservationValidation{}, errors.New("canonical observation verifier is unavailable")
+	}
+	var occurrence types.ObservationOccurrence
+	if previous != nil {
+		occurrence = previous.Occurrence
+	} else {
+		key := txInKey{chain: tx.Tx.Chain, height: tx.FinaliseHeight}
+		o.lock.Lock()
+		deck := o.onDeck[key]
+		if deck != nil && !deck.MemPool && !deck.AllowFutureObservation {
+			for _, item := range deck.TxArray {
+				if item != nil && item.EqualsObservedTx(tx) && (!deck.Chain.UsesHeightScopedErrata() || item.BlockHeight == tx.XmrMinedHeight) {
+					occurrence = types.ObservationOccurrence{Chain: deck.Chain, TxID: tx.Tx.ID, Height: item.BlockHeight, BlockHash: item.BlockHash}
+					break
+				}
+			}
+		}
+		o.lock.Unlock()
+		if occurrence.Height <= 0 {
+			return types.ObservationValidation{}, errors.New("final observation has no local mined occurrence")
+		}
+	}
+
+	required, requirementErr := confirmationRequirementAtFinaliseHeight(tx.FinaliseHeight, occurrence.Height)
+	if requirementErr != nil {
+		return types.ObservationValidation{}, requirementErr
+	}
+	occurrence.ConfirmationRequired = required
+
+	// Hold re-entry while an old signed payload could be identical or is unknown. A different
+	// signed finalise height (and XMR mined height) separates known old votes.
+	tombstone, tombstoneErr := o.storage.getErrataTombstone(occurrence.Chain, occurrence.TxID.String())
+	if tombstoneErr != nil {
+		return types.ObservationValidation{}, tombstoneErr
+	}
+	if tombstone != nil && !tombstone.isPermanentlyReverted() && len(tombstone.OrphanOccurrences) > 0 &&
+		tombstone.mayReuseOrphanFinalPayload(tx) {
+		return types.ObservationValidation{}, errors.New("canonical re-entry held: an earlier signed payload may be identical")
+	}
+	proof, err := verifier.ValidateObservation(ctx, occurrence)
+	if errors.Is(err, types.ErrObservedTxOrphaned) {
+		o.queueLocalReobservation(occurrence, false)
+	}
+	if err != nil {
+		return types.ObservationValidation{}, err
+	}
+	if proof.Occurrence != occurrence || proof.Generation != verifier.ObservationGeneration() {
+		return types.ObservationValidation{}, fmt.Errorf("observation generation changed: %w", types.ErrObservedTxOrphaned)
+	}
+	return proof, nil
+}
+
+func (o *Observer) queueLocalReobservation(occurrence types.ObservationOccurrence, durable bool) {
+	o.observationValidationMu.Lock()
+	defer o.observationValidationMu.Unlock()
+	if o.pendingLocalReobservations == nil {
+		o.pendingLocalReobservations = make(map[types.ObservationOccurrence]bool)
+	}
+	if old, exists := o.pendingLocalReobservations[occurrence]; !exists || durable || !old {
+		o.pendingLocalReobservations[occurrence] = old || durable
+	}
+}
+
+// The deck heartbeat performs cleanup and scanner requests outside both gossip
+// and deck locks. A persisted pending flag closes the cleanup-before-rewind
+// crash window; startup reloads it even after the old deck item is gone.
+
+func (o *Observer) drainLocalReobservations() {
+	type blockKey struct {
+		chain  common.Chain
+		height int64
+		hash   string
+	}
+	groups := make(map[blockKey]map[types.ObservationOccurrence]bool)
+	o.observationValidationMu.Lock()
+	count := 0
+	for occurrence, durable := range o.pendingLocalReobservations {
+		key := blockKey{occurrence.Chain, occurrence.Height, strings.ToLower(occurrence.BlockHash)}
+		if groups[key] == nil {
+			groups[key] = make(map[types.ObservationOccurrence]bool)
+		}
+		groups[key][occurrence] = durable
+		count++
+		if count >= 64 {
+			break
+		}
+	}
+	o.observationValidationMu.Unlock()
+	for key, pending := range groups {
+		client, err := o.getChain(key.chain)
+		if err != nil {
+			continue
+		}
+		verifier, ok := client.(types.ObservationValidator)
+		if !ok {
+			continue
+		}
+		block := types.ErrataBlock{Height: key.height, BlockHash: key.hash, LocalOnly: true, Reobserve: true}
+		for occurrence, durable := range pending {
+			if !durable {
+				block.Txs = append(block.Txs, types.ErrataTx{Chain: occurrence.Chain, TxID: occurrence.TxID})
+				block.ConfirmationRequired = max(block.ConfirmationRequired, occurrence.ConfirmationRequired)
+			}
+		}
+		if len(block.Txs) > 0 {
+			if err = o.filterLegacyErrataTx(block); err != nil {
+				continue
+			}
+			for occurrence := range pending {
+				o.queueLocalReobservation(occurrence, true)
+			}
+		}
+		var completed []types.ObservationOccurrence
+		for occurrence := range pending {
+			if err = verifier.ReobserveOccurrence(occurrence); err == nil {
+				completed = append(completed, occurrence)
+			}
+		}
+		if len(completed) == 0 {
+			continue
+		}
+		if err = o.storage.CompleteLocalReobservations(completed); err != nil {
+			continue
+		}
+		o.observationValidationMu.Lock()
+		for _, occurrence := range completed {
+			delete(o.pendingLocalReobservations, occurrence)
+		}
+		o.observationValidationMu.Unlock()
+	}
+}
+
+// Decks are keyed by a common finalise height but may merge transactions mined
+// at different heights. The first item's stored requirement is not the policy
+// for every occurrence, including when a saved proof is revalidated on delivery.
+func confirmationRequirementAtFinaliseHeight(finaliseHeight, minedHeight int64) (int64, error) {
+	if minedHeight <= 0 || finaliseHeight < minedHeight {
+		return 0, errors.New("observation finalise height precedes its mined occurrence")
+	}
+	return finaliseHeight - minedHeight, nil
+}
+
+// Optional contracts keep existing clients unchanged while the UTXO and EVM clients share the
+// safe admission/readiness path. No failed estimate creates a zero-height key.
+func observationConfirmationCount(client chainclients.ChainClient, txIn types.TxIn) (int64, error) {
+	var count int64
+	var err error
+	if estimator, ok := client.(interface {
+		GetConfirmationCountWithError(types.TxIn) (int64, error)
+	}); ok {
+		count, err = estimator.GetConfirmationCountWithError(txIn)
+	} else {
+		count = client.GetConfirmationCount(txIn)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if count < 0 {
+		return 0, errors.New("negative observation confirmation requirement")
+	}
+	for _, item := range txIn.TxArray {
+		if item != nil && item.BlockHeight > math.MaxInt64-count {
+			return 0, errors.New("observation finalisation height overflows")
+		}
+	}
+	return count, nil
+}
+
+type observerDeckSnapshot struct {
+	key      txInKey
+	original *types.TxIn
+	snapshot types.TxIn
+}
+
+func (o *Observer) snapshotDeck() []observerDeckSnapshot {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	snapshots := make([]observerDeckSnapshot, 0, len(o.onDeck))
+	for key, deck := range o.onDeck {
+		if deck == nil {
+			continue
+		}
+		copied := *deck
+		copied.TxArray = make([]*types.TxInItem, len(deck.TxArray))
+		for i, item := range deck.TxArray {
+			if item != nil {
+				copied.TxArray[i] = item.Copy()
+			}
+		}
+		snapshots = append(snapshots, observerDeckSnapshot{key, deck, copied})
+	}
+	return snapshots
+}
+
+func sameDeckSnapshot(current, snapshot *types.TxIn) bool {
+	if current == nil || current.ConfirmationRequired != snapshot.ConfirmationRequired || current.MemPool != snapshot.MemPool || current.AllowFutureObservation != snapshot.AllowFutureObservation || len(current.TxArray) != len(snapshot.TxArray) {
+		return false
+	}
+	for i, item := range current.TxArray {
+		previous := snapshot.TxArray[i]
+		if item == nil || previous == nil {
+			if item != previous {
+				return false
+			}
+			continue
+		}
+		if !item.Equals(previous) || item.CommittedUnFinalised != previous.CommittedUnFinalised {
+			return false
+		}
+	}
+	return true
+}
+
+// Preparation detects a missed orphan even when confirmation readiness is false.
+// Its evidence is for cleanup only; final votes always perform fresh validation.
+// Holds refer only to the copied items in this pass, never to live or persisted decks.
+func (o *Observer) prepareCanonicalDeck(ctx context.Context, snapshots []observerDeckSnapshot) map[*types.TxInItem]bool {
+	byChain := make(map[common.Chain][]types.ObservationOccurrence)
+	itemsByChain := make(map[common.Chain][]*types.TxInItem)
+	occurrenceItems := make(map[types.ObservationOccurrence][]*types.TxInItem)
+	held := make(map[*types.TxInItem]bool)
+	for _, work := range snapshots {
+		deck := work.snapshot
+		if deck.MemPool || deck.AllowFutureObservation || !o.hasCanonicalObservationClient(deck.Chain) {
+			continue
+		}
+		itemsByChain[deck.Chain] = append(itemsByChain[deck.Chain], deck.TxArray...)
+		for _, item := range deck.TxArray {
+			if item == nil || item.BlockHeight <= 0 {
+				held[item] = true
+				continue
+			}
+			required, requirementErr := confirmationRequirementAtFinaliseHeight(work.key.height, item.BlockHeight)
+			if requirementErr != nil {
+				held[item] = true
+				continue
+			}
+			occurrence := types.ObservationOccurrence{Chain: deck.Chain, TxID: common.TxID(item.Tx), Height: item.BlockHeight, BlockHash: item.BlockHash, ConfirmationRequired: required}
+			if strings.TrimSpace(item.BlockHash) == "" {
+				o.queueLocalReobservation(occurrence, false)
+				held[item] = true
+				continue
+			}
+			byChain[deck.Chain] = append(byChain[deck.Chain], occurrence)
+			occurrenceItems[occurrence] = append(occurrenceItems[occurrence], item)
+		}
+	}
+	for chain, occurrences := range byChain {
+		client, err := o.getChain(chain)
+		if err != nil {
+			for _, item := range itemsByChain[chain] {
+				held[item] = true
+			}
+			continue
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, o.canonicalReadinessBudget(chain))
+		var orphaned []types.ObservationOccurrence
+		if preparer, ok := client.(interface {
+			PrepareObservationReadinessDetailed(context.Context, []types.ObservationOccurrence) (types.ObservationReadiness, error)
+		}); ok {
+			result, checkErr := preparer.PrepareObservationReadinessDetailed(checkCtx, occurrences)
+			orphaned = result.Orphaned
+			if checkErr != nil {
+				for _, item := range itemsByChain[chain] {
+					held[item] = true
+				}
+			} else {
+				for _, occurrence := range append(result.Uncertain, result.Orphaned...) {
+					for _, item := range occurrenceItems[occurrence] {
+						held[item] = true
+					}
+				}
+			}
+		} else if preparer, ok := client.(interface {
+			PrepareObservationReadiness(context.Context, []types.ObservationOccurrence) ([]types.ObservationOccurrence, error)
+		}); ok {
+			orphaned, err = preparer.PrepareObservationReadiness(checkCtx, occurrences)
+			if err != nil {
+				for _, item := range itemsByChain[chain] {
+					held[item] = true
+				}
+			}
+		} else {
+			// Group detection by block/requirement. This is not final proof for
+			// any item: every signed payload still gets its own fresh check.
+			type blockKey struct {
+				height      int64
+				hash        string
+				requirement int64
+			}
+			blocks := make(map[blockKey][]types.ObservationOccurrence)
+			for _, occurrence := range occurrences {
+				key := blockKey{occurrence.Height, strings.ToLower(occurrence.BlockHash), occurrence.ConfirmationRequired}
+				blocks[key] = append(blocks[key], occurrence)
+			}
+			verifier, supported := client.(types.ObservationValidator)
+			if !supported {
+				for _, item := range itemsByChain[chain] {
+					held[item] = true
+				}
+				cancel()
+				continue
+			}
+			for _, block := range blocks {
+				_, checkErr := verifier.ValidateObservation(checkCtx, block[0])
+				if checkErr == nil {
+					continue
+				}
+				for _, occurrence := range block {
+					for _, item := range occurrenceItems[occurrence] {
+						held[item] = true
+					}
+				}
+				if errors.Is(checkErr, types.ErrObservedTxOrphaned) {
+					orphaned = append(orphaned, block...)
+				}
+			}
+		}
+		cancel()
+		for _, occurrence := range orphaned {
+			o.queueLocalReobservation(occurrence, false)
+		}
+	}
+	return held
+}
+
+func (o *Observer) hasCanonicalObservationClient(chain common.Chain) bool {
+	client, err := o.getChain(chain)
+	if err != nil {
+		return false
+	}
+	_, supported := client.(types.ObservationValidator)
+	return supported
+}
+
+func (o *Observer) canonicalReadinessBudget(chain common.Chain) time.Duration {
+	if client, err := o.getChain(chain); err == nil {
+		if budgeter, ok := client.(interface{ ObservationReadinessTimeout() time.Duration }); ok {
+			return budgeter.ObservationReadinessTimeout()
+		}
+	}
+	if budget := config.GetBifrost().GetChains()[chain].BlockScanner.ObservationReadinessTimeout; budget > 0 {
+		return budget
+	}
+	return 2 * time.Second
+}
+
+func (o *Observer) refreshCanonicalObservationTip(ctx context.Context, tx common.ObservedTx, proof types.ObservationValidation) error {
+	client, err := o.getChain(tx.Tx.Chain)
+	if err != nil {
+		return err
+	}
+	if refresher, ok := client.(interface {
+		RefreshObservationTip(context.Context, types.ObservationValidation) error
+	}); ok {
+		return refresher.RefreshObservationTip(ctx, proof)
+	}
+	if !tx.Tx.Chain.Equals(common.XMRChain) {
+		if verifier, ok := client.(types.ObservationValidator); ok {
+			current, checkErr := verifier.ValidateObservation(ctx, proof.Occurrence)
+			if checkErr != nil {
+				return checkErr
+			}
+			if current.Occurrence == proof.Occurrence && current.TipHash == proof.TipHash && current.Generation == proof.Generation && current.Generation == verifier.ObservationGeneration() {
+				return nil
+			}
+		}
+	}
+	return errors.New("canonical tip refresh capability unavailable")
 }

@@ -204,6 +204,14 @@ func (c *Client) GetRawTransactionVerbose(txid string) (*btcjson.TxRawResult, er
 	return &tx, extractBTCError(err)
 }
 
+// GetRawTransactionVerboseContext is GetRawTransactionVerbose bounded by ctx,
+// including its retries and their backoff.
+func (c *Client) GetRawTransactionVerboseContext(ctx context.Context, txid string) (*btcjson.TxRawResult, error) {
+	var tx btcjson.TxRawResult
+	err := c.CallContext(ctx, &tx, "getrawtransaction", txid, true)
+	return &tx, err
+}
+
 // GetRawTransaction returns a raw transaction string for the transaction id.
 func (c *Client) GetRawTransaction(txid string) (string, error) {
 	var tx string
@@ -426,6 +434,23 @@ func (c *Client) Call(result any, method string, args ...interface{}) error {
 	return extractBTCError(err)
 }
 
+// CallContext is Call bounded by ctx: each attempt, and the backoff between
+// retries, ends when ctx does.
+func (c *Client) CallContext(ctx context.Context, result any, method string, args ...interface{}) error {
+	fn := func() error {
+		callCtx := ctx
+		if c.timeout > 0 {
+			var cancel context.CancelFunc
+			callCtx, cancel = context.WithTimeout(ctx, c.timeout)
+			defer cancel()
+		}
+		return c.client.CallContext(callCtx, result, method, args...)
+	}
+
+	err := c.retryContext(ctx, fn)
+	return extractBTCError(err)
+}
+
 func (c *Client) BatchCall(batch []rpc.BatchElem) error {
 	err := c.retry(func() error {
 		return c.batchCall(batch)
@@ -490,9 +515,20 @@ func extractBTCError(err error) error {
 // response when the daemon is overloaded the the work queue is exceeded. We use a
 // simple static backoff of 1 second for now.
 func (c *Client) retry(fn func() error) error {
+	return c.retryContext(context.Background(), fn)
+}
+
+// retryContext is retry, stopping when ctx ends.
+func (c *Client) retryContext(ctx context.Context, fn func() error) error {
 	var err error
 	backoff := time.Second
 	for i := 0; i <= c.maxRetries; i++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if err == nil {
+				err = ctxErr
+			}
+			break
+		}
 		err = fn()
 		if err == nil {
 			break
@@ -524,7 +560,11 @@ func (c *Client) retry(fn func() error) error {
 		c.log.Err(err).
 			Str("backoff", backoff.String()).
 			Msgf("retrying %d/%d after backoff", i+1, c.maxRetries)
-		time.Sleep(backoff)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return err
+		}
 
 		// exponential backoff, max 10 seconds
 		backoff *= 2

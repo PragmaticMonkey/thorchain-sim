@@ -1152,3 +1152,19 @@ func (Test) TestBifrostOracleConfigFields(c *C) {
 	c.Assert(oracle.Enabled, Equals, true)
 	c.Assert(oracle.LogLevel, Equals, "info")
 }
+
+func TestObservationReadinessConfiguration(t *testing.T) {
+	t.Cleanup(Init)
+	Init()
+	if got := GetBifrost().Chains.XMR.BlockScanner.ObservationReadinessTimeout; got != 2*time.Second {
+		t.Fatalf("XMR default readiness budget: %s", got)
+	}
+	t.Setenv("BIFROST_CHAINS_XMR_BLOCK_SCANNER_OBSERVATION_READINESS_TIMEOUT", "3500ms")
+	Init()
+	if got := GetBifrost().Chains.XMR.BlockScanner.ObservationReadinessTimeout; got != 3500*time.Millisecond {
+		t.Fatalf("XMR override readiness budget: %s", got)
+	}
+	if got := GetBifrost().Chains.ETH.BlockScanner.ObservationReadinessTimeout; got != 2*time.Second {
+		t.Fatalf("per-chain XMR override changed ETH: %s", got)
+	}
+}

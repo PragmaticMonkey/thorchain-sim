@@ -7,6 +7,7 @@ import (
 	"gitlab.com/thorchain/thornode/v3/common"
 	"gitlab.com/thorchain/thornode/v3/common/cosmos"
 	"gitlab.com/thorchain/thornode/v3/constants"
+	mem "gitlab.com/thorchain/thornode/v3/x/thorchain/memo"
 	"gitlab.com/thorchain/thornode/v3/x/thorchain/types"
 	. "gopkg.in/check.v1"
 )
@@ -14,6 +15,205 @@ import (
 type QuotesSuite struct{}
 
 var _ = Suite(&QuotesSuite{})
+
+func (s *QuotesSuite) TestS21StableReserveQuoteRejectsInvalidMemo(c *C) {
+	ctx, mgr, source, target := setupStableReserveSuite(c)
+	fundStableReserveSurplus(c, ctx, mgr, target, cosmos.NewUint(150*common.One))
+	gasPool := NewPool()
+	gasPool.Asset = common.ETHAsset
+	gasPool.Status = PoolAvailable
+	gasPool.BalanceAsset = cosmos.NewUint(1000000 * common.One)
+	gasPool.BalanceRune = cosmos.NewUint(1000000 * common.One)
+	c.Assert(mgr.Keeper().SetPool(ctx, gasPool), IsNil)
+	vault := NewVault(ctx.BlockHeight(), ActiveVault, AsgardVault, GetRandomPubKey(), common.Chains{common.ETHChain}.Strings(), nil)
+	vault.AddFunds(common.NewCoins(common.NewCoin(common.ETHAsset, cosmos.NewUint(1000*common.One)), common.NewCoin(source, cosmos.NewUint(1000*common.One)), common.NewCoin(target, cosmos.NewUint(1000*common.One))))
+	c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
+	mgr.Keeper().SetMimir(ctx, constants.MultipleAffiliatesMaxCount.String(), 1)
+	destination := GetRandomETHAddress()
+	for _, name := range []string{"s21reserve1", "s21reserve2"} {
+		mgr.Keeper().SetTHORName(ctx, types.NewTHORName(name, ctx.BlockHeight()+100, []types.THORNameAlias{{Chain: common.THORChain, Address: GetRandomTHORAddress()}}))
+	}
+	memo := SwapMemo{
+		MemoBase: mem.MemoBase{TxType: TxSwap, Asset: target}, Destination: destination,
+		SlipLimit: cosmos.ZeroUint(), Affiliates: []string{"s21reserve1", "s21reserve2"},
+		AffiliatesBasisPoints: []cosmos.Uint{cosmos.NewUint(10), cosmos.NewUint(10)},
+	}
+	tx := common.NewTx(common.BlankTxID, GetRandomETHAddress(), common.NoopAddress, common.NewCoins(common.NewCoin(source, cosmos.NewUint(100*common.One))), common.Gas{common.NewCoin(common.ETHAsset, cosmos.OneUint())}, memo.String())
+	msg := NewMsgSwap(tx, target, destination, cosmos.ZeroUint(), common.NoAddress, cosmos.ZeroUint(), "", "", nil, MarketSwap, 0, 0, types.SwapVersion_v1, GetRandomBech32Addr())
+	_, parseErr := ParseMemoWithTHORNames(ctx, mgr.Keeper(), tx.Memo)
+	c.Assert(parseErr, NotNil)
+	// TrySwap fills before handler_swap rejects parseMemoErr. Prove that this
+	// invalid memo can complete simulation through the real reserve path.
+	events, err := simulate(ctx, mgr, msg)
+	c.Assert(err, IsNil)
+	reserveFilled := false
+	for _, event := range events {
+		if event.Type == types.SwapEventType {
+			for _, attr := range event.Attributes {
+				if attr.Key == "stable_reserve" && attr.Value == "true" {
+					reserveFilled = true
+				}
+			}
+		}
+	}
+	c.Assert(reserveFilled, Equals, true)
+	qs := queryServer{mgr: mgr}
+	req := &types.QueryQuoteSwapRequest{
+		FromAsset: source.String(), ToAsset: target.String(), Amount: "10000000000",
+		Destination: destination.String(), StreamingQuantity: "1",
+		Affiliate: "s21reserve1/s21reserve2", AffiliateBps: "10/10",
+	}
+	res, err := qs.queryQuoteSwap(ctx, req)
+	c.Check(res, IsNil)
+	c.Assert(err, NotNil)
+	c.Check(err.Error(), Equals, "generated memo is invalid: maximum allowed affiliates is 1")
+	// The same reserve fixture still returns an executable memo at the cap.
+	req.Affiliate, req.AffiliateBps = "s21reserve1", "10"
+	res, err = qs.queryQuoteSwap(ctx, req)
+	c.Assert(err, IsNil)
+	_, err = ParseMemoWithTHORNames(ctx, mgr.Keeper(), res.Memo)
+	c.Assert(err, IsNil)
+}
+
+func (s *QuotesSuite) TestS21FinalQuoteMemoParserParity(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	qs := queryServer{mgr: mgr}
+	validator := GetRandomValidatorNode(NodeActive)
+	c.Assert(mgr.Keeper().SetNodeAccount(ctx, validator), IsNil)
+	vault := NewVaultV2(ctx.BlockHeight(), ActiveVault, AsgardVault, GetRandomPubKey(), common.Chains{common.XMRChain}.Strings(), nil, GetRandomEd25519PubKey())
+	vault.PubKeyFrost = GetRandomEd25519PubKey()
+	vault.AddFunds(common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(100*common.One))))
+	c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
+	pool := NewPool()
+	pool.Asset = common.XMRAsset
+	pool.BalanceAsset = cosmos.NewUint(1_000_000_000_000)
+	pool.BalanceRune = cosmos.NewUint(10_000_000_000_000)
+	pool.LPUnits = cosmos.NewUint(100)
+	c.Assert(mgr.Keeper().SetPool(ctx, pool), IsNil)
+	c.Assert(mgr.Keeper().SaveNetworkFee(ctx, common.XMRChain, NewNetworkFee(common.XMRChain, 5000, 10_000)), IsNil)
+	mgr.Keeper().SetMimir(ctx, constants.EnableAdvSwapQueue.String(), 1)
+	mgr.Keeper().SetMimir(ctx, constants.L1SlipMinBps.String(), 1)
+	mgr.Keeper().SetMimir(ctx, constants.MultipleAffiliatesMaxCount.String(), 2)
+	destination := GetRandomTHORAddress()
+	refund := common.Address(common.XMRSeededDummyAddress('8', []byte("s21-quote-refund")))
+	for _, name := range []string{"s21a", "s21b", "s21c"} {
+		mgr.Keeper().SetTHORName(ctx, types.NewTHORName(name, ctx.BlockHeight()+100, []types.THORNameAlias{{Chain: common.THORChain, Address: destination}}))
+	}
+	mgr.Keeper().SetTHORName(ctx, types.NewTHORName("s21expired", ctx.BlockHeight()-1, []types.THORNameAlias{{Chain: common.THORChain, Address: destination}}))
+
+	for _, endpoint := range []string{"swap", "limit"} {
+		quote := func(affiliate, bps, dest, quantity, tolerance string) (string, error) {
+			if endpoint == "limit" {
+				res, err := qs.queryQuoteLimit(ctx, &types.QueryQuoteLimitRequest{
+					FromAsset: common.XMRAsset.String(), ToAsset: common.RuneNative.String(), Amount: "1000000000",
+					Destination: dest, TargetOut: "1000000", RefundAddress: refund.String(),
+					Affiliate: affiliate, AffiliateBps: bps, StreamingQuantity: quantity,
+				})
+				if err != nil {
+					c.Check(res, IsNil)
+					return "", err
+				}
+				return res.Memo, nil
+			}
+			res, err := qs.queryQuoteSwap(ctx, &types.QueryQuoteSwapRequest{
+				FromAsset: common.XMRAsset.String(), ToAsset: common.RuneNative.String(), Amount: "1000000000",
+				Destination: dest, RefundAddress: refund.String(), Affiliate: affiliate, AffiliateBps: bps,
+				StreamingQuantity: quantity, LiquidityToleranceBps: tolerance,
+			})
+			if err != nil {
+				c.Check(res, IsNil)
+				return "", err
+			}
+			return res.Memo, nil
+		}
+		for _, tc := range []struct {
+			name, affiliate, bps string
+			valid                bool
+		}{
+			{"none", "", "", true},
+			{"one", "s21a", "10", true},
+			{"at cap", "s21a/s21b", "10/10", true},
+			{"over cap", "s21a/s21b/s21c", "10/10/10", false},
+			{"unregistered name", "s21missing", "10", false},
+			{"expired name", "s21expired", "10", false},
+			{"existing invalid BPS filtering", "s21a/s21missing", "10/invalid", true},
+		} {
+			comment := Commentf("%s: %s", endpoint, tc.name)
+			memoString, err := quote(tc.affiliate, tc.bps, destination.String(), "1", "")
+			if !tc.valid {
+				c.Check(err, NotNil, comment)
+				continue
+			}
+			c.Assert(err, IsNil, comment)
+			parsed, parseErr := ParseMemoWithTHORNames(ctx, mgr.Keeper(), memoString)
+			c.Assert(parseErr, IsNil, comment)
+			c.Check(parsed.GetRefundAddress().Equals(refund), Equals, true, comment)
+			c.Check(parsed.GetDestination().Equals(destination), Equals, true, comment)
+			if tc.name == "existing invalid BPS filtering" {
+				c.Check(parsed.GetAffiliates(), DeepEquals, []string{"s21a"})
+			}
+		}
+		// The last serialized memo must include auto quantity and tolerance rewrites.
+		quantity := "0"
+		if endpoint == "limit" {
+			quantity = "1"
+		}
+		memoString, err := quote("s21a", "10", destination.String(), quantity, "100")
+		c.Assert(err, IsNil)
+		parsed, err := ParseMemoWithTHORNames(ctx, mgr.Keeper(), memoString)
+		c.Assert(err, IsNil)
+		parsedSwap, ok := parsed.(SwapMemo)
+		c.Assert(ok, Equals, true)
+		if endpoint == "swap" {
+			c.Check(parsedSwap.StreamQuantity > 1, Equals, true)
+		} else {
+			c.Check(parsedSwap.SwapType, Equals, types.SwapType_limit)
+		}
+		c.Check(parsed.GetSlipLimit().IsZero(), Equals, false)
+		if endpoint == "swap" {
+			// A price-only quote has no memo to validate or return.
+			memoString, err = quote("s21a", "10", "", "1", "")
+			c.Assert(err, IsNil)
+			c.Check(memoString, Equals, "")
+		}
+		mgr.Keeper().SetMimir(ctx, constants.MultipleAffiliatesMaxCount.String(), 0)
+		_, err = quote("s21a", "10", destination.String(), "1", "")
+		c.Check(err, NotNil, Commentf("%s: zero cap", endpoint))
+		mgr.Keeper().SetMimir(ctx, constants.MultipleAffiliatesMaxCount.String(), 2)
+	}
+
+	// Contract queries must reach the same validation, deterministically.
+	wasmCtx := ctx.WithValue(constants.CtxWASMQuery, true)
+	for i := 0; i < 2; i++ {
+		res, err := qs.queryQuoteSwap(wasmCtx, &types.QueryQuoteSwapRequest{
+			FromAsset: common.XMRAsset.String(), ToAsset: common.RuneNative.String(), Amount: "1000000000",
+			Destination: destination.String(), RefundAddress: refund.String(),
+			Affiliate: "s21a/s21b/s21c", AffiliateBps: "10/10/10", StreamingQuantity: "1",
+		})
+		c.Check(res, IsNil)
+		c.Assert(err, NotNil)
+		c.Check(strings.Contains(err.Error(), "maximum allowed affiliates is 2"), Equals, true)
+	}
+	var previousMemo string
+	var previousGas uint64
+	for i := 0; i < 2; i++ {
+		beforeGas := wasmCtx.GasMeter().GasConsumed()
+		res, err := qs.queryQuoteSwap(wasmCtx, &types.QueryQuoteSwapRequest{
+			FromAsset: common.RuneNative.String(), ToAsset: common.XMRAsset.String(), Amount: "1000000000",
+			Destination: refund.String(), Affiliate: "s21a", AffiliateBps: "10", StreamingQuantity: "0", LiquidityToleranceBps: "100",
+		})
+		c.Assert(err, IsNil)
+		queryGas := wasmCtx.GasMeter().GasConsumed() - beforeGas
+		parsed, err := ParseMemoWithTHORNames(wasmCtx, mgr.Keeper(), res.Memo)
+		c.Assert(err, IsNil)
+		c.Check(parsed.GetDestination().Equals(refund), Equals, true)
+		if i > 0 {
+			c.Check(res.Memo, Equals, previousMemo)
+			c.Check(queryGas, Equals, previousGas)
+		}
+		previousMemo, previousGas = res.Memo, queryGas
+	}
+}
 
 func (s *QuotesSuite) TestParseMultipleAffiliateParams(c *C) {
 	ctx, mgr := setupManagerForTest(c)

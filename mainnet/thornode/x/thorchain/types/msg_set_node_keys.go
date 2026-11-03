@@ -35,7 +35,7 @@ func (m *MsgSetNodeKeys) ValidateBasic() error {
 	if m.Signer.Empty() {
 		return cosmos.ErrInvalidAddress(m.Signer.String())
 	}
-	if _, err := cosmos.GetPubKeyFromBech32(cosmos.Bech32PubKeyTypeConsPub, m.ValidatorConsPubKey); err != nil {
+	if _, err := cosmos.GetEd25519ConsPubKey(m.ValidatorConsPubKey); err != nil {
 		return cosmos.ErrUnknownRequest(err.Error())
 	}
 	if m.PubKeySetSet.IsEmpty() {

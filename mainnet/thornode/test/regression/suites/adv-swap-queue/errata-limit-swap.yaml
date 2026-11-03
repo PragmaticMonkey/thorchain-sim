@@ -1,0 +1,108 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: EnableAdvSwapQueue
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# queue a BTC limit swap whose target is out of reach
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "1000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=<:ETH.ETH:{{ addr_eth_fox }}:500000000000000000"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/limit_swaps
+asserts:
+  - .limit_swaps|length == 1
+  - .limit_swaps[0].swap.tx.id == "{{ observe_txid 1 }}"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - (. // [])|length == 0
+---
+########################################################################################
+# the inbound is reorged out, then the sender cancels the swap
+########################################################################################
+type: tx-errata-tx
+signer: {{ addr_thor_dog }}
+tx_id: "{{ observe_txid 1 }}"
+chain: "BTC"
+---
+type: create-blocks
+count: 1
+---
+# the errata removes the queued swap before the sender cancels it
+type: check
+endpoint: http://localhost:1317/thorchain/queue/limit_swaps
+asserts:
+  - (.limit_swaps // [])|length == 0
+---
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 2 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "10000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "m=<:1000000BTC.BTC:500000000000000000ETH.ETH:0"
+    block_height: 3
+    finalise_height: 3
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tx/{{ observe_txid 1 }}
+asserts:
+  - .observed_tx.status == "reverted"
+---
+# the reverted swap left the queue without settling
+type: check
+endpoint: http://localhost:1317/thorchain/queue/limit_swaps
+asserts:
+  - (.limit_swaps // [])|length == 0
+---
+# nothing is refunded for coins that never arrived
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - '[(. // [])[]|select(.in_hash == "{{ observe_txid 1 }}")]|length == 0'

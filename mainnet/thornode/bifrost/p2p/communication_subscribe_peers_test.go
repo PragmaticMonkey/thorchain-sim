@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
@@ -102,5 +103,40 @@ func TestSetSubscribeIsUnrestricted(t *testing.T) {
 	if !sub.accepts(peer.ID("any-unlisted-peer"), 20*1024*1024) {
 		t.Fatal("SetSubscribe is expected to be unrestricted; if this now fails, " +
 			"the unrestricted path was hardened and FROST callers should be revisited")
+	}
+}
+
+// An admission peer may contribute at most an announcement and one reply.
+// This independent ceiling must not grow with the production constant.
+// Repeated attacker traffic cannot consume an honest member's allowance.
+func TestFrostPresenceBudgetCannotStarveAnotherMember(t *testing.T) {
+	const maxPresenceFrames = 2
+	c := newTestCommunication()
+	peers := make([]peer.ID, 100)
+	for i := range peers {
+		peers[i] = peer.ID(fmt.Sprintf("member-%d", i))
+	}
+	c.SetSubscribeWithPeers(messages.TSSFrostDKGPresenceMsg, "presence",
+		make(chan *Message, FrostSessionQueueSize), peers, 512, FrostKeygenPresenceMessagesPerPeer)
+	sub := c.getSubscriber(messages.TSSFrostDKGPresenceMsg, "presence")
+	for i := 0; i < 33; i++ {
+		if !sub.accepts(peers[i], 512) {
+			t.Fatal("initial presence rejected")
+		}
+		for frame := 1; frame < maxPresenceFrames; frame++ {
+			// One valid frame suffices for admission. A tighter limit may
+			// safely reject the redundant reply, but never admit extra spam.
+			_ = sub.accepts(peers[i], 512)
+		}
+		for spam := 0; spam < 100; spam++ {
+			if sub.accepts(peers[i], 512) {
+				t.Fatal("attacker exceeded two-frame presence ceiling")
+			}
+		}
+	}
+	for i := 33; i < 100; i++ {
+		if !sub.accepts(peers[i], 512) {
+			t.Fatalf("coalition starved honest member %d", i)
+		}
 	}
 }

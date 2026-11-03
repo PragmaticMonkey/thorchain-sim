@@ -154,6 +154,9 @@ bifrost:
         observation_flexibility_blocks: 3
         block_retry_interval: 10s
         http_request_timeout: 30s
+        # Time limit for canonical-chain checks; timeouts defer work for retry.
+        # Increasing this does not extend the validity of cached chain evidence.
+        observation_readiness_timeout: 2s
         http_request_read_timeout: 30s
         http_request_write_timeout: 30s
         max_http_request_retry: 10

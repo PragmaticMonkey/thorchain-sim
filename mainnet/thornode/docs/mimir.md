@@ -20,6 +20,19 @@ Mimirs have a maximum length of 128 bytes (see MaxMimirLength in THORNode code).
 - Star (\*) indicates a Mimir override of a Constant.
 - Hash (#) indicates Mimir with no Constant.
 
+## Keygen Failure Reporting
+
+`HaltKeygenFailureReporting` is an operational emergency switch. Any positive value halts immediately; it is not an activation height. Unset or `0` permits reporting and penalties.
+
+After Bifrost observes the halt, it stops new ordinary TSS keygen failure reports. THORNode still accepts incoming Asgard failure votes, reaches failure consensus, resets Ready nodes to Standby and emits failure events, but skips failure-blame slash points, jail and bond deductions. Retries, successful keygen results, observation penalties and XMR handling are unchanged. Reports already broadcast cannot be withdrawn, and penalties already applied are not reversed.
+
+Operator procedure:
+
+1. Deploy the release through the coordinated THORNode upgrade. Keep this Mimir unset or `0` until **every validator runs this release**. Older handlers ignore the key and would apply penalties that upgraded handlers skip.
+2. Vote to set `HaltKeygenFailureReporting = 1` to stop reporting and Asgard failure-blame penalties. The key uses `OperationalVotesMin` active-node votes, currently defaulting to three.
+3. Confirm the effective Mimir value and that Bifrost has observed it. The THORNode gate also covers reports broadcast before Bifrost observes the halt.
+4. To resume, vote to set the value to `0`. Operational votes are cleared at churn while the effective value persists, so fresh votes may be needed. Resuming does not apply previously skipped penalties retroactively.
+
 ## Outbound Transactions
 
 - `OutboundTransactionFee`: Amount of rune to withhold on all outbound transactions (1e8 notation)
@@ -246,6 +259,7 @@ Operational notes:
 - `HALTSIGNING#`: Halt signing globally
 - `Ragnarok-<Asset>`#: Ragnaroks a specific pool
 - `BankSendEnabled`: Enable/Disable cosmos bank send messages
+- `WasmDeployEnabled`: Enable/Disable storing and instantiating wasm contracts (MsgStoreCode, MsgInstantiateContract, MsgInstantiateContract2)
 - `ObservationDelayFlexibility`\*: Number of blocks of flexibility for a validator to get their slash points taken off for making an observation
 
 ### Router Upgrading (DO NOT TOUCH!)

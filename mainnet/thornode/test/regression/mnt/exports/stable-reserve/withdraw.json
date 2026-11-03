@@ -228,6 +228,7 @@
             "count": "1",
             "deposit": "6000000000",
             "in": "50420169",
+            "intermediate_rune": "0",
             "interval": "1",
             "last_height": "5",
             "out": "50368800",
@@ -395,6 +396,7 @@
               "vault_pub_key": "tthorpub1addwnpepqfshsq2y6ejy2ysxmq4gj8n8mzuzyulk9wh4n946jv5w2vpwdn2yuyp6sp4"
             }
           ],
+          "exact_memo_consensus": true,
           "finalised_height": "4",
           "height": "4",
           "out_txs": null,

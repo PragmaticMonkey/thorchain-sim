@@ -47,7 +47,8 @@ type AttestationBatcher struct {
 	metrics *batchMetrics
 
 	peerMgr           *peerManager
-	observerStorage   *ObserverStorage // protected by mu; wired before startup
+	admitObservation  func(*ObserverStorage, common.ObservedTx, bool) bool // uses no gossip or barrier lock
+	observerStorage   *ObserverStorage                                     // protected by mu; wired before startup
 	broadcastToPeerFn func(context.Context, peer.ID, []byte)
 }
 
@@ -315,12 +316,17 @@ func containsXMRObservedTx(txs []*common.AttestTx) bool {
 
 // removeObservedTxsForErrata runs under the cleanup writer for XMR. Clear the
 // unused tail as well so removed payloads are not retained by the queue array.
-func (b *AttestationBatcher) removeObservedTxsForErrata(errata common.ErrataTx, orphanHeight int64) {
+func (b *AttestationBatcher) removeObservedTxsForErrata(errata common.ErrataTx, orphanHeight int64, localOnly ...bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	kept := b.observedTxBatch[:0]
 	for _, tx := range b.observedTxBatch {
 		if tx == nil || !tx.ObsTx.Tx.Chain.Equals(errata.Chain) || !tx.ObsTx.Tx.ID.Equals(errata.Id) {
+			kept = append(kept, tx)
+			continue
+		}
+
+		if len(localOnly) > 0 && localOnly[0] && tx.ObsTx.Tx.Chain.Equals(common.XMRChain) && !tx.Inbound && tx.AllowFutureObservation && tx.ObsTx.XmrMinedHeight == 0 {
 			kept = append(kept, tx)
 			continue
 		}
@@ -346,9 +352,15 @@ func (b *AttestationBatcher) AddObservedTx(tx common.AttestTx) {
 	// validation and enqueue, so check durable admission under the same mutex
 	// as queue purge. Never acquire the gossip map or barrier from this lock.
 	if tx.ObsTx.Tx.Chain.Equals(common.XMRChain) {
-		admitted, err := b.observerStorage.admitXMRObservation(tx.ObsTx)
-		if err != nil {
-			b.logger.Error().Err(err).Msg("reject xmr enqueue: errata storage read failed")
+		var admitted bool
+		if b.admitObservation != nil {
+			admitted = b.admitObservation(b.observerStorage, tx.ObsTx, tx.Inbound)
+		} else {
+			var err error
+			admitted, err = b.observerStorage.admitXMRObservation(tx.ObsTx)
+			if err != nil {
+				b.logger.Error().Err(err).Msg("reject xmr enqueue: errata storage read failed")
+			}
 		}
 		if !admitted {
 			return

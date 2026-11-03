@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/storage"
 	stypes "gitlab.com/thorchain/thornode/v3/bifrost/thorclient/types"
@@ -337,6 +338,61 @@ func BenchmarkMergeReorgJournalTxIDs(b *testing.B) {
 				if len(got) != count+1 {
 					b.Fatal("journal union lost or duplicated transactions")
 				}
+			}
+		})
+	}
+}
+
+func TestRescanJournalWriteFailuresPreserveRetryAfterReopen(t *testing.T) {
+	for _, operation := range []string{"request", "complete", "defer"} {
+		t.Run(operation, func(t *testing.T) {
+			disk := &catchupJournalStorage{Storage: storage.NewMemStorage()}
+			db, err := leveldb.Open(disk, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			store := NewReorgStore(db)
+			require.NoError(t, store.RequestObservationRescan(100, testXMRHash("failed-rescan-A")))
+			before, err := store.ObservationRescan()
+			require.NoError(t, err)
+			require.NotNil(t, before)
+			apply := func() error {
+				switch operation {
+				case "request":
+					return store.RequestObservationRescan(150, testXMRHash("failed-rescan-B"))
+				case "complete":
+					return store.CompleteObservationRescan(*before)
+				default:
+					return store.DeferObservationRescan(*before, "outside automatic recovery window")
+				}
+			}
+			disk.failWrite.Store(true)
+			require.Error(t, apply(), "a WAL failure must not acknowledge the durable transition")
+			require.NoError(t, db.Close())
+			disk.failWrite.Store(false)
+			db, err = leveldb.Open(disk, nil)
+			require.NoError(t, err)
+			store = NewReorgStore(db)
+			after, err := store.ObservationRescan()
+			require.NoError(t, err)
+			require.Equal(t, before, after, "failed write must preserve the old job across reopen")
+			deferred, err := store.DeferredObservationRescan()
+			require.NoError(t, err)
+			require.Nil(t, deferred, "failed deferral must not leave a partial recovery record")
+			require.NoError(t, apply(), "retry on the reopened DB must converge")
+			after, err = store.ObservationRescan()
+			require.NoError(t, err)
+			switch operation {
+			case "request":
+				require.Equal(t, int64(100), after.Height)
+				require.Equal(t, []observationRescanPoint{{Height: 150, OriginalHash: testXMRHash("failed-rescan-B")}}, after.Later)
+				require.Greater(t, after.Generation, before.Generation)
+			case "complete":
+				require.Nil(t, after)
+			case "defer":
+				require.Nil(t, after)
+				deferred, err = store.DeferredObservationRescan()
+				require.NoError(t, err)
+				require.Equal(t, *before, deferred.Request)
 			}
 		})
 	}

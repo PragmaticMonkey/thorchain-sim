@@ -250,7 +250,7 @@ func (s *HandlerSendSuiteV87) TestBankSendEnabledGateInHandler(c *C) {
 	addr2 := GetRandomBech32Addr()
 	FundAccount(c, ctx, k, addr1, 200*common.One)
 
-	handler := NewBankSendHandler(NewSendHandler(NewDummyMgrWithKeeper(k)))
+	handler := NewBankSendHandler(NewDummyMgrWithKeeper(k))
 	msg := &banktypes.MsgSend{
 		FromAddress: addr1.String(),
 		ToAddress:   addr2.String(),

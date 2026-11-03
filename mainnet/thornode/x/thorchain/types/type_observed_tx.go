@@ -12,6 +12,15 @@ import (
 // ObservedTxVoters a list of observed tx voter
 type ObservedTxVoters []ObservedTxVoter
 
+// ObservedTxVoteResult classifies an attempted observation vote.
+type ObservedTxVoteResult uint8
+
+const (
+	ObservedTxVoteAdded ObservedTxVoteResult = iota
+	ObservedTxVoteDuplicate
+	ObservedTxVoteMemoEquivocation
+)
+
 // NewObservedTxVoter create a new instance of ObservedTxVoter
 func NewObservedTxVoter(txID common.TxID, txs []common.ObservedTx) ObservedTxVoter {
 	observedTxVoter := ObservedTxVoter{
@@ -64,7 +73,8 @@ func (m *ObservedTxVoter) matchActionItem(outboundTx common.Tx) bool {
 		// Use GetMemo() to compare memos for memoless outbounds where
 		// toi.Memo is empty but toi.OriginalMemo contains the actual memo
 		if strings.EqualFold(toi.GetMemo(), outboundTx.Memo) &&
-			common.EquivalentAddresses(toi.Chain, toi.ToAddress, outboundTx.ToAddress) &&
+			(common.SameOutboundDestination(toi.Chain, toi.ToAddress, outboundTx.ToAddress) ||
+				common.EquivalentAddresses(toi.Chain, toi.ToAddress, outboundTx.ToAddress)) &&
 			toi.Chain.Equals(outboundTx.Chain) &&
 			matchCoin {
 			return true
@@ -111,29 +121,45 @@ func (m *ObservedTxVoter) IsDone() bool {
 	return len(m.Actions) <= len(m.OutTxs)
 }
 
-// Add is trying to add the given observed tx into the voter , if the signer
-// already sign , they will not add twice , it simply return false
-func (m *ObservedTxVoter) Add(observedTx common.ObservedTx, signer cosmos.AccAddress) bool {
-	// check if this signer has already signed, no take backs allowed
+// Add records a vote using the consensus mode persisted on the voter.
+// A signer cannot vote twice or attest byte-distinct memo text for the same
+// exact-memo observation class.
+func (m *ObservedTxVoter) Add(observedTx common.ObservedTx, signer cosmos.AccAddress) ObservedTxVoteResult {
 	votedIdx := -1
 	for idx, transaction := range m.Txs {
-		if !transaction.Equals(observedTx) {
+		if m.ExactMemoConsensus &&
+			transaction.IsFinal() == observedTx.IsFinal() &&
+			transaction.HasSigned(signer) &&
+			transaction.Tx.Memo != observedTx.Tx.Memo &&
+			sameMemoEquivocationClass(transaction, observedTx) {
+			return ObservedTxVoteMemoEquivocation
+		}
+
+		if !m.sameStoredObservation(transaction, observedTx) {
 			continue
 		}
 		votedIdx = idx
-		// check whether the signer is already in the list
-		for _, siggy := range transaction.GetSigners() {
-			if siggy.Equals(signer) {
-				return false
-			}
+		if transaction.HasSigned(signer) {
+			return ObservedTxVoteDuplicate
 		}
 	}
 	if votedIdx != -1 {
-		return m.Txs[votedIdx].Sign(signer)
+		if m.Txs[votedIdx].Sign(signer) {
+			return ObservedTxVoteAdded
+		}
+		return ObservedTxVoteDuplicate
 	}
 	observedTx.Signers = []string{signer.String()}
 	m.Txs = append(m.Txs, observedTx)
-	return true
+	return ObservedTxVoteAdded
+}
+
+func (m *ObservedTxVoter) sameMemo(lhs, rhs common.ObservedTx) bool {
+	return !m.ExactMemoConsensus || lhs.Tx.Memo == rhs.Tx.Memo
+}
+
+func (m *ObservedTxVoter) sameStoredObservation(lhs, rhs common.ObservedTx) bool {
+	return lhs.Equals(rhs) && m.sameMemo(lhs, rhs)
 }
 
 // HasConsensus is to check whether the tx with finalise = false in this ObservedTxVoter reach consensus
@@ -152,7 +178,8 @@ func (m *ObservedTxVoter) HasFinalised(nodeAccounts NodeAccounts) bool {
 	return finalTx.IsFinal()
 }
 
-// GetTx return the tx that has super majority
+// GetTx returns the transaction that has supermajority under the consensus
+// mode persisted on the voter.
 func (m *ObservedTxVoter) GetTx(nodeAccounts NodeAccounts) *common.ObservedTx {
 	if !m.Tx.IsEmpty() && m.Tx.IsFinal() {
 		return &m.Tx
@@ -168,13 +195,32 @@ func (m *ObservedTxVoter) GetTx(nodeAccounts NodeAccounts) *common.ObservedTx {
 	return &m.Tx
 }
 
-func sameConsensusObservation(lhs, rhs common.ObservedTx) bool {
-	return lhs.EqualsConsensus(rhs)
+// MatchesConsensus reports whether two observations share a consensus bucket.
+func (m *ObservedTxVoter) MatchesConsensus(lhs, rhs common.ObservedTx) bool {
+	return lhs.EqualsConsensus(rhs) && m.sameMemo(lhs, rhs)
+}
+
+// MatchesConsensusIgnoreGas is the gas-agnostic consensus comparison used for
+// observation credits and gas correction.
+func (m *ObservedTxVoter) MatchesConsensusIgnoreGas(lhs, rhs common.ObservedTx) bool {
+	return lhs.EqualsConsensusIgnoreGas(rhs) && m.sameMemo(lhs, rhs)
+}
+
+// MatchesInboundObservationCredit is the inbound slash-credit comparison under
+// the consensus mode persisted on the voter.
+func (m *ObservedTxVoter) MatchesInboundObservationCredit(lhs, rhs common.ObservedTx) bool {
+	return lhs.EqualsInboundObservationCredit(rhs) && m.sameMemo(lhs, rhs)
+}
+
+// MatchesOutboundObservationCredit is the outbound slash-credit comparison
+// under the consensus mode persisted on the voter.
+func (m *ObservedTxVoter) MatchesOutboundObservationCredit(lhs, rhs common.ObservedTx) bool {
+	return lhs.EqualsOutboundObservationCredit(rhs) && m.sameMemo(lhs, rhs)
 }
 
 func (m *ObservedTxVoter) getConsensusTx(accounts NodeAccounts, final bool) common.ObservedTx {
 	for _, txFinal := range m.Txs {
-		voters := make(map[string]bool)
+		voters := make(map[string]struct{})
 		if txFinal.IsFinal() != final {
 			continue
 		}
@@ -182,13 +228,12 @@ func (m *ObservedTxVoter) getConsensusTx(accounts NodeAccounts, final bool) comm
 			if txIn.IsFinal() != final {
 				continue
 			}
-			if !sameConsensusObservation(txFinal, txIn) {
+			if !m.MatchesConsensus(txFinal, txIn) {
 				continue
 			}
 			for _, signer := range txIn.GetSigners() {
-				_, exist := voters[signer.String()]
-				if !exist && accounts.IsNodeKeys(signer) {
-					voters[signer.String()] = true
+				if accounts.IsNodeKeys(signer) {
+					voters[signer.String()] = struct{}{}
 				}
 			}
 		}
@@ -235,7 +280,7 @@ func (m *ObservedTxVoter) GetConsensusSigners() []cosmos.AccAddress {
 		if tx.IsFinal() != final {
 			continue
 		}
-		if !sameConsensusObservation(tx, m.Tx) {
+		if !m.MatchesConsensus(tx, m.Tx) {
 			continue
 		}
 
@@ -249,7 +294,6 @@ func (m *ObservedTxVoter) GetConsensusSigners() []cosmos.AccAddress {
 			}
 		}
 	}
-
 	return signers
 }
 
@@ -294,7 +338,7 @@ func (m *ObservedTxVoter) getObserveSigners(matches func(common.ObservedTx) bool
 		if tx.IsFinal() != final {
 			continue
 		}
-		if !matches(tx) {
+		if !matches(tx) || !m.sameMemo(m.Tx, tx) {
 			continue
 		}
 
@@ -308,7 +352,6 @@ func (m *ObservedTxVoter) getObserveSigners(matches func(common.ObservedTx) bool
 			}
 		}
 	}
-
 	return signers
 }
 
@@ -320,8 +363,7 @@ func (m *ObservedTxVoter) getObserveSigners(matches func(common.ObservedTx) bool
 // set here, a signer credited at consensus via its gas-limit observation (and so
 // absent from the gas-used consensus Tx.Signers) would be refunded a second time
 // when its own gas-used observation lands after consensus, removing unrelated
-// pre-existing slash points. Signer order follows the deterministic
-// GetObserveSigners output, so the appended Tx.Signers stays identical across nodes.
+// pre-existing slash points.
 func (m *ObservedTxVoter) RecordObserveSigners(signers []cosmos.AccAddress) {
 	// Clone-on-write before appending. m.Tx is a shallow struct copy of a Txs
 	// entry (see getConsensusTx), so m.Tx.Signers shares its backing array with
@@ -338,10 +380,10 @@ func (m *ObservedTxVoter) RecordObserveSigners(signers []cosmos.AccAddress) {
 	}
 }
 
-// equalsObservationRefundClass reports whether two observations share the same
-// one-refund allowance. It deliberately ignores gas, block heights, and XMR
-// spent-output refs, while still requiring the same underlying transaction,
-// observed vault, and XMR tx key.
+// sameMemoEquivocationClass reports whether two observations belong to the
+// same memo-equivocation class. It deliberately ignores gas, block heights,
+// and XMR spent-output refs, while still requiring the same underlying
+// transaction, observed vault, and XMR tx key.
 //
 // Do not replace this with EqualsConsensusIgnoreGas. For XMR, an empty
 // spent-output-ref list acts as a wildcard for consensus: it matches every
@@ -349,18 +391,25 @@ func (m *ObservedTxVoter) RecordObserveSigners(signers []cosmos.AccAddress) {
 // other. That non-transitive "joker" behavior is required for consensus when an
 // honest observer lacks optional refs, but using it for refund accounting would
 // let a signer submit unlimited ref variants while keeping the match count at 1.
-func equalsObservationRefundClass(a, b common.ObservedTx) bool {
+// sameMemoEquivocationClass intentionally uses the legacy case-insensitive memo
+// comparison in EqualsExIgnoreGas. Exact memo equality must not be required
+// here: the predicate exists to detect byte-distinct memo attestations.
+func sameMemoEquivocationClass(a, b common.ObservedTx) bool {
 	return a.ObservedPubKey.Equals(b.ObservedPubKey) &&
 		a.Tx.EqualsExIgnoreGas(b.Tx) &&
 		a.HasEquivalentXMRTxKey(b)
 }
 
-// equalsRefundableObservation reports whether two observations are close enough
+func (m *ObservedTxVoter) sameObservationRefundClass(a, b common.ObservedTx) bool {
+	return sameMemoEquivocationClass(a, b) && m.sameMemo(a, b)
+}
+
+// sameRefundableObservation reports whether two observations are close enough
 // for the special immediate redundant-observation refund. Unlike XMR consensus
 // matching, it requires canonically identical spent-output refs: the empty-ref
 // wildcard is non-transitive and could otherwise bridge conflicting ref sets.
-func equalsRefundableObservation(a, b common.ObservedTx) bool {
-	return equalsObservationRefundClass(a, b) &&
+func (m *ObservedTxVoter) sameRefundableObservation(a, b common.ObservedTx) bool {
+	return m.sameObservationRefundClass(a, b) &&
 		common.SpentOutputRefsEqual(a.SpentOutputRefs, b.SpentOutputRefs)
 }
 
@@ -424,11 +473,24 @@ func (m *ObservedTxVoter) shouldRefundRedundantObservation(tx common.ObservedTx,
 		if existing.IsFinal() != tx.IsFinal() || !existing.HasSigned(signer) {
 			continue
 		}
-		if !equalsObservationRefundClass(existing, tx) {
+		// A prior concrete observation from this signer whose canonical mined
+		// height conflicts with the selected consensus height disqualifies the
+		// refund. The guard above only inspects the incoming tx's height, so a
+		// later zero-height variant escapes it and would otherwise bridge the
+		// signer's conflicting concrete observation into both the redundant refund
+		// and the late-observer refund (handler_observed_tx_helpers.go). Returning
+		// false on any such conflicting existing is independent of iteration order,
+		// and like the guard above it ignores refund class.
+		if m.Tx.Tx.Chain.Equals(common.XMRChain) && existing.Tx.Chain.Equals(common.XMRChain) &&
+			m.Tx.XmrMinedHeight > 0 && existing.XmrMinedHeight > 0 &&
+			!m.Tx.HasEquivalentCanonicalMinedHeight(existing) {
+			return false
+		}
+		if !m.sameObservationRefundClass(existing, tx) {
 			continue
 		}
 		count++
-		if equalsRefundableObservation(existing, tx) &&
+		if m.sameRefundableObservation(existing, tx) &&
 			matches(existing, tx) {
 			hasRefundableMatch = true
 		}

@@ -31,6 +31,15 @@ BRANCH?=$(shell git rev-parse --abbrev-ref HEAD 2>/dev/null)
 GITREF?=$(shell git rev-parse --short HEAD 2>/dev/null)
 BUILDTAG?=$(shell git rev-parse --abbrev-ref HEAD 2>/dev/null)
 
+# Docker image name. In CI, GitLab exports CI_REGISTRY_IMAGE pointing at the
+# building repo's own registry. Outside CI it is empty, which would break the
+# local callers of docker-gitlab-build (scripts/test-sync.sh,
+# scripts/reproducebuild.sh) as well as thorscan-build and events-build, so
+# fall back to the upstream published image name.
+ifeq ($(strip $(CI_REGISTRY_IMAGE)),)
+CI_REGISTRY_IMAGE := registry.gitlab.com/thorchain/thornode
+endif
+
 # Forward a gitlab.com credential ("user:token") into docker builds as the
 # go_private_auth BuildKit secret so the in-image `go mod download` can fetch
 # tss-lib-private. CI picks it with scripts/ci-go-private-auth.sh; without that,
@@ -105,7 +114,14 @@ DOCKER_TTY_ARGS=-it
 endif
 endif
 
-HTTPS_GIT := https://gitlab.com/thorchain/thornode.git
+# `buf breaking` baseline. This repo's develop intentionally lags upstream
+# thornode, so comparing against upstream reports its unmerged additions as
+# deletions. A merge request only has to prove that *it* does not break the
+# schema, so compare against this repo's own develop. Reading the baseline from
+# the local clone avoids needing credentials for this private repo; the common
+# git dir keeps it working from a worktree, where .git is a file.
+PROTO_BREAKING_BASE ?= develop
+GIT_COMMON_DIR := $(shell git rev-parse --path-format=absolute --git-common-dir)
 
 ########################################################################################
 # Targets
@@ -145,6 +161,12 @@ openapi:
 		-e '/^[- ]*API version.*$(shell cat version)/d' \
 		-e '/APIClient.*$(shell cat version)/d'
 	@find ./openapi/gen -type f -name '*.bak' -delete
+	@sed -i.bak \
+		-e 's/ObservedOutboundTxIds\*\* | Pointer to \*\*\[\]string\*\*/ObservedOutboundTxIds** | **[]string**/' \
+		-e 's/GetObservedOutboundTxIdsOk() (\*\[\]string, bool)/GetObservedOutboundTxIdsOk() ([]string, bool)/' \
+		-e '/^\*\*ObservedOutboundTxIds\*\*/s/[[:blank:]]*$$//' \
+		openapi/gen/docs/TxDetailsResponse.md openapi/gen/docs/TxSignersResponse.md
+	@rm openapi/gen/docs/TxDetailsResponse.md.bak openapi/gen/docs/TxSignersResponse.md.bak
 	@find ./openapi/gen -type f -name '*model*' -print0 | xargs -0 sed -i.bak \
 		-e 's/MarshalJSON(/MarshalJSON_deprecated(/'
 	@find ./openapi/gen -type f -name '*.bak' -delete
@@ -190,7 +212,8 @@ proto-lint:
 	@$(protoImage) sh -c "cd proto/thorchain/v1 && buf lint --error-format=json"
 
 proto-check-breaking:
-	@$(protoImage) sh -c "cd proto/thorchain/v1 && buf breaking --against $(HTTPS_GIT)#branch=develop,subdir=proto/thorchain/v1"
+	@docker run --rm -v $(CURDIR):/workspace -v $(GIT_COMMON_DIR):/git $(protoProxyEnv) --workdir /workspace $(protoImageName) \
+		sh -c "cd proto/thorchain/v1 && buf breaking --against /git#format=git,branch=$(PROTO_BREAKING_BASE),subdir=proto/thorchain/v1"
 
 # ------------------------------ Docs ------------------------------
 
@@ -453,7 +476,7 @@ TEST_SIMULATION_REQUIRE_XMR ?= 1
 test-mocknet-startup:
 	@python3 -m unittest discover -s build/scripts/tests -v
 
-# Render every XMR profile and check deployment contracts and reset authentication.
+# Render every XMR profile and check the effective per-validator settings.
 test-xmr-readiness-config:
 	@python3 -m unittest discover -s build/docker/tests -p 'test_xmr_readiness.py' -v
 
@@ -651,7 +674,7 @@ prepare-mocknet-cluster: stop-mocknet-cluster
 # (build/docker/Dockerfile.native). The in-image builds started from an empty
 # dind every run: `go mod download` (the tss-lib-private fetch) plus a cold
 # compile of simtest, thornode and events, 6-8 min before the cluster could
-# start. The job must run on golang:1.26.4-bookworm, the build stage of
+# start. The job must run on golang:1.26.9-bookworm, the build stage of
 # build/docker/Dockerfile, so the binaries link against the same glibc as the
 # bookworm runtime. Local `make test-simulation-cluster` is unchanged.
 NATIVE_SIM_DIR ?= $(CURDIR)/tmp/native-sim
@@ -754,15 +777,15 @@ docker-gitlab-login:
 	docker login -u ${CI_REGISTRY_USER} -p ${CI_REGISTRY_PASSWORD} ${CI_REGISTRY}
 
 docker-gitlab-push:
-	./build/docker/semver_tags.sh registry.gitlab.com/thorchain/thornode ${BRANCH} $(shell cat version) \
+	./build/docker/semver_tags.sh ${CI_REGISTRY_IMAGE} ${BRANCH} $(shell cat version) \
 		| xargs -n1 | grep registry | xargs -n1 docker push
-	docker push registry.gitlab.com/thorchain/thornode:${GITREF}
+	docker push ${CI_REGISTRY_IMAGE}:${GITREF}
 
 docker-gitlab-build:
 	DOCKER_BUILDKIT=1 docker build . \
 		-f build/docker/Dockerfile \
-		$(shell sh ./build/docker/semver_tags.sh registry.gitlab.com/thorchain/thornode ${BRANCH} $(shell cat version)) \
-		-t registry.gitlab.com/thorchain/thornode:${GITREF} \
+		$(shell sh ./build/docker/semver_tags.sh ${CI_REGISTRY_IMAGE} ${BRANCH} $(shell cat version)) \
+		-t ${CI_REGISTRY_IMAGE}:${GITREF} \
 		--build-arg COMMIT=$(COMMIT) \
 		--build-arg TAG=$(BUILDTAG) \
 		--build-arg DOCKER_MIRROR \
@@ -774,19 +797,19 @@ docker-gitlab-build:
 
 thorscan-build:
 	@docker build tools/thorscan -f tools/thorscan/Dockerfile \
-		$(shell sh ./build/docker/semver_tags.sh registry.gitlab.com/thorchain/thornode thorscan-${BRANCH} $(shell cat version))
+		$(shell sh ./build/docker/semver_tags.sh ${CI_REGISTRY_IMAGE} thorscan-${BRANCH} $(shell cat version))
 
 thorscan-gitlab-push: docker-gitlab-login
-	@./build/docker/semver_tags.sh registry.gitlab.com/thorchain/thornode thorscan-${BRANCH} $(shell cat version) \
+	@./build/docker/semver_tags.sh ${CI_REGISTRY_IMAGE} thorscan-${BRANCH} $(shell cat version) \
 		| xargs -n1 | grep registry | xargs -n1 docker push
 
 events-build:
 	@DOCKER_BUILDKIT=1 docker build . -f tools/events/Dockerfile \
-		$(shell sh ./build/docker/semver_tags.sh registry.gitlab.com/thorchain/thornode events-${BRANCH} $(shell cat version)) \
+		$(shell sh ./build/docker/semver_tags.sh ${CI_REGISTRY_IMAGE} events-${BRANCH} $(shell cat version)) \
 		--build-arg TAG=$(BUILDTAG) \
 		--build-arg DOCKER_MIRROR \
 		$(DOCKER_BUILD_SECRETS)
 
 events-gitlab-push: docker-gitlab-login
-	@./build/docker/semver_tags.sh registry.gitlab.com/thorchain/thornode events-${BRANCH} $(shell cat version) \
+	@./build/docker/semver_tags.sh ${CI_REGISTRY_IMAGE} events-${BRANCH} $(shell cat version) \
 		| xargs -n1 | grep registry | xargs -n1 docker push

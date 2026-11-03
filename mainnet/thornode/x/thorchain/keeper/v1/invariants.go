@@ -281,8 +281,13 @@ func PoolsInvariant(k KVStore) common.Invariant {
 			return []string{fmt.Sprintf("fail to get pools: %s", err)}, true
 		}
 		for _, pool := range pools {
-			if pool.Asset.IsNative() {
-				continue // only looking at layer-one pools
+			// Savers (synthetic) pools track LP units exactly as layer-one pools
+			// do, so they get the same units check: it is the only detector for a
+			// saver record that was overwritten rather than accumulated, which
+			// leaves units counted in the pool but owned by nobody. Other native
+			// pools (derived, TOR) have no liquidity providers.
+			if pool.Asset.IsNative() && !pool.Asset.IsSyntheticAsset() {
+				continue
 			}
 
 			lpUnits := cosmos.ZeroUint()

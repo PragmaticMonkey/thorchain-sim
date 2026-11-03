@@ -185,6 +185,7 @@ func requirePayoutSource(t *testing.T, f *payoutReplayFixture, txIn stypes.TxIn,
 	require.Equal(t, f.observed.Tx.Gas, item.Gas)
 	require.Equal(t, f.observed.XmrTxKey, item.TxKey)
 	require.Equal(t, height, item.BlockHeight)
+	require.Equal(t, f.location.BlockHash, item.BlockHash)
 	require.Len(t, item.SpentOutputRefs, 1)
 	require.Equal(t, f.observed.SpentOutputRefs[0], *item.SpentOutputRefs[0])
 }
@@ -586,50 +587,25 @@ func TestPayoutReplayReceiptFailureDoesNotStopScanning(t *testing.T) {
 
 // Fairness cannot depend on wall-clock leases: a slow next block can arrive
 // after the oldest lease has expired, and restart clears all outstanding leases.
-func TestPayoutReplayFairClaimsAfterLeaseExpiryAndRestart(t *testing.T) {
-	for _, release := range []bool{false, true} {
-		t.Run(fmt.Sprintf("release-%t", release), func(t *testing.T) {
-			f := newPayoutReplayFixture(t, "OUT:")
-			scanner := f.openScanner(t)
-			older := standaloneReplayRecord(t, "fair-oldest", 99)
-			require.NoError(t, scanner.internalReplayStore.Enqueue(older))
-			_, err := scanner.EnqueueAuthenticatedOutboundReplay(f.observed)
-			require.NoError(t, err)
-			now := time.Unix(1_000_000, 0)
-			scanner.internalReplayStore.now = func() time.Time { return now }
-			first, err := scanner.internalReplayStore.Claim(1)
-			require.NoError(t, err)
-			require.Len(t, first, 1)
-			require.Equal(t, older.TxID, first[0].Record.TxID)
-			if release {
-				require.NoError(t, scanner.internalReplayStore.Release(first[0]))
-			}
-			// Even retaining a failed claim's lease must not choose it again
-			// ahead of unattempted work when the next fetch comes late.
-			now = now.Add(authenticatedInternalInboundClaimLease + time.Second)
-			second, err := scanner.internalReplayStore.Claim(1)
-			require.NoError(t, err)
-			require.Len(t, second, 1)
-			require.Equal(t, normalizeTxID(f.observed.Tx.ID.String()), second[0].Record.TxID)
-			require.NoError(t, scanner.internalReplayStore.Release(second[0]))
-			require.NoError(t, f.scannerDB.Close())
-			scanner = f.openScanner(t)
-			third, err := scanner.internalReplayStore.Claim(1)
-			require.NoError(t, err)
-			require.Len(t, third, 1)
-			require.Equal(t, older.TxID, third[0].Record.TxID, "restart must preserve fair retry position")
-			require.NoError(t, scanner.internalReplayStore.Release(third[0]))
-			require.NoError(t, f.scannerDB.Close())
-			scanner = f.openScanner(t)
-			txIn, err := scanner.FetchTxs(201, 201)
-			require.NoError(t, err)
-			requirePayoutSource(t, f, txIn, 100)
-			txIn.TxArray[0].OnObservedTxStored()
-			count, err := scanner.internalReplayStore.Count()
-			require.NoError(t, err)
-			require.Equal(t, 1, count, "the unresolved older job must remain durable")
-		})
-	}
+
+func TestPayoutReplaySourceVotePrecedesCommittedMigrationCatchup(t *testing.T) {
+	f := newPayoutReplayFixture(t, "OUT:")
+	scanner := f.openScanner(t)
+	older := standaloneReplayRecord(t, "committed-before-payout", 99)
+	require.NoError(t, scanner.internalReplayStore.Enqueue(older))
+	queued, err := scanner.EnqueueAuthenticatedOutboundReplay(f.observed)
+	require.NoError(t, err)
+	require.True(t, queued)
+
+	// Private gives a fresh source vote the next scan ahead of older
+	// committed catch-up. Payout enrollment must preserve that priority.
+	txIn, err := scanner.FetchTxs(201, 201)
+	require.NoError(t, err)
+	requirePayoutSource(t, f, txIn, 100)
+	txIn.TxArray[0].OnObservedTxStored()
+	count, err := scanner.internalReplayStore.Count()
+	require.NoError(t, err)
+	require.Equal(t, 1, count, "the older migration must remain queued")
 }
 
 func TestPayoutReplayFairConsumerPreservesMigrationCredit(t *testing.T) {
@@ -647,6 +623,7 @@ func TestPayoutReplayFairConsumerPreservesMigrationCredit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newPayoutReplayFixture(t, "OUT:")
 			older := standaloneReplayRecord(t, "fair-unresolved-"+tc.name, 99)
+			older.SourceVote = true
 			older.BlockHash, older.PreviousHash = payoutReplayBlockHash(99), payoutReplayBlockHash(98)
 			if tc.olderPayout {
 				older.Kind = authenticatedReplaySourcePayout
@@ -716,110 +693,6 @@ func TestPayoutReplayFairConsumerPreservesMigrationCredit(t *testing.T) {
 			require.Equal(t, 1, count, "the failed older job must still be retried, never discarded")
 		})
 	}
-}
-
-func TestPayoutReplayFairCursorSurvivesDeletionAndSkipsLiveLease(t *testing.T) {
-	f := newPayoutReplayFixture(t, "OUT:")
-	scanner := f.openScanner(t)
-	store := scanner.internalReplayStore
-	now := time.Unix(1_000_000, 0)
-	store.now = func() time.Time { return now }
-	record := standaloneReplayRecord(t, "same-height-fairness", 100)
-	for i := 1; i <= 3; i++ {
-		record.TxID = fmt.Sprintf("%064x", i)
-		require.NoError(t, store.Enqueue(record))
-	}
-	claim := func(want int) authenticatedInternalInboundClaim {
-		t.Helper()
-		claims, err := store.Claim(1)
-		require.NoError(t, err)
-		require.Len(t, claims, 1)
-		require.Equal(t, fmt.Sprintf("%064x", want), claims[0].Record.TxID)
-		return claims[0]
-	}
-	require.NoError(t, store.Release(claim(1)))
-	second := claim(2) // keep Observer's lease live
-	require.NoError(t, store.Acknowledge(claim(3)))
-	require.NoError(t, store.Release(claim(1)))
-	require.NoError(t, store.Release(claim(1)), "the still-leased second job must remain exclusive")
-	now = now.Add(authenticatedInternalInboundClaimLease + time.Second)
-	renewed := claim(2)
-	require.NotEqual(t, second.Token, renewed.Token)
-	require.NoError(t, store.Acknowledge(second))
-	count, err := store.Count()
-	require.NoError(t, err)
-	require.Equal(t, 2, count, "a stale callback cannot remove the renewed claim")
-	require.NoError(t, store.Acknowledge(renewed))
-	require.NoError(t, store.Release(claim(1)), "a deleted cursor target must not prevent wraparound")
-}
-
-func TestPayoutReplayMalformedCursorDoesNotStopScanning(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		raw  string
-	}{
-		{"invalid JSON", "{"},
-		{"invalid height", "{}"},
-		{"invalid txid", `{"block_height":100,"tx_id":"invalid"}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newPayoutReplayFixture(t, "OUT:")
-			scanner := f.openScanner(t)
-			older := standaloneReplayRecord(t, "malformed-cursor-oldest", 99)
-			require.NoError(t, scanner.internalReplayStore.Enqueue(older))
-			_, err := scanner.EnqueueAuthenticatedOutboundReplay(f.observed)
-			require.NoError(t, err)
-			require.NoError(t, f.scannerDB.Put([]byte(authenticatedReplayCursorKey), []byte(tc.raw), syncInternalInboundReplayWrite))
-			require.NoError(t, f.scannerDB.Close())
-			scanner = f.openScanner(t)
-
-			// Corrupt scheduling metadata must not prevent scanning or drop
-			// authenticated work. The first claim restarts at the oldest job.
-			txIn, err := scanner.FetchTxs(201, 201)
-			require.NoError(t, err)
-			require.Equal(t, int64(201), scanner.CurrentHeight())
-			require.Empty(t, txIn.TxArray)
-			count, err := scanner.internalReplayStore.Count()
-			require.NoError(t, err)
-			require.Equal(t, 2, count)
-			raw, err := f.scannerDB.Get([]byte(authenticatedReplayCursorKey), nil)
-			require.NoError(t, err)
-			var repaired authenticatedReplayCursor
-			require.NoError(t, json.Unmarshal(raw, &repaired))
-			require.Equal(t, authenticatedReplayCursor{BlockHeight: older.BlockHeight, TxID: older.TxID}, repaired)
-
-			// The same synced claim batch repairs the cursor, so another
-			// restart must select the younger payout rather than the stuck job.
-			require.NoError(t, f.scannerDB.Close())
-			scanner = f.openScanner(t)
-			txIn, err = scanner.FetchTxs(202, 202)
-			require.NoError(t, err)
-			require.Equal(t, int64(202), scanner.CurrentHeight())
-			requirePayoutSource(t, f, txIn, 100)
-			txIn.TxArray[0].OnObservedTxStored()
-			txIn, err = scanner.FetchTxs(203, 203)
-			require.NoError(t, err)
-			require.Equal(t, int64(203), scanner.CurrentHeight())
-			require.Empty(t, txIn.TxArray)
-			count, err = scanner.internalReplayStore.Count()
-			require.NoError(t, err)
-			require.Equal(t, 1, count, "the unresolved oldest job must remain queued")
-		})
-	}
-}
-
-func TestPayoutReplayCursorReadErrorRemainsAnError(t *testing.T) {
-	f := newPayoutReplayFixture(t, "OUT:")
-	scanner := f.openScanner(t)
-	_, err := scanner.EnqueueAuthenticatedOutboundReplay(f.observed)
-	require.NoError(t, err)
-	records, err := scanner.internalReplayStore.listLocked()
-	require.NoError(t, err)
-	require.Len(t, records, 1)
-	require.NoError(t, f.scannerDB.Close())
-	_, err = scanner.internalReplayStore.claimStartLocked(records)
-	require.ErrorIs(t, err, leveldb.ErrClosed)
-	require.ErrorContains(t, err, "read xmr authenticated replay cursor")
 }
 
 // Model the pinned signer's height and parent continuity while switching

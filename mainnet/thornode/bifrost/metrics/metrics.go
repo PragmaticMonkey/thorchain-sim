@@ -47,6 +47,9 @@ const (
 	BatchSize       MetricName = `batch_size`
 	BatchSendTime   MetricName = `batch_send_time`
 
+	ActiveValidatorRefreshFailures MetricName = `active_validator_refresh_failures`
+	LastActiveValidatorRefresh     MetricName = `last_active_validator_refresh`
+
 	// SolKeysignAbstain counts SOL keysign abstentions by reason. A fleet-wide spike
 	// (every node failing IsBlockhashValid, or finalization lag exceeding the margin)
 	// is otherwise invisible — the signer logs an abstain like routine non-selection.
@@ -71,6 +74,12 @@ type Metrics struct {
 
 var (
 	counters = map[MetricName]prometheus.Counter{
+		ActiveValidatorRefreshFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "observer",
+			Subsystem: "attestation_gossip",
+			Name:      "active_validator_refresh_failures_total",
+			Help:      "Number of active-validator refreshes rejected by fetch or key conversion errors",
+		}),
 		TotalBlockScanned: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: "block_scanner",
 			Subsystem: "common_block_scanner",
@@ -226,6 +235,12 @@ var (
 	}
 
 	gauges = map[MetricName]prometheus.Gauge{
+		LastActiveValidatorRefresh: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "observer",
+			Subsystem: "attestation_gossip",
+			Name:      "active_validator_refresh_timestamp_seconds",
+			Help:      "Unix timestamp of the last completely validated active-validator refresh, including unchanged and empty sets",
+		}),
 		XMRPendingCertificates: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: "observer", Subsystem: "xmr_certificate_outbox", Name: "pending",
 			Help: "Pending certificates at the last successful bounded reconciliation scan, including retries in backoff.",

@@ -2,6 +2,7 @@ package observer
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -48,6 +49,7 @@ func (p *AttestationStatePool[T]) NewAttestationState(initialItem T) *Attestatio
 	state.spentRefsApplied = false
 	state.spentRefsNextRetryAt = time.Time{}
 	state.spentRefsRetryDelay = 0
+	state.deliveryDone = nil
 
 	return state
 }
@@ -98,6 +100,9 @@ var (
 // verifying the signature against the payload, and adding it to the attestation state
 func ProcessAttestation[T AttestMessage](attestations *[]attestationSentState, msg T) error {
 	attestation := msg.GetAttestation()
+	if attestation == nil {
+		return fmt.Errorf("attestation is nil")
+	}
 
 	// Check for duplicates
 	for _, item := range *attestations {
@@ -158,13 +163,20 @@ type AttestationState[T AttestableItem] struct {
 	spentRefsNextRetryAt time.Time
 	spentRefsRetryDelay  time.Duration
 
-	mu sync.Mutex
+	// deliveryDone is non-nil while one goroutine owns snapshot-to-mark
+	// delivery. Other deliveries wait without holding membership or state locks,
+	// then resnapshot only evidence that remains unsent.
+	deliveryDone chan struct{}
+	mu           sync.Mutex
 }
 
 // AddAttestation adds a new attestation to the state
 func (s *AttestationState[T]) AddAttestation(attestation *common.Attestation) error {
 	if !s.Item.IsValid() {
 		return fmt.Errorf("item is not valid")
+	}
+	if attestation == nil {
+		return fmt.Errorf("attestation is nil")
 	}
 
 	for _, item := range s.attestations {
@@ -199,13 +211,16 @@ func (s *AttestationState[T]) UnsentAttestations() []*common.Attestation {
 	unsent := make([]*common.Attestation, 0)
 	for _, item := range s.attestations {
 		if !item.sent {
-			unsent = append(unsent, item.attestation)
+			unsent = append(unsent, &common.Attestation{
+				PubKey:    append([]byte(nil), item.attestation.PubKey...),
+				Signature: append([]byte(nil), item.attestation.Signature...),
+			})
 		}
 	}
 	return unsent
 }
 
-// AttestationsCopy returns deep copies of uncommitted attestations only.
+// AttestationsCopy returns a deep copy of all uncommitted attestations.
 func (s *AttestationState[T]) AttestationsCopy() []*common.Attestation {
 	atts := make([]*common.Attestation, 0, len(s.attestations))
 	for _, item := range s.attestations {
@@ -282,8 +297,15 @@ func (s *AttestationState[T]) ExpiredAfterQuorum(lateObserveTimeout, nonQuorumTi
 		return time.Since(s.firstAttestationObserved) > nonQuorumTimeout
 	}
 
-	if !s.lastAttestationsSent.IsZero() && time.Since(s.lastAttestationsSent) > nonQuorumTimeout {
-		// we haven't received a new attestation in a long time, stop tracking this item
+	nonQuorumSince := s.lastAttestationsSent
+	if nonQuorumSince.IsZero() {
+		nonQuorumSince = s.firstAttestationObserved
+	}
+	if !nonQuorumSince.IsZero() && time.Since(nonQuorumSince) > nonQuorumTimeout {
+		// Bound states that never delivered as well as stale delivered states.
+		// After this timeout, a Bifrost restart is required to re-share evidence,
+		// matching the documented NonQuorumTimeout recovery contract. This also
+		// covers legacy empty and churn-pruned states.
 		return true
 	}
 
@@ -313,25 +335,200 @@ func (s *AttestationState[T]) ExpiredAfterQuorum(lateObserveTimeout, nonQuorumTi
 	return false
 }
 
+// addAttestationToState returns a locked state containing attestation. A new
+// state's first signature is verified before taking the map lock, then the
+// complete state is published atomically. Concurrent first inserts may repeat
+// verification, but independent buckets are never serialized on signature
+// work and invalid evidence is never published.
+func addAttestationToState[K comparable, T AttestableItem](
+	statesMu *sync.Mutex,
+	states map[K]*AttestationState[T],
+	pool *AttestationStatePool[T],
+	key K,
+	item T,
+	attestation *common.Attestation,
+) (*AttestationState[T], error) {
+	// Keep the established-state fast path: duplicate detection happens before
+	// signature verification, and verification holds only the per-state lock.
+	statesMu.Lock()
+	state, ok := states[key]
+	if ok {
+		state.mu.Lock()
+		statesMu.Unlock()
+		if err := state.AddAttestation(attestation); err != nil {
+			state.mu.Unlock()
+			return nil, err
+		}
+		return state, nil
+	}
+	statesMu.Unlock()
+
+	// The candidate is private, so its state lock may be held while validating
+	// without participating in the published global-to-state lock order.
+	candidate := pool.NewAttestationState(item)
+	candidate.mu.Lock()
+	if err := candidate.AddAttestation(attestation); err != nil {
+		candidate.mu.Unlock()
+		pool.PutAttestationState(candidate)
+		return nil, err
+	}
+
+	statesMu.Lock()
+	state, ok = states[key]
+	if !ok {
+		states[key] = candidate
+		statesMu.Unlock()
+		return candidate, nil
+	}
+	state.mu.Lock()
+	statesMu.Unlock()
+	candidate.mu.Unlock()
+	pool.PutAttestationState(candidate)
+
+	// Another goroutine won publication. Add to that live state; an identical
+	// replay exits at duplicate detection without a second signature check.
+	if err := state.AddAttestation(attestation); err != nil {
+		state.mu.Unlock()
+		return nil, err
+	}
+	return state, nil
+}
+
+// deliverAttestationState snapshots the item and unsent evidence together,
+// performs delivery without holding shared locks, then marks only that exact
+// evidence sent if the same key is still live.
+func deliverAttestationState[K comparable, T AttestableItem](
+	ctx context.Context,
+	statesMu *sync.Mutex,
+	states map[K]*AttestationState[T],
+	key K,
+	isQuorum bool,
+	deliver func(T, []*common.Attestation) bool,
+) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		statesMu.Lock()
+		state, ok := states[key]
+		if ok {
+			state.mu.Lock()
+		}
+		statesMu.Unlock()
+		if !ok {
+			return
+		}
+
+		if pending := state.deliveryDone; pending != nil {
+			state.mu.Unlock()
+			select {
+			case <-pending:
+			case <-ctx.Done():
+				return
+			}
+			continue
+		}
+
+		done := make(chan struct{})
+		state.deliveryDone = done
+		defer close(done)
+		item := state.Item
+		unsent := state.UnsentAttestations()
+		if len(unsent) == 0 {
+			// A serialized non-quorum delivery may already have sent all of the
+			// evidence. Preserve the later quorum classification without sending
+			// an empty batch.
+			if isQuorum && state.quorumAttestationsSent.IsZero() && !state.lastAttestationsSent.IsZero() {
+				state.quorumAttestationsSent = time.Now()
+			}
+			state.deliveryDone = nil
+			state.mu.Unlock()
+			return
+		}
+		state.mu.Unlock()
+
+		delivered := deliver(item, unsent)
+		if delivered {
+			statesMu.Lock()
+			liveState, live := states[key]
+			if live {
+				liveState.mu.Lock()
+			}
+			statesMu.Unlock()
+			if live {
+				liveState.MarkAttestationsSentSubset(unsent, isQuorum)
+				liveState.mu.Unlock()
+			}
+		}
+
+		// Pruning never pools a state removed during delivery. Its owner keeps
+		// this pointer alive until release, after which it can be garbage collected.
+		state.mu.Lock()
+		if state.deliveryDone == done {
+			state.deliveryDone = nil
+		}
+		state.mu.Unlock()
+		return
+	}
+}
+
 func (s *AttestationState[T]) State() string {
 	return fmt.Sprintf("sent: %d, total: %d post-quorum: %t", s.UnsentCount(), len(s.attestations), !s.quorumAttestationsSent.IsZero())
 }
 
 // MarkAttestationsSent marks all attestations as sent and updates timestamps
 func (s *AttestationState[T]) MarkAttestationsSent(isQuorum bool) {
-	timestamp := time.Now()
+	all := make([]*common.Attestation, 0, len(s.attestations))
+	for _, item := range s.attestations {
+		all = append(all, item.attestation)
+	}
+	s.MarkAttestationsSentSubset(all, isQuorum)
+}
 
-	s.lastAttestationsSent = timestamp
-	if s.initialAttestationsSent.IsZero() {
-		s.initialAttestationsSent = timestamp
+// MarkAttestationsSentSubset marks only evidence included in a successful
+// unlocked delivery. The state may have received additional votes meanwhile.
+func (s *AttestationState[T]) MarkAttestationsSentSubset(sent []*common.Attestation, isQuorum bool) {
+	// AddAttestation rejects duplicate signatures, so a signature uniquely
+	// identifies evidence within one state bucket.
+	sentSet := make(map[string]struct{}, len(sent))
+	for _, attestation := range sent {
+		if attestation == nil {
+			continue
+		}
+		sentSet[string(attestation.Signature)] = struct{}{}
+	}
+	if len(sentSet) == 0 {
+		return
+	}
+
+	matched := false
+	marked := false
+	for i := range s.attestations {
+		attestation := s.attestations[i].attestation
+		if attestation == nil {
+			continue
+		}
+		if _, ok := sentSet[string(attestation.Signature)]; ok {
+			matched = true
+			if !s.attestations[i].sent {
+				s.attestations[i].sent = true
+				marked = true
+			}
+		}
+	}
+	if !matched {
+		return
+	}
+
+	timestamp := time.Now()
+	if marked {
+		s.lastAttestationsSent = timestamp
+		if s.initialAttestationsSent.IsZero() {
+			s.initialAttestationsSent = timestamp
+		}
 	}
 	if isQuorum && s.quorumAttestationsSent.IsZero() {
 		s.quorumAttestationsSent = timestamp
-	}
-
-	// Mark attestations as sent
-	for i := range s.attestations {
-		s.attestations[i].sent = true
 	}
 }
 

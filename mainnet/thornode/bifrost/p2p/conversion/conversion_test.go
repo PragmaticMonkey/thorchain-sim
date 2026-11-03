@@ -89,6 +89,12 @@ func (p *ConversionTestSuite) TestGetParties(c *C) {
 	c.Assert(err, NotNil)
 }
 
+func (p *ConversionTestSuite) TestGetPartiesRejectsDuplicate(c *C) {
+	keys := append([]string{p.testPubKeys[1]}, p.testPubKeys...)
+	_, _, err := GetParties(keys, p.testPubKeys[0])
+	c.Assert(err, ErrorMatches, "duplicate party key.*")
+}
+
 func (p *ConversionTestSuite) TestGetPeerIDFromPartyID(c *C) {
 	_, localParty, err := GetParties(p.testPubKeys, p.testPubKeys[0])
 	c.Assert(err, IsNil)

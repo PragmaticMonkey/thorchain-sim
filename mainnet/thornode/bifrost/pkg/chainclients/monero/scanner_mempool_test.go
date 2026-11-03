@@ -1,9 +1,13 @@
 package monero
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"gitlab.com/thorchain/thornode/v3/bifrost/pkg/chainclients/monero/sidecar"
 
@@ -81,5 +85,50 @@ func TestFetchMemPoolDisabledPreservesMinedScanning(t *testing.T) {
 	}
 	if len(afterMined.TxArray) != 0 {
 		t.Fatalf("expected no mempool observations after mined scan, got %d", len(afterMined.TxArray))
+	}
+}
+
+// Monero's mempool endpoint may return incoming and outgoing entries for a
+// migration between distinct vaults. Mempool observation is disabled for XMR, so
+// neither side may produce an observation before mining.
+func TestS22aMempoolMigrationRoutesOnlySource(t *testing.T) {
+	source, sourceAddress := testVaultPubKeyAndAddress(t)
+	target := testVaultPubKey(t, "s22a-mempool-target")
+	targetAddress, err := target.GetAddress(common.XMRChain)
+	require.NoError(t, err)
+	require.NotEqual(t, sourceAddress, targetAddress)
+	txID := testXMRHash("s22a-mempool-migration")
+	incoming := sidecar.Transfer{
+		TxID: txID, Address: targetAddress.String(), VaultPubKey: target.String(),
+		Amount: moneroAtomicToThorchain, Note: "MIGRATE:12",
+	}
+	outgoing := sidecar.Transfer{
+		TxID: txID, Address: targetAddress.String(), FromAddress: sourceAddress.String(),
+		VaultPubKey: source.String(), Amount: moneroAtomicToThorchain,
+		Fee: moneroAtomicToThorchain, Note: "MIGRATE:12",
+	}
+	for _, includeOutgoing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("outgoing=%t", includeOutgoing), func(t *testing.T) {
+			response := sidecar.Transfers{Incoming: []sidecar.Transfer{incoming}}
+			if includeOutgoing {
+				response.Outgoing = []sidecar.Transfer{outgoing}
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/monero/transfers" || r.URL.Query().Get("mempool") != "true" {
+					http.NotFound(w, r)
+					return
+				}
+				if encodeErr := json.NewEncoder(w).Encode(response); encodeErr != nil {
+					t.Errorf("encode mempool response: %v", encodeErr)
+				}
+			}))
+			t.Cleanup(server.Close)
+			sidecarClient, clientErr := sidecar.NewClientWithEndpoint(config.BifrostChainConfiguration{}, server.URL)
+			require.NoError(t, clientErr)
+			scanner := NewScanner(log.Logger, sidecarClient, nil, common.XMRChain, common.EmptyPubKey, 72)
+			deck, fetchErr := scanner.FetchMemPool(100)
+			require.NoError(t, fetchErr)
+			require.Empty(t, deck.TxArray, "mempool migration transfers must not produce observations")
+		})
 	}
 }

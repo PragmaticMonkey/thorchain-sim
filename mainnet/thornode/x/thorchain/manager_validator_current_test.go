@@ -4,6 +4,7 @@ import (
 	"strconv"
 
 	sdkmath "cosmossdk.io/math"
+	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	"github.com/cosmos/cosmos-sdk/types"
 	. "gopkg.in/check.v1"
 
@@ -1828,6 +1829,35 @@ func (vts *ValidatorMgrTestSuite) TestNodeAccountPreflightCheckMaintenance(c *C)
 	// Maintenance mode error should be masked by more severe errors
 }
 
+func (vts *ValidatorMgrTestSuite) TestNodeAccountPreflightCheckNonEd25519ConsensusKey(c *C) {
+	ctx, k := setupKeeperForTest(c)
+	ctx = ctx.WithBlockHeight(1000)
+	mgr := NewDummyMgrWithKeeper(k)
+
+	validatorMgr := newValidatorMgr(k, mgr.NetworkMgr(), mgr.TxOutStore(), mgr.EventMgr())
+	k.SetMimir(ctx, constants.MinimumBondInRune.String(), 1000000)
+
+	// an otherwise eligible node whose consensus key is secp256k1 rather than ed25519 must
+	// never be churned in - the validator update would be rejected by CometBFT and halt the block
+	nodeAccount := GetRandomValidatorNode(NodeStandby)
+	nodeAccount.Bond = cosmos.NewUint(10 * common.One)
+	consPubKey, err := cosmos.Bech32ifyPubKey(cosmos.Bech32PubKeyTypeConsPub, secp256k1.GenPrivKey().PubKey())
+	c.Assert(err, IsNil)
+	nodeAccount.ValidatorConsPubKey = consPubKey
+	c.Assert(k.SetNodeAccount(ctx, nodeAccount), IsNil)
+
+	status, err := validatorMgr.NodeAccountPreflightCheck(ctx, nodeAccount, k.GetConstants())
+	c.Assert(err, NotNil)
+	c.Assert(status, Equals, NodeStandby)
+
+	// same node with its original ed25519 key is ready
+	nodeAccount.ValidatorConsPubKey = GetRandomBech32ConsensusPubKey()
+	c.Assert(k.SetNodeAccount(ctx, nodeAccount), IsNil)
+	status, err = validatorMgr.NodeAccountPreflightCheck(ctx, nodeAccount, k.GetConstants())
+	c.Assert(err, IsNil)
+	c.Assert(status, Equals, NodeReady)
+}
+
 func (vts *ValidatorMgrTestSuite) TestActiveNodeRequestToLeaveShouldBeStandby(c *C) {
 	var err error
 	ctx, mgr := setupManagerForTest(c)
@@ -1872,6 +1902,59 @@ func (vts *ValidatorMgrTestSuite) TestActiveNodeRequestToLeaveShouldBeStandby(c 
 	naAfter, err := mgr.Keeper().GetNodeAccount(ctx, na.NodeAddress)
 	c.Assert(err, IsNil)
 	c.Assert(naAfter.RequestedToLeave, Equals, false)
+}
+
+func (vts *ValidatorMgrTestSuite) TestChurnInSkipsNodeWithNonEd25519ConsensusKey(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	ctx = ctx.WithBlockHeight(10)
+
+	asgard := GetRandomVault()
+	c.Assert(mgr.Keeper().SetVault(ctx, asgard), IsNil)
+
+	for i := 1; i <= 4; i++ {
+		na := GetRandomValidatorNode(NodeActive)
+		na.ActiveBlockHeight = 5
+		na.Bond = cosmos.NewUint(1_000_000 * uint64(i) * common.One)
+		c.Assert(mgr.Keeper().SetNodeAccount(ctx, na), IsNil)
+		asgard.AddFunds(common.Coins{common.NewCoin(common.RuneAsset(), na.Bond)})
+		asgard.Membership = append(asgard.Membership, na.PubKeySet.Secp256k1.String())
+		c.Assert(mgr.Keeper().SetVault(ctx, asgard), IsNil)
+	}
+
+	// a standby node with a secp256k1 consensus key that is already a member of the
+	// incoming vault - newNodes comes from vault membership, so it bypasses
+	// NodeAccountPreflightCheck entirely
+	bad := GetRandomValidatorNode(NodeStandby)
+	consPubKey, err := cosmos.Bech32ifyPubKey(cosmos.Bech32PubKeyTypeConsPub, secp256k1.GenPrivKey().PubKey())
+	c.Assert(err, IsNil)
+	bad.ValidatorConsPubKey = consPubKey
+	bad.Bond = cosmos.NewUint(1_000_000 * common.One)
+	c.Assert(mgr.Keeper().SetNodeAccount(ctx, bad), IsNil)
+
+	// copy rather than append onto asgard's backing array, which would corrupt it
+	membership := make([]string, 0, len(asgard.Membership))
+	membership = append(membership, asgard.Membership[1:]...)
+	membership = append(membership, bad.PubKeySet.Secp256k1.String())
+
+	newAsgard := GetRandomVault()
+	newAsgard.Type = AsgardVault
+	newAsgard.Membership = membership
+	c.Assert(mgr.Keeper().SetVault(ctx, newAsgard), IsNil)
+	c.Assert(mgr.NetworkMgr().RotateVault(ctx, newAsgard), IsNil)
+
+	updates := mgr.ValidatorMgr().EndBlock(ctx, mgr)
+
+	// the node must not be activated in THORChain state, otherwise it would be active
+	// here but missing from the CometBFT validator set
+	after, err := mgr.Keeper().GetNodeAccount(ctx, bad.NodeAddress)
+	c.Assert(err, IsNil)
+	c.Assert(after.Status, Equals, NodeStandby)
+
+	// and it must contribute no validator update
+	badAddr := bad.NodeAddress.String()
+	for _, u := range updates {
+		c.Assert(u.Power, Not(Equals), int64(100), Commentf("unexpected activation update alongside %s", badAddr))
+	}
 }
 
 func (vts *ValidatorMgrTestSuite) TestMarkMissingActors(c *C) {

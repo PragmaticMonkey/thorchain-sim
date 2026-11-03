@@ -17,7 +17,29 @@ import (
 	"gitlab.com/thorchain/thornode/v3/constants"
 	"gitlab.com/thorchain/thornode/v3/x/thorchain/keeper"
 	mem "gitlab.com/thorchain/thornode/v3/x/thorchain/memo"
+	"gitlab.com/thorchain/thornode/v3/x/thorchain/types"
 )
+
+func prepareObservedTxVoter(voter *ObservedTxVoter) {
+	// Keep existing voters in legacy mode. Enable exact memo matching only when
+	// the voter has no observations or selected transaction yet.
+	if !voter.ExactMemoConsensus &&
+		len(voter.Txs) == 0 &&
+		voter.Tx.IsEmpty() {
+		voter.ExactMemoConsensus = true
+	}
+}
+
+func observedTxForQuorumExecution(ctx cosmos.Context, voter ObservedTxVoter, incoming ObservedTx) (ObservedTx, bool) {
+	if !voter.ExactMemoConsensus {
+		return incoming, true
+	}
+	if voter.Tx.IsEmpty() {
+		ctx.Logger().Error("exact-memo quorum has no selected tx; skipping execution", "txid", voter.TxID)
+		return ObservedTx{}, false
+	}
+	return voter.Tx, true
+}
 
 // processTxInAttestation processes a single attestation for an observed tx.
 // This is used by both MsgObservedTxIn (single attester) and MsgObservedTxInQuorum (multiple attesters).
@@ -32,6 +54,7 @@ func processTxInAttestation(
 ) (ObservedTxVoter, bool) {
 	k := mgr.Keeper()
 	slasher := mgr.Slasher()
+	prepareObservedTxVoter(&voter)
 
 	observeSlashPoints := mgr.GetConstants().GetInt64Value(constants.ObserveSlashPoints)
 	lackOfObservationPenalty := mgr.GetConstants().GetInt64Value(constants.LackOfObservationPenalty)
@@ -69,7 +92,18 @@ func processTxInAttestation(
 	obsChain := telemetry.NewLabel("chain", telemChain(tx.Tx.Chain))
 	obsDir := telemetry.NewLabel("direction", "in")
 
-	if !voter.Add(tx, signer) {
+	switch voter.Add(tx, signer) {
+	case types.ObservedTxVoteMemoEquivocation:
+		// Retain the observe slash point: the signer already attested the same
+		// observation with different exact memo bytes.
+		ctx.Logger().Info(
+			"rejecting case-variant memo observation",
+			"signer", signer.String(),
+			"txid", tx.Tx.ID.String(),
+			"memo", tx.Tx.Memo,
+		)
+		return voter, ok
+	case types.ObservedTxVoteDuplicate:
 		if !shouldSlashForDuplicate {
 			slasher.DecSlashPoints(slashCtx, observeSlashPoints, signer)
 		}
@@ -92,7 +126,9 @@ func processTxInAttestation(
 		attResult = "redundant"
 		slasher.DecSlashPoints(slashCtx, observeSlashPoints, signer)
 	}
-	if voter.HasFinalised(nas) {
+
+	consensusTx := voter.GetTx(nas)
+	if !consensusTx.IsEmpty() && consensusTx.IsFinal() {
 		if voter.FinalisedHeight == 0 {
 			telemetry.IncrCounterWithLabels(
 				[]string{"thornode", "observe", "consensus"}, 1,
@@ -104,7 +140,7 @@ func processTxInAttestation(
 				voter.UnfinalizedHeight = voter.Height // Preserve first consensus height
 			}
 			voter.FinalisedHeight = ctx.BlockHeight()
-			voter.Tx = *voter.GetTx(nas)
+			voter.Tx = *consensusTx
 
 			// This signer brings the voter to consensus;
 			// decrement all the signers' slash points and increment the non-signers' slash points.
@@ -117,7 +153,7 @@ func processTxInAttestation(
 			voter.RecordObserveSigners(signers)
 		} else if ctx.BlockHeight() <= (voter.FinalisedHeight+observeFlex) &&
 			voter.Tx.IsFinal() == tx.IsFinal() &&
-			voter.Tx.EqualsInboundObservationCredit(tx) &&
+			voter.MatchesInboundObservationCredit(voter.Tx, tx) &&
 			!voter.Tx.HasSigned(signer) {
 			// Track already-decremented slash points with the consensus Tx's Signers list.
 			voter.Tx.Signers = append(voter.Tx.Signers, signer.String())
@@ -127,7 +163,7 @@ func processTxInAttestation(
 			attResult = "late"
 		}
 	}
-	if !ok && voter.HasConsensus(nas) && !tx.IsFinal() && voter.FinalisedHeight == 0 {
+	if !ok && !consensusTx.IsEmpty() && !tx.IsFinal() && voter.FinalisedHeight == 0 {
 		if voter.Height == 0 {
 			telemetry.IncrCounterWithLabels(
 				[]string{"thornode", "observe", "consensus"}, 1,
@@ -139,7 +175,7 @@ func processTxInAttestation(
 				voter.UnfinalizedHeight = voter.Height // Preserve first consensus height
 			}
 			// this is the tx that has consensus
-			voter.Tx = *voter.GetTx(nas)
+			voter.Tx = *consensusTx
 
 			// This signer brings the voter to consensus;
 			// decrement all the signers' slash points and increment the non-signers' slash points.
@@ -152,7 +188,7 @@ func processTxInAttestation(
 			voter.RecordObserveSigners(signers)
 		} else if ctx.BlockHeight() <= (voter.Height+observeFlex) &&
 			voter.Tx.IsFinal() == tx.IsFinal() &&
-			voter.Tx.EqualsInboundObservationCredit(tx) &&
+			voter.MatchesInboundObservationCredit(voter.Tx, tx) &&
 			!voter.Tx.HasSigned(signer) {
 			// Track already-decremented slash points with the consensus Tx's Signers list.
 			voter.Tx.Signers = append(voter.Tx.Signers, signer.String())
@@ -264,6 +300,11 @@ func handleObservedTxInQuorum(
 
 	// all logic after this is upon consensus
 	k := mgr.Keeper()
+	selectedTx, selected := observedTxForQuorumExecution(ctx, voter, tx)
+	if !selected {
+		return nil
+	}
+	tx = selectedTx
 
 	// An XMR errata can reach consensus while the original inbound has only
 	// partial observations. In that ordering the errata voter is committed,
@@ -286,7 +327,9 @@ func handleObservedTxInQuorum(
 		return nil
 	}
 
-	voter.Tx.Tx.Memo = tx.Tx.Memo
+	if !voter.ExactMemoConsensus {
+		voter.Tx.Tx.Memo = tx.Tx.Memo
+	}
 
 	hasFinalised := voter.HasFinalised(activeNodeAccounts)
 
@@ -300,8 +343,12 @@ func handleObservedTxInQuorum(
 		// vault accounting, memo resolution, refunds, swap queueing, and
 		// internal handler dispatch. Funds sent to a compromised vault should
 		// not affect THORChain state.
-		if err = k.SetLastChainHeight(ctx, tx.Tx.Chain, tx.BlockHeight); err != nil {
-			ctx.Logger().Error("fail to set last chain height", "error", err)
+		if height := consensusBlockHeight(voter, tx, activeNodeAccounts); height > 0 {
+			if err = k.SetLastChainHeight(ctx, tx.Tx.Chain, height); err != nil {
+				ctx.Logger().Error("fail to set last chain height", "error", err)
+			}
+		} else {
+			ctx.Logger().Info("no matching observation for consensus block height, skipping last chain height update", "chain", tx.Tx.Chain, "tx", tx.Tx.ID)
 		}
 
 		mgr.ObMgr().AppendObserver(tx.Tx.Chain, voter.Tx.GetSigners())
@@ -362,8 +409,12 @@ func handleObservedTxInQuorum(
 			}
 		}
 	}
-	if err = k.SetLastChainHeight(ctx, tx.Tx.Chain, tx.BlockHeight); err != nil {
-		ctx.Logger().Error("fail to set last chain height", "error", err)
+	if height := consensusBlockHeight(voter, tx, activeNodeAccounts); height > 0 {
+		if err = k.SetLastChainHeight(ctx, tx.Tx.Chain, height); err != nil {
+			ctx.Logger().Error("fail to set last chain height", "error", err)
+		}
+	} else {
+		ctx.Logger().Info("no matching observation for consensus block height, skipping last chain height update", "chain", tx.Tx.Chain, "tx", tx.Tx.ID)
 	}
 
 	// save the changes in Tx Voter to key value store
@@ -435,6 +486,20 @@ func handleObservedTxInQuorum(
 			},
 		)
 		if newErr := refundTx(ctx, tx, mgr, CodeInvalidVault, "observed inbound tx to an inactive vault", ""); newErr != nil {
+			ctx.Logger().Error("fail to refund", "error", newErr)
+		}
+		return nil
+	}
+
+	// Re-apply the outbound/internal guard to the RESOLVED memo. The guard above
+	// (before reference resolution) ran on the unresolved reference-read memo,
+	// and a reference can resolve to a reserved validator-internal type that must
+	// not be processed through an inbound. resolveReferenceMemo has already set
+	// memo to the resolved value when referenceResolved is true.
+	if referenceResolved && (memo.IsOutbound() || memo.IsInternal()) {
+		ctx.Logger().Error("resolved reference memo expands to a forbidden type; refunding",
+			"type", memo.GetType().String(), "tx", tx.Tx.ID.String())
+		if newErr := refundTx(ctx, tx, mgr, CodeInvalidMemo, "reference memo resolves to a forbidden type", ""); newErr != nil {
 			ctx.Logger().Error("fail to refund", "error", newErr)
 		}
 		return nil
@@ -659,6 +724,7 @@ func processTxOutAttestation(
 ) (ObservedTxVoter, bool) {
 	k := mgr.Keeper()
 	slasher := mgr.Slasher()
+	prepareObservedTxVoter(&voter)
 
 	observeSlashPoints := mgr.GetConstants().GetInt64Value(constants.ObserveSlashPoints)
 	lackOfObservationPenalty := mgr.GetConstants().GetInt64Value(constants.LackOfObservationPenalty)
@@ -696,7 +762,18 @@ func processTxOutAttestation(
 	obsChain := telemetry.NewLabel("chain", telemChain(tx.Tx.Chain))
 	obsDir := telemetry.NewLabel("direction", "out")
 
-	if !voter.Add(tx, signer) {
+	switch voter.Add(tx, signer) {
+	case types.ObservedTxVoteMemoEquivocation:
+		// Retain the observe slash point: the signer already attested the same
+		// observation with different exact memo bytes.
+		ctx.Logger().Info(
+			"rejecting case-variant memo observation",
+			"signer", signer.String(),
+			"txid", tx.Tx.ID.String(),
+			"memo", tx.Tx.Memo,
+		)
+		return voter, ok
+	case types.ObservedTxVoteDuplicate:
 		if !shouldSlashForDuplicate {
 			slasher.DecSlashPoints(slashCtx, observeSlashPoints, signer)
 		}
@@ -706,6 +783,12 @@ func processTxOutAttestation(
 		)
 		// A duplicate message, so do nothing further.
 		return voter, ok
+	}
+
+	// Remember when this outbound was first reported, so the slasher can judge
+	// how long its observation has been in flight on the outbound's own clock.
+	if voter.FirstObservedHeight == 0 {
+		voter.FirstObservedHeight = ctx.BlockHeight()
 	}
 
 	// Single mutually-exclusive attestation result per call; late wins over redundant.
@@ -720,16 +803,10 @@ func processTxOutAttestation(
 		slasher.DecSlashPoints(slashCtx, observeSlashPoints, signer)
 	}
 
-	// Outbound memos can have | data passthrough,
-	// so linked TxID extracted with memo parsing and GetTxID
-	// rather than strings.Split .
-	if memo, err := ParseMemoWithTHORNames(ctx, k, tx.Tx.Memo); err != nil {
-		ctx.Logger().Error("fail to parse outbound memo", "error", err, "memo", tx.Tx.Memo)
-	} else if inhash := memo.GetTxID(); !inhash.IsEmpty() {
-		k.SetObservedLink(ctx, inhash, tx.Tx.ID)
-	}
+	setObservedLinkFromMemo(ctx, k, tx)
 
-	if voter.HasFinalised(nas) {
+	consensusTx := voter.GetTx(nas)
+	if !consensusTx.IsEmpty() && consensusTx.IsFinal() {
 		if voter.FinalisedHeight == 0 {
 			telemetry.IncrCounterWithLabels(
 				[]string{"thornode", "observe", "consensus"}, 1,
@@ -744,7 +821,7 @@ func processTxOutAttestation(
 				}
 			}
 			voter.FinalisedHeight = ctx.BlockHeight()
-			voter.Tx = *voter.GetTx(nas)
+			voter.Tx = *consensusTx
 
 			ctx.Logger().Debug(
 				"tx out finalized and has consensus",
@@ -772,7 +849,7 @@ func processTxOutAttestation(
 			voter.RecordObserveSigners(signers)
 		} else if ctx.BlockHeight() <= (voter.FinalisedHeight+observeFlex) &&
 			voter.Tx.IsFinal() == tx.IsFinal() &&
-			voter.Tx.EqualsOutboundObservationCredit(tx) &&
+			voter.MatchesOutboundObservationCredit(voter.Tx, tx) &&
 			!voter.Tx.HasSigned(signer) {
 			// Track already-decremented slash points with the consensus Tx's Signers list.
 			voter.Tx.Signers = append(voter.Tx.Signers, signer.String())
@@ -788,7 +865,7 @@ func processTxOutAttestation(
 		if voter.FinalisedHeight > 0 &&
 			voter.Tx.IsFinal() == tx.IsFinal() &&
 			!voter.Tx.Tx.Gas.Equals(tx.Tx.Gas) &&
-			voter.Tx.EqualsConsensusIgnoreGas(tx) {
+			voter.MatchesConsensusIgnoreGas(voter.Tx, tx) {
 			gasCorrectionSigners := countMatchingSigners(voter, tx, nas)
 			if HasSuperMajority(gasCorrectionSigners, len(nas)) {
 				correctOutboundGas(ctx, mgr, voter.Tx, tx)
@@ -796,7 +873,7 @@ func processTxOutAttestation(
 			}
 		}
 	}
-	if !ok && voter.HasConsensus(nas) && !tx.IsFinal() && voter.FinalisedHeight == 0 {
+	if !ok && !consensusTx.IsEmpty() && !tx.IsFinal() && voter.FinalisedHeight == 0 {
 		if voter.Height == 0 {
 			telemetry.IncrCounterWithLabels(
 				[]string{"thornode", "observe", "consensus"}, 1,
@@ -810,7 +887,7 @@ func processTxOutAttestation(
 				voter.UnfinalizedHeight = voter.Height // Preserve first consensus height
 			}
 			// this is the tx that has consensus
-			voter.Tx = *voter.GetTx(nas)
+			voter.Tx = *consensusTx
 
 			// This signer brings the voter to consensus;
 			// decrement all the signers' slash points and increment the non-signers' slash points.
@@ -825,7 +902,7 @@ func processTxOutAttestation(
 			voter.RecordObserveSigners(signers)
 		} else if ctx.BlockHeight() <= (voter.Height+observeFlex) &&
 			voter.Tx.IsFinal() == tx.IsFinal() &&
-			voter.Tx.EqualsOutboundObservationCredit(tx) &&
+			voter.MatchesOutboundObservationCredit(voter.Tx, tx) &&
 			!voter.Tx.HasSigned(signer) {
 			// Track already-decremented slash points with the consensus Tx's Signers list.
 			voter.Tx.Signers = append(voter.Tx.Signers, signer.String())
@@ -838,7 +915,7 @@ func processTxOutAttestation(
 		// Gas correction for re-org re-observations (non-finalized consensus path).
 		if voter.Height > 0 &&
 			!voter.Tx.Tx.Gas.Equals(tx.Tx.Gas) &&
-			voter.Tx.EqualsConsensusIgnoreGas(tx) {
+			voter.MatchesConsensusIgnoreGas(voter.Tx, tx) {
 			gasCorrectionSigners := countMatchingSigners(voter, tx, nas)
 			if HasSuperMajority(gasCorrectionSigners, len(nas)) {
 				correctOutboundGas(ctx, mgr, voter.Tx, tx)
@@ -853,9 +930,46 @@ func processTxOutAttestation(
 	)
 
 	k.SetObservedTxOutVoter(ctx, voter)
+	linkMigrateVoteFromMemo(ctx, mgr, voter, tx)
+	if ok {
+		setObservedConsensusLinkFromMemo(ctx, k, voter.Tx)
+	}
 
 	// Check to see if we have enough identical observations to process the transaction
 	return voter, ok
+}
+
+func setObservedLinkFromMemo(ctx cosmos.Context, k keeper.Keeper, tx ObservedTx) {
+	// Outbound memos can have | data passthrough, so extract the linked TxID
+	// through memo parsing rather than strings.Split.
+	if memo, err := ParseMemoWithTHORNames(ctx, k, tx.Tx.Memo); err != nil {
+		ctx.Logger().Error("fail to parse outbound memo", "error", err, "memo", tx.Tx.Memo)
+	} else if inhash := memo.GetTxID(); !inhash.IsEmpty() {
+		k.SetObservedLink(ctx, inhash, tx.Tx.ID)
+	}
+}
+
+// setObservedConsensusLinkFromMemo records an outbound that just reached
+// observation consensus against the inbound its memo names. The per-observation
+// links can be flooded by a single node, so readers bound how many of them they
+// scan; this list only grows by consensus, so they can always read all of it.
+func setObservedConsensusLinkFromMemo(ctx cosmos.Context, k keeper.Keeper, tx ObservedTx) {
+	if memo, err := ParseMemoWithTHORNames(ctx, k, tx.Tx.Memo); err == nil {
+		if inhash := memo.GetTxID(); !inhash.IsEmpty() {
+			k.SetObservedConsensusLink(ctx, inhash, tx.Tx.ID)
+		}
+	}
+}
+
+// linkMigrateVoteFromMemo links a MIGRATE outbound vote. A MIGRATE memo carries
+// no inbound hash, so linkMigrateVote keys it by chain and memo height. It runs
+// after consensus is evaluated, so a vote that completes consensus is linked.
+func linkMigrateVoteFromMemo(ctx cosmos.Context, mgr Manager, voter ObservedTxVoter, tx ObservedTx) {
+	memo, err := ParseMemoWithTHORNames(ctx, mgr.Keeper(), tx.Tx.Memo)
+	if err != nil || !memo.IsType(TxMigrate) || !memo.GetTxID().IsEmpty() {
+		return
+	}
+	linkMigrateVote(ctx, mgr, voter, tx, memo.GetBlockHeight())
 }
 
 // countMatchingSigners counts the number of unique active node signers that have observed
@@ -869,7 +983,7 @@ func countMatchingSigners(voter ObservedTxVoter, tx ObservedTx, nas NodeAccounts
 		if !otherTx.ObservedPubKey.Equals(tx.ObservedPubKey) {
 			continue
 		}
-		if !otherTx.EqualsConsensus(tx) {
+		if !voter.MatchesConsensus(otherTx, tx) {
 			continue
 		}
 		for _, s := range otherTx.GetSigners() {
@@ -880,6 +994,52 @@ func countMatchingSigners(voter ObservedTxVoter, tx ObservedTx, nas NodeAccounts
 		}
 	}
 	return len(signers)
+}
+
+// consensusBlockHeight returns a Byzantine-safe external chain BlockHeight for
+// the observations sharing tx's consensus identity: the median of the heights
+// reported by the group's unique active node signers.
+//
+// EqualsConsensus deliberately ignores BlockHeight and FinaliseHeight, so the
+// quorum-crossing attestation's own height is attacker-chosen and must never
+// reach the monotonic LastChainHeight watermark. Honest nodes strictly
+// outnumber Byzantine ones inside a group that reached supermajority, so the
+// median always falls within the range the honest signers reported: it can be
+// neither inflated to a poisoned value nor suppressed to stall the watermark.
+//
+// A median rather than exact agreement is required because honest nodes may
+// legitimately report different heights - on the final leg bifrost sets
+// BlockHeight to the finalise height, which depends on node-local
+// MinConfirmations and on mimir and pool-price reads.
+//
+// Returns 0 only when no observation matches, in which case the caller leaves
+// the watermark untouched. Signers are deduplicated by first appearance in the
+// Txs slice and the result is sorted, so it is deterministic across nodes.
+func consensusBlockHeight(voter ObservedTxVoter, tx ObservedTx, nas NodeAccounts) int64 {
+	seen := make(map[string]struct{})
+	heights := make([]int64, 0, len(nas))
+	for _, other := range voter.Txs {
+		if other.IsFinal() != tx.IsFinal() || !voter.MatchesConsensus(other, tx) {
+			continue
+		}
+		for _, s := range other.GetSigners() {
+			if !nas.IsNodeKeys(s) {
+				continue
+			}
+			if _, ok := seen[s.String()]; ok {
+				continue
+			}
+			seen[s.String()] = struct{}{}
+			heights = append(heights, other.BlockHeight)
+		}
+	}
+	if len(heights) == 0 {
+		return 0
+	}
+	sort.Slice(heights, func(i, j int) bool { return heights[i] < heights[j] })
+	// Lower median, so an even-sized group needs no averaging (which could
+	// overflow) and yields a height some signer actually reported.
+	return heights[(len(heights)-1)/2]
 }
 
 // correctOutboundGas adjusts a vault's gas accounting when a reorg results in
@@ -1021,6 +1181,14 @@ func handleObservedTxOutQuorum(
 	}
 
 	k := mgr.Keeper()
+	// The selected outbound can omit optional XMR refs even when this batch
+	// contains a ref supermajority. Keep the incoming persistence trigger.
+	spentRefsTrigger := tx
+	selectedTx, selected := observedTxForQuorumExecution(ctx, voter, tx)
+	if !selected {
+		return nil
+	}
+	tx = selectedTx
 
 	// Commit the vault's durable nonce BEFORE any early return below: every branch
 	// (cancel/approval, inbound-memo slash, normal outbound) is a vault spend that
@@ -1131,7 +1299,9 @@ func handleObservedTxOutQuorum(
 		ctx.Logger().Error("fail to get consensus tx from voter", "txid", tx.Tx.ID)
 		slashObservedOutbound("missing_consensus_tx", nil)
 	} else {
-		txOut.Tx.Memo = tx.Tx.Memo
+		if !voter.ExactMemoConsensus {
+			txOut.Tx.Memo = tx.Tx.Memo
+		}
 
 		// For memoless outbounds, look up the original memo from the scheduled TxOutItem
 		if txOut.Tx.Memo == "" {
@@ -1275,7 +1445,7 @@ func handleObservedTxOutQuorum(
 			voter.UpdatedVault = true
 		}
 	}
-	saveXMRSpentOutputRefsWithQuorum(ctx, mgr, voter, tx, activeNodeAccounts)
+	saveXMRSpentOutputRefsWithQuorum(ctx, mgr, voter, spentRefsTrigger, activeNodeAccounts)
 
 	// Mark voter as done AFTER all vault operations to prevent
 	// inconsistency if vault ops fail.
@@ -1513,7 +1683,7 @@ func findSpentOutputRefs(consensusTx common.ObservedTx, voter ObservedTxVoter, n
 	for _, candidate := range voter.Txs {
 		// Candidate ref sets are only eligible when their outbound payload is the
 		// same payload that already reached consensus.
-		if !matchesConsensusOutboundIgnoringSpentRefs(candidate, consensusTx) || len(candidate.SpentOutputRefs) == 0 {
+		if !matchesConsensusOutboundIgnoringSpentRefs(voter, candidate, consensusTx) || len(candidate.SpentOutputRefs) == 0 {
 			continue
 		}
 
@@ -1533,7 +1703,7 @@ func findSpentOutputRefs(consensusTx common.ObservedTx, voter ObservedTxVoter, n
 			}
 			// Count only observations that both agree with the candidate ref set
 			// and still bind back to the consensus outbound.
-			if !matchesConsensusOutboundIgnoringSpentRefs(tx, consensusTx) {
+			if !matchesConsensusOutboundIgnoringSpentRefs(voter, tx, consensusTx) {
 				continue
 			}
 			if !common.SpentOutputRefsEqual(tx.SpentOutputRefs, candidate.SpentOutputRefs) {
@@ -1559,34 +1729,25 @@ func findSpentOutputRefs(consensusTx common.ObservedTx, voter ObservedTxVoter, n
 // already-consensed outbound payload. XMR observers can report the same
 // outbound at different external heights, so height fields are not part of
 // this metadata identity check.
-func matchesConsensusOutboundIgnoringSpentRefs(tx, consensusTx common.ObservedTx) bool {
+func matchesConsensusOutboundIgnoringSpentRefs(voter ObservedTxVoter, tx, consensusTx common.ObservedTx) bool {
 	if !tx.Tx.Chain.Equals(common.XMRChain) || !consensusTx.Tx.Chain.Equals(common.XMRChain) {
 		return false
 	}
 	if tx.IsFinal() != consensusTx.IsFinal() {
 		return false
 	}
-	if !tx.Tx.EqualsEx(consensusTx.Tx) {
+	if !tx.Tx.EqualsEx(consensusTx.Tx) ||
+		(voter.ExactMemoConsensus && tx.Tx.Memo != consensusTx.Tx.Memo) {
 		return false
 	}
 	if !tx.ObservedPubKey.Equals(consensusTx.ObservedPubKey) {
 		return false
 	}
-	if !strings.EqualFold(tx.Aggregator, consensusTx.Aggregator) {
-		return false
-	}
-	if !strings.EqualFold(tx.AggregatorTarget, consensusTx.AggregatorTarget) {
-		return false
-	}
-
-	emptyAmt := cosmos.ZeroUint()
-	if tx.AggregatorTargetLimit == nil {
-		tx.AggregatorTargetLimit = &emptyAmt
-	}
-	if consensusTx.AggregatorTargetLimit == nil {
-		consensusTx.AggregatorTargetLimit = &emptyAmt
-	}
-	if !tx.AggregatorTargetLimit.Equal(*consensusTx.AggregatorTargetLimit) {
+	// Use the same aggregator identity as Equals/EqualsConsensus. Two divergent
+	// definitions of "same aggregator" inside one consensus path is precisely the
+	// hazard #3255 was about, even though this comparison is against an already
+	// elected tx and so cannot itself inherit quorum.
+	if !tx.HasEquivalentAggregator(consensusTx) {
 		return false
 	}
 
@@ -1771,6 +1932,9 @@ func findOriginalMemoForOutbound(ctx cosmos.Context, mgr Manager, tx common.Obse
 			latestHeight += rescheduleCoalesceBlocks - overBlocks
 		}
 	}
+	// An item another vault's payment report holds is parked ahead of the
+	// current height; a late payment must still match it.
+	latestHeight = max(latestHeight, ctx.BlockHeight()+parkedOutboundLookahead(ctx, k))
 
 	// Collect all matching TxOutItems
 	var matches []matchedOutbound
@@ -1791,7 +1955,8 @@ func findOriginalMemoForOutbound(ctx cosmos.Context, mgr Manager, tx common.Obse
 			if !item.Chain.Equals(tx.Tx.Chain) {
 				continue
 			}
-			if !common.EquivalentAddresses(item.Chain, item.ToAddress, tx.Tx.ToAddress) {
+			if !common.SameOutboundDestination(item.Chain, item.ToAddress, tx.Tx.ToAddress) &&
+				!common.EquivalentAddresses(item.Chain, item.ToAddress, tx.Tx.ToAddress) {
 				continue
 			}
 			if !txOutPubKeyMatchesObserved(tx.Tx.Chain, tx.ObservedPubKey, item) {

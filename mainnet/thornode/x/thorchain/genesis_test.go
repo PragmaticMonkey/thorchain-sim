@@ -1,6 +1,7 @@
 package thorchain
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -418,6 +419,168 @@ func (GenesisTestSuite) TestGenesisSolVaultNonceRoundTrip(c *C) {
 	bad := decoded
 	bad.SolVaultNonces = []SolVaultNonce{{VaultPubKey: vaultPK, NonceAccount: record.NonceAccount, Slot: 1}}
 	c.Assert(ValidateGenesis(bad), NotNil)
+}
+
+func restoreLiquidityGenesis(c *C, f pendingLiquidityFixture, state GenesisState) pendingLiquidityFixture {
+	encoded, err := json.Marshal(&state)
+	c.Assert(err, IsNil)
+	var restored GenesisState
+	c.Assert(json.Unmarshal(encoded, &restored), IsNil)
+	ctx, mgr := setupManagerForTest(c)
+	ctx = ctx.WithBlockHeight(f.ctx.BlockHeight())
+	initGenesis(ctx, mgr.Keeper(), restored)
+	f.ctx, f.mgr = ctx, mgr
+	c.Assert(mgr.ValidatorMgr().BeginBlock(ctx, mgr, nil), IsNil)
+	return f
+}
+
+func (GenesisTestSuite) TestReceiptGenesisMissingInbound(c *C) {
+	f := newPendingLiquidityFixture(c, common.BTCAsset)
+	first := f.stage(c, f.rune, 10)
+	second := f.stage(c, f.rune, 20)
+	f.reverse(c, first)
+	count := &countingLiquidityKeeper{Keeper: f.mgr.Keeper()}
+	state := ExportGenesis(f.ctx, count)
+	// Neither an open receipt nor a reverted ADD expands the existing export
+	// selection. The work must not grow with the historical inbound voter store.
+	c.Assert(count.scans, Equals, 0)
+	c.Assert(count.reads, Equals, 0)
+	c.Assert(len(state.ObservedTxInVoters), Equals, 0)
+	f = restoreLiquidityGenesis(c, f, state)
+	poolBefore, err := f.mgr.Keeper().GetPool(f.ctx, f.asset)
+	c.Assert(err, IsNil)
+	vaultBefore, err := f.mgr.Keeper().GetVault(f.ctx, f.vault.PubKey)
+	c.Assert(err, IsNil)
+	lpBefore, err := f.mgr.Keeper().GetLiquidityProvider(f.ctx, f.asset, f.rune)
+	c.Assert(err, IsNil)
+	c.Assert(lpBefore.PendingBatch, Equals, first.ID)
+	for _, tx := range []common.Tx{first, second} {
+		c.Assert(f.tryReverse(c, tx), ErrorMatches, "fail to process errata tx attestation: cannot find tx: "+tx.ID.String())
+		poolAfter, poolErr := f.mgr.Keeper().GetPool(f.ctx, f.asset)
+		c.Assert(poolErr, IsNil)
+		vaultAfter, vaultErr := f.mgr.Keeper().GetVault(f.ctx, f.vault.PubKey)
+		c.Assert(vaultErr, IsNil)
+		lpAfter, lpErr := f.mgr.Keeper().GetLiquidityProvider(f.ctx, f.asset, f.rune)
+		c.Assert(lpErr, IsNil)
+		errata, errataErr := f.mgr.Keeper().GetErrataTxVoter(f.ctx, tx.ID, tx.Chain)
+		c.Assert(errataErr, IsNil)
+		c.Assert(errata.BlockHeight, Equals, int64(0))
+		c.Assert(poolAfter, DeepEquals, poolBefore)
+		c.Assert(vaultAfter, DeepEquals, vaultBefore)
+		c.Assert(lpAfter, DeepEquals, lpBefore)
+	}
+	// Accepted export/import limitation: the first reversal is not repeated,
+	// but the missing second inbound also prevents any custody/claim correction.
+	// The orphaned pending amount remains usable; this is not successful errata.
+	withdrawCtx, _ := f.ctx.CacheContext()
+	msg := NewMsgWithdrawLiquidity(GetRandomTx(), f.rune, cosmos.NewUint(MaxWithdrawBasisPoints), f.asset, common.EmptyAsset, f.nodes[0].NodeAddress)
+	_, amount, _, _, err := withdraw(withdrawCtx, *msg, f.mgr)
+	c.Assert(err, IsNil)
+	c.Assert(amount.Equal(second.Coins[0].Amount), Equals, true)
+}
+
+func (GenesisTestSuite) TestReceiptGenesisRetainedInbound(c *C) {
+	f := newPendingLiquidityFixture(c, common.BTCAsset)
+	first := f.stage(c, f.rune, 10)
+	second := f.stage(c, f.rune, 20)
+	f.reverse(c, first)
+	// Seed outstanding references to exercise the existing selection rule,
+	// independently of which operation originally scheduled the outbounds.
+	items := make([]TxOutItem, 0, 2)
+	for _, tx := range []common.Tx{first, second} {
+		items = append(items, TxOutItem{
+			Chain: f.asset.Chain, ToAddress: f.refund,
+			VaultPubKey: f.vault.PubKey, Coin: common.NewCoin(f.asset, cosmos.OneUint()), InHash: tx.ID,
+		})
+	}
+	c.Assert(f.mgr.Keeper().SetTxOut(f.ctx, &TxOut{Height: f.ctx.BlockHeight(), TxArray: items}), IsNil)
+	count := &countingLiquidityKeeper{Keeper: f.mgr.Keeper()}
+	state := ExportGenesis(f.ctx, count)
+	c.Assert(count.scans, Equals, 0)
+	c.Assert(count.reads, Equals, 2)
+	c.Assert(len(state.ObservedTxInVoters), Equals, 2)
+	f = restoreLiquidityGenesis(c, f, state)
+	retained, err := f.mgr.Keeper().GetObservedTxInVoter(f.ctx, second.ID)
+	c.Assert(err, IsNil)
+	c.Assert(retained.PendingReceipt, NotNil)
+	c.Assert(retained.PendingReceipt.AssetAmount.Equal(second.Coins[0].Amount), Equals, true)
+	c.Assert(retained.PendingReceipt.BatchID, Equals, first.ID)
+	lpBefore, err := f.mgr.Keeper().GetLiquidityProvider(f.ctx, f.asset, f.rune)
+	c.Assert(err, IsNil)
+	c.Assert(lpBefore.PendingBatch, Equals, retained.PendingReceipt.BatchID)
+	poolBefore, err := f.mgr.Keeper().GetPool(f.ctx, f.asset)
+	c.Assert(err, IsNil)
+	vaultBefore, err := f.mgr.Keeper().GetVault(f.ctx, f.vault.PubKey)
+	c.Assert(err, IsNil)
+	f.ctx = f.ctx.WithEventManager(cosmos.NewEventManager())
+	f.reverse(c, first)
+	poolAfter, err := f.mgr.Keeper().GetPool(f.ctx, f.asset)
+	c.Assert(err, IsNil)
+	vaultAfter, err := f.mgr.Keeper().GetVault(f.ctx, f.vault.PubKey)
+	c.Assert(err, IsNil)
+	lpAfter, err := f.mgr.Keeper().GetLiquidityProvider(f.ctx, f.asset, f.rune)
+	c.Assert(err, IsNil)
+	c.Assert(poolAfter, DeepEquals, poolBefore)
+	c.Assert(vaultAfter, DeepEquals, vaultBefore)
+	c.Assert(lpAfter, DeepEquals, lpBefore)
+	c.Assert(len(f.ctx.EventManager().Events()), Equals, 0)
+
+	f.reverse(c, second)
+	poolAfter, err = f.mgr.Keeper().GetPool(f.ctx, f.asset)
+	c.Assert(err, IsNil)
+	expectedPool := poolBefore
+	expectedPool.PendingInboundAsset = expectedPool.PendingInboundAsset.Sub(second.Coins[0].Amount)
+	c.Assert(poolAfter, DeepEquals, expectedPool)
+	vaultAfter, err = f.mgr.Keeper().GetVault(f.ctx, f.vault.PubKey)
+	c.Assert(err, IsNil)
+	c.Assert(vaultAfter.GetCoin(f.asset).Amount.Equal(vaultBefore.GetCoin(f.asset).Amount.Sub(second.Coins[0].Amount)), Equals, true)
+	c.Assert(liquidityProviderStored(c, f.mgr.Keeper(), f.ctx, f.asset, f.rune), Equals, false)
+	pendingEvents := 0
+	for _, event := range f.ctx.EventManager().Events() {
+		c.Assert(event.Type == "security", Equals, false, Commentf("retained receipt must not fall back to pool funding"))
+		if isPendingLiquidityWithdrawEvent(event) {
+			pendingEvents++
+			attrs := make(map[string]string)
+			for _, attr := range event.Attributes {
+				attrs[attr.Key] = attr.Value
+			}
+			c.Assert(attrs[f.asset.Chain.String()+"_txid"], Equals, second.ID.String())
+			c.Assert(attrs["asset_amount"], Equals, second.Coins[0].Amount.String())
+			c.Assert(attrs["rune_amount"], Equals, "0")
+		}
+	}
+	c.Assert(pendingEvents, Equals, 1)
+}
+
+// The parked horizon is not a genesis field: it is rebuilt from the parked
+// items, so outbound matching still reaches them after an import.
+func (GenesisTestSuite) TestGenesisRebuildsParkedOutboundHeight(c *C) {
+	SetupConfigForTest()
+
+	srcCtx, srcMgr := setupManagerForTest(c)
+	f := newLackSigningRecoveryFixture(c, srcCtx, srcMgr)
+	srcCtx = srcCtx.WithBlockHeight(f.checkHeight)
+	parkOnPreviousVaultReport(c, srcCtx, srcMgr, f)
+	parkedAt, err := srcMgr.Keeper().GetParkedOutboundHeight(srcCtx)
+	c.Assert(err, IsNil)
+	c.Assert(parkedAt > srcCtx.BlockHeight(), Equals, true)
+
+	exported := ExportGenesis(srcCtx, srcMgr.Keeper())
+	bz, err := exported.Marshal()
+	c.Assert(err, IsNil)
+	var decoded GenesisState
+	c.Assert(decoded.Unmarshal(bz), IsNil)
+
+	dstCtx, dstMgr := setupManagerForTest(c)
+	dstCtx = dstCtx.WithBlockHeight(srcCtx.BlockHeight())
+	InitGenesis(dstCtx, dstMgr.Keeper(), decoded)
+	got, err := dstMgr.Keeper().GetParkedOutboundHeight(dstCtx)
+	c.Assert(err, IsNil)
+	c.Check(got, Equals, parkedAt)
+	parked, err := dstMgr.Keeper().GetTxOut(dstCtx, parkedAt)
+	c.Assert(err, IsNil)
+	c.Assert(parked.TxArray, HasLen, 1)
+	c.Check(parked.TxArray[0].Parked, Equals, true)
 }
 
 func (GenesisTestSuite) TestExportSwapperCloutBase58(c *C) {

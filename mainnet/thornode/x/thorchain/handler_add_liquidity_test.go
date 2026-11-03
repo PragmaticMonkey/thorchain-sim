@@ -1429,6 +1429,81 @@ func (HandlerAddLiquiditySuite) TestAddSynth(c *C) {
 	c.Check(pool.LPUnits.Uint64(), Equals, uint64(200), Commentf("%d", pool.LPUnits.Uint64()))
 }
 
+// A synth add that supplies a rune address (native MsgDeposit with a memo
+// destination) must not clobber the saver record keyed by the asset address.
+func (HandlerAddLiquiditySuite) TestAddSynthExistingSaverNotOverwritten(c *C) {
+	ctx, k := setupKeeperForTest(c)
+	txID := GetRandomTxHash()
+
+	asset := common.BTCAsset.GetSyntheticAsset()
+
+	pool := NewPool()
+	pool.Asset = asset
+	pool.Status = PoolAvailable
+	pool.BalanceRune = cosmos.NewUint(0)
+	pool.BalanceAsset = cosmos.NewUint(100 * common.One)
+	pool.LPUnits = cosmos.NewUint(100)
+	c.Assert(k.SetPool(ctx, pool), IsNil)
+
+	coin := common.NewCoin(asset, pool.BalanceAsset)
+	c.Assert(k.MintToModule(ctx, ModuleName, coin), IsNil)
+	c.Assert(k.SendFromModuleToModule(ctx, ModuleName, AsgardName, common.NewCoins(coin)), IsNil)
+
+	// existing saver, keyed by its asset address
+	addr := GetRandomBTCAddress()
+	k.SetLiquidityProvider(ctx, LiquidityProvider{
+		Asset:             asset,
+		RuneAddress:       common.NoAddress,
+		AssetAddress:      addr,
+		Units:             cosmos.NewUint(100),
+		PendingRune:       cosmos.ZeroUint(),
+		PendingAsset:      cosmos.ZeroUint(),
+		RuneDepositValue:  cosmos.ZeroUint(),
+		AssetDepositValue: cosmos.ZeroUint(),
+		LastAddHeight:     1,
+	})
+
+	constAccessor := constants.GetConstantValues(GetCurrentVersion())
+	h := NewAddLiquidityHandler(NewDummyMgrWithKeeper(k))
+	addCoin := common.NewCoin(asset, cosmos.NewUint(100*common.One))
+	c.Assert(k.MintToModule(ctx, ModuleName, addCoin), IsNil)
+	c.Assert(k.SendFromModuleToModule(ctx, ModuleName, AsgardName, common.NewCoins(addCoin)), IsNil)
+
+	// rune address is attacker controlled, asset address names the saver above
+	err := h.addLiquidity(ctx, asset, cosmos.ZeroUint(), addCoin.Amount, GetRandomTHORAddress(), addr, txID, false, constAccessor)
+	c.Assert(err, IsNil)
+
+	su, err := k.GetLiquidityProvider(ctx, asset, addr)
+	c.Assert(err, IsNil)
+	// 100 existing + 100 added, not replaced by the 100 added
+	c.Check(su.Units.Uint64(), Equals, uint64(200), Commentf("%d", su.Units.Uint64()))
+
+	pool, err = k.GetPool(ctx, asset)
+	c.Assert(err, IsNil)
+	// no orphaned units: pool units all belong to the single saver
+	c.Check(pool.LPUnits.Uint64(), Equals, uint64(200), Commentf("%d", pool.LPUnits.Uint64()))
+}
+
+// A synth add with no asset address has no saver key to read or write, so it
+// must be refused at the fetch rather than after a record has been built.
+func (HandlerAddLiquiditySuite) TestAddSynthRequiresAssetAddress(c *C) {
+	ctx, k := setupKeeperForTest(c)
+
+	asset := common.BTCAsset.GetSyntheticAsset()
+	pool := NewPool()
+	pool.Asset = asset
+	pool.Status = PoolAvailable
+	pool.BalanceRune = cosmos.NewUint(0)
+	pool.BalanceAsset = cosmos.NewUint(100 * common.One)
+	pool.LPUnits = cosmos.NewUint(100)
+	c.Assert(k.SetPool(ctx, pool), IsNil)
+
+	constAccessor := constants.GetConstantValues(GetCurrentVersion())
+	h := NewAddLiquidityHandler(NewDummyMgrWithKeeper(k))
+	err := h.addLiquidity(ctx, asset, cosmos.ZeroUint(), cosmos.NewUint(100*common.One), GetRandomTHORAddress(), common.NoAddress, GetRandomTxHash(), false, constAccessor)
+	c.Assert(err, Equals, errAddLiquidityMismatchAddr)
+}
+
 func (s *HandlerAddLiquiditySuite) TestAddLiquidityPOL(c *C) {
 	var err error
 	ctx, mgr := setupManagerForTest(c)
@@ -1495,4 +1570,75 @@ func (s *HandlerAddLiquiditySuite) TestAddLiquidityPOL(c *C) {
 	pol, err := mgr.Keeper().GetPOL(ctx)
 	c.Assert(err, IsNil)
 	c.Check(pol.RuneDeposited.Uint64(), Equals, uint64(10000000000))
+}
+
+// Use MsgDeposit so the stored voter contains the secured denomination and the
+// THORChain origin, rather than a fixture with no original transaction.
+func (HandlerAddLiquiditySuite) TestNativeSecuredDepositsStageRepeatAndComplete(c *C) {
+	for _, extraDepth := range []uint64{0, 200*common.One + 7} {
+		ctx, mgr := setupManagerForTest(c)
+		validator := GetRandomValidatorNode(NodeActive)
+		c.Assert(mgr.Keeper().SetNodeAccount(ctx, validator), IsNil)
+		vault := GetRandomVault()
+		vault.Chains = append(vault.Chains, common.ETHChain.String())
+		c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
+		FundModule(c, ctx, mgr.Keeper(), BondName, validator.Bond.Uint64())
+		pool := NewPool()
+		pool.Asset, pool.Status = common.ETHAsset, PoolAvailable
+		pool.BalanceRune, pool.BalanceAsset, pool.LPUnits = cosmos.NewUint(1000*common.One), cosmos.NewUint(1000*common.One), cosmos.NewUint(1000*common.One)
+		c.Assert(mgr.Keeper().SetPool(ctx, pool), IsNil)
+		owner := GetRandomRUNEAddress()
+		account, err := owner.AccAddress()
+		c.Assert(err, IsNil)
+		_, err = NewSecuredAssetDepositHandler(mgr).Run(ctx, NewMsgSecuredAssetDeposit(common.ETHAsset, cosmos.NewUint(100*common.One), account, account, GetRandomTx()))
+		c.Assert(err, IsNil)
+		FundAccount(c, ctx, mgr.Keeper(), account, 100*common.One)
+		secured := common.ETHAsset.GetSecuredAsset()
+		securedPool, err := mgr.Keeper().GetSecuredAsset(ctx, secured)
+		c.Assert(err, IsNil)
+		securedPool.Depth = securedPool.Depth.Add(cosmos.NewUint(extraDepth))
+		mgr.Keeper().SetSecuredAsset(ctx, securedPool)
+		initialDepth := securedPool.Depth
+		var ids []common.TxID
+		for i := 0; i < 2; i++ {
+			ctx = ctx.WithTxBytes([]byte(fmt.Sprintf("secured-add-%d", i)))
+			msg := NewMsgDeposit(common.NewCoins(common.NewCoin(secured, cosmos.NewUint(10*common.One))), fmt.Sprintf("+:%s:%s", secured, owner), account)
+			_, err = NewDepositHandler(mgr).Run(ctx, msg)
+			c.Assert(err, IsNil)
+			lp, getErr := mgr.Keeper().GetLiquidityProvider(ctx, pool.Asset, owner)
+			c.Assert(getErr, IsNil)
+			ids = append(ids, lp.PendingTxID)
+			c.Assert(lp.Units.IsZero(), Equals, true)
+			voter, getErr := mgr.Keeper().GetObservedTxInVoter(ctx, lp.PendingTxID)
+			c.Assert(getErr, IsNil)
+			c.Assert(voter.Tx.Tx.Chain, Equals, common.THORChain)
+			c.Assert(voter.Tx.Tx.Coins[0].Asset, Equals, secured)
+			c.Assert(voter.PendingReceipt, IsNil)
+			c.Assert(lp.PendingBatch.IsEmpty(), Equals, true)
+		}
+		c.Assert(ids[0].Equals(ids[1]), Equals, false)
+		securedPool, err = mgr.Keeper().GetSecuredAsset(ctx, secured)
+		c.Assert(err, IsNil)
+		actual := initialDepth.Sub(securedPool.Depth)
+		lp, err := mgr.Keeper().GetLiquidityProvider(ctx, pool.Asset, owner)
+		c.Assert(err, IsNil)
+		c.Assert(lp.PendingAsset.Equal(actual), Equals, true)
+		if extraDepth != 0 {
+			c.Assert(actual.Equal(cosmos.NewUint(20*common.One-2)), Equals, true, Commentf("exercise actual share-rounding, not only equal denominations"))
+		}
+		ctx = ctx.WithTxBytes([]byte("complete-secured-add"))
+		msg := NewMsgDeposit(common.NewCoins(common.NewCoin(common.RuneAsset(), cosmos.NewUint(20*common.One))), fmt.Sprintf("+:%s:%s", secured, owner), account)
+		_, err = NewDepositHandler(mgr).Run(ctx, msg)
+		c.Assert(err, IsNil)
+		lp, err = mgr.Keeper().GetLiquidityProvider(ctx, pool.Asset, owner)
+		c.Assert(err, IsNil)
+		c.Assert(lp.PendingAsset.IsZero(), Equals, true)
+		c.Assert(lp.PendingRune.IsZero(), Equals, true)
+		c.Assert(lp.PendingTxID.IsEmpty(), Equals, true)
+		c.Assert(lp.Units.IsZero(), Equals, false)
+		completed, err := mgr.Keeper().GetPool(ctx, pool.Asset)
+		c.Assert(err, IsNil)
+		c.Assert(completed.BalanceAsset.Equal(pool.BalanceAsset.Add(actual)), Equals, true)
+		c.Assert(lp.PendingBatch.IsEmpty(), Equals, true)
+	}
 }

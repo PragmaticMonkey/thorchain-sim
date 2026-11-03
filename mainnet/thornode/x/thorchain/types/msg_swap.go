@@ -36,14 +36,24 @@ func NewMsgSwap(tx common.Tx, target common.Asset, destination common.Address, t
 		StreamInterval:          interval,
 		Version:                 version,
 		State: &SwapState{
-			Quantity:  quan,
-			Interval:  interval,
-			Deposit:   tx.Coins[0].Amount,
-			Withdrawn: cosmos.ZeroUint(),
-			In:        cosmos.ZeroUint(),
-			Out:       cosmos.ZeroUint(),
+			Quantity:         quan,
+			Interval:         interval,
+			Deposit:          tx.Coins[0].Amount,
+			Withdrawn:        cosmos.ZeroUint(),
+			In:               cosmos.ZeroUint(),
+			Out:              cosmos.ZeroUint(),
+			IntermediateRune: cosmos.ZeroUint(),
 		},
 	}
+}
+
+// GetIntermediateRuneOrZero returns the intermediate RUNE of the swap state,
+// or zero for a state stored before the field existed.
+func (m *SwapState) GetIntermediateRuneOrZero() cosmos.Uint {
+	if m == nil || m.IntermediateRune.IsNil() {
+		return cosmos.ZeroUint()
+	}
+	return m.IntermediateRune
 }
 
 func (m *MsgSwap) IsLegacyStreaming() bool {

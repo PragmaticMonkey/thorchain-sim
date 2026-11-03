@@ -894,8 +894,8 @@ func TestApplySpentOutputRefsDoesNotQueueRetryAfterStop(t *testing.T) {
 
 	stopchan := make(chan struct{})
 	close(stopchan)
-	// The closed stop channel should allow the synchronous attempt but prevent
-	// queueing any follow-up retry goroutine.
+	// Shutdown rejects the first storage-backed attempt as well as retries:
+	// the shared signing database may already be closed.
 	c := &Client{
 		chain:                     common.XMRChain,
 		sidecar:                   signer,
@@ -928,7 +928,7 @@ func TestApplySpentOutputRefsDoesNotQueueRetryAfterStop(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Equal(t, 1, calls, "closed stop channel should suppress async retries")
+	assert.Zero(t, calls, "stopped client must not start a storage-backed import or queue retries")
 }
 
 // TestApplySpentOutputRefsFromTxInItemUsesObservationHeight verifies the

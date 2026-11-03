@@ -2,6 +2,7 @@ package thorchain
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/blang/semver"
@@ -15,6 +16,55 @@ import (
 type MemoParserSuite struct{}
 
 var _ = Suite(&MemoParserSuite{})
+
+func (s *MemoParserSuite) TestS21ExtractExplicitRefundField(c *C) {
+	version := semver.MustParse("3.21.0")
+	destination := types.GetRandomTHORAddress().String()
+	refund := common.XMRSeededDummyAddress('8', []byte("s21-extractor"))
+	field := destination + "/" + refund
+	for _, tc := range []struct {
+		name, memo string
+		valid      bool
+	}{
+		{"swap", "swap:THOR.RUNE:" + field + ":bad", true},
+		{"short swap", "s:THOR.RUNE:" + field, true},
+		{"uppercase", "SWAP:THOR.RUNE:" + field, true},
+		{"limit", "=<:THOR.RUNE:" + field + ":0/bad/1", true},
+		{"add", "+:XMR.XMR:" + field + "::10001", true},
+		{"long add", "ADD:XMR.XMR:" + field, true},
+		{"suffix ignored", "=:THOR.RUNE:" + field + "|/another", true},
+		{"invalid destination is unrelated", "=:THOR.RUNE:bad-destination/" + refund, true},
+		{"empty", "", false},
+		{"truncated header", "=:THOR.RUNE", false},
+		{"empty asset", "=::" + field, false},
+		{"no refund", "=:THOR.RUNE:" + destination, false},
+		{"empty refund", "=:THOR.RUNE:" + destination + "/", false},
+		{"empty destination", "=:THOR.RUNE:/" + refund, false},
+		{"blank destination", "=:THOR.RUNE: /" + refund, false},
+		{"extra candidate", "=:THOR.RUNE:" + field + "/" + refund, false},
+		{"wrong slot", "=:THOR.RUNE:" + destination + ":" + refund, false},
+		{"suffix only", "=:THOR.RUNE:" + destination + "|/" + refund, false},
+		{"truncated address", "=:THOR.RUNE:" + destination + "/" + refund[:len(refund)-1], false},
+		{"whitespace address", "=:THOR.RUNE:" + field + " ", false},
+		{"case-mutant address", "=:THOR.RUNE:" + destination + "/" + strings.ToLower(refund), false},
+		{"refund THORName unsupported", "=:THOR.RUNE:" + destination + "/s21refund", false},
+		{"foreign ADD layout", "+:BTC.BTC:" + field, false},
+		{"invalid ADD asset", "+:invalid:" + field, false},
+		{"modify limit", "m=<:THOR.RUNE:" + field, false},
+		{"reference", "r:THOR.RUNE:" + field, false},
+		{"internal", "migrate:XMR.XMR:" + field, false},
+		{"unknown prefix", "unknown:THOR.RUNE:" + field, false},
+	} {
+		addr, err := ExtractExplicitRefundAddress(version, tc.memo)
+		if tc.valid {
+			c.Assert(err, IsNil, Commentf("%s", tc.name))
+			c.Check(addr.String(), Equals, refund, Commentf("%s", tc.name))
+		} else {
+			c.Check(err, NotNil, Commentf("%s", tc.name))
+			c.Check(addr.IsEmpty(), Equals, true, Commentf("%s", tc.name))
+		}
+	}
+}
 
 func TestMemoParserSuite(t *testing.T) {
 	TestingT(t)

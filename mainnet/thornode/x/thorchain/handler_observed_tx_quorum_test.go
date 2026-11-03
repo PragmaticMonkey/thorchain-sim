@@ -717,3 +717,144 @@ func (k *TestObservedTxQuorumKeeper) ListActiveValidators(ctx cosmos.Context) (N
 	}
 	return k.Keeper.ListActiveValidators(ctx)
 }
+
+// A batched ref quorum must be persisted even when outbound consensus selected
+// an earlier observation without optional spent refs. No late vote is required.
+func (s *HandlerObservedTxQuorumSuite) TestHandleOutboundBatchPersistsXMRSpentRefs(c *C) {
+	for _, exact := range []bool{false, true} {
+		for _, final := range []bool{false, true} {
+			ctx, mgr := setupManagerForTest(c)
+			ctx = ctx.WithBlockHeight(200)
+			k := mgr.Keeper()
+			nodes := make(NodeAccounts, 4)
+			keys := make([]secp256k1.PrivKey, len(nodes))
+			for i := range nodes {
+				nodes[i], keys[i] = nodeWithPrivKey(c, k, ctx)
+			}
+
+			vault := NewVaultV2(1, ActiveVault, AsgardVault, GetRandomPubKey(),
+				[]string{common.XMRChain.String()}, nil, GetRandomEd25519PubKey())
+			vault.PubKeyFrost = GetRandomEd25519PubKey()
+			vault.Coins = common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(2000000000)))
+			c.Assert(k.SetVault(ctx, vault), IsNil)
+			from, err := vault.PubKeyFrost.GetAddress(common.XMRChain)
+			c.Assert(err, IsNil)
+			to, err := GetRandomEd25519PubKey().GetAddress(common.XMRChain)
+			c.Assert(err, IsNil)
+
+			empty := xmrSpentRefsObservedTx(GetRandomTxHash(), vault.PubKeyFrost, nil)
+			empty.Tx.FromAddress, empty.Tx.ToAddress = from, to
+			empty.Tx.Memo = "OUT:" + GetRandomTxHash().String()
+			if !final {
+				empty.FinaliseHeight = empty.BlockHeight + 10
+			}
+			withRefs := empty
+			withRefs.SpentOutputRefs = []common.OutputRef{{
+				TxHash: strings.Repeat("a", 64), OutputIndex: 0,
+				KeyImage: strings.Repeat("b", 64), SpendTxHash: empty.Tx.ID.String(),
+			}}
+			handler := NewObservedTxQuorumHandler(mgr)
+			submit := func(tx common.ObservedTx, signers ...int) {
+				quoTx := &common.QuorumTx{ObsTx: tx, Inbound: false}
+				for _, i := range signers {
+					quoTx.Attestations = append(quoTx.Attestations, attestObservedTx(c, keys[i], tx, false))
+				}
+				result, runErr := handler.Run(ctx, types.NewMsgObservedTxQuorum(quoTx, nodes[0].NodeAddress))
+				c.Assert(runErr, IsNil)
+				c.Assert(result, NotNil)
+			}
+			submit(empty, 0)
+			voter, err := k.GetObservedTxOutVoter(ctx, empty.Tx.ID)
+			c.Assert(err, IsNil)
+			c.Assert(voter.Height, Equals, int64(0))
+			if !exact {
+				// Model a grandfathered voter containing the same first observation.
+				voter.ExactMemoConsensus = false
+				k.SetObservedTxOutVoter(ctx, voter)
+			}
+
+			submit(withRefs, 1, 2, 3)
+			voter, err = k.GetObservedTxOutVoter(ctx, empty.Tx.ID)
+			c.Assert(err, IsNil)
+			c.Assert(voter.ExactMemoConsensus, Equals, exact)
+			c.Assert(voter.Height, Equals, ctx.BlockHeight())
+			c.Assert(voter.Tx.IsFinal(), Equals, final)
+			c.Assert(voter.Tx.SpentOutputRefs, HasLen, 0)
+			c.Assert(voter.GetConsensusSigners(), HasLen, len(nodes))
+			stored, err := k.GetXMRSpentOutputRefs(ctx, vault.PubKeyFrost)
+			c.Assert(err, IsNil)
+			c.Check(common.SpentOutputRefsEqual(stored, withRefs.SpentOutputRefs), Equals, true,
+				Commentf("exact=%t final=%t: save quorate refs before any late observation", exact, final))
+
+			// The persisted voter survives a later replay without another debit.
+			before, err := k.GetVault(ctx, vault.PubKey)
+			c.Assert(err, IsNil)
+			ctx = ctx.WithBlockHeight(ctx.BlockHeight() + 1)
+			submit(withRefs, 1, 2, 3)
+			after, err := k.GetVault(ctx, vault.PubKey)
+			c.Assert(err, IsNil)
+			c.Assert(after.Coins, DeepEquals, before.Coins)
+			c.Assert(after.OutboundTxCount, Equals, before.OutboundTxCount)
+			stored, err = k.GetXMRSpentOutputRefs(ctx, vault.PubKeyFrost)
+			c.Assert(err, IsNil)
+			c.Assert(stored, HasLen, len(withRefs.SpentOutputRefs))
+		}
+	}
+}
+
+// Receiver evidence for startup legacy reuse; ordinary orphan re-entry stays held in Bifrost.
+// THORNode sees signed content and active membership, not the originating hash.
+func (s *HandlerObservedTxQuorumSuite) TestSameContentQuorumCreditsCanonicalDepositOnce(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	ctx = ctx.WithBlockHeight(200)
+	nodes := make(NodeAccounts, 5)
+	keys := make([]secp256k1.PrivKey, len(nodes))
+	for i := range nodes {
+		nodes[i], keys[i] = nodeWithPrivKey(c, mgr.Keeper(), ctx)
+	}
+	nodes[4].Status = NodeStandby
+	c.Assert(mgr.Keeper().SetNodeAccount(ctx, nodes[4]), IsNil)
+	pk := GetRandomEd25519PubKey()
+	vault := NewVaultV2(1, ActiveVault, AsgardVault, GetRandomPubKey(), []string{common.XMRChain.String()}, nil, pk)
+	vault.PubKeyFrost = pk
+	vault.AddFunds(common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(1000))))
+	c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
+	to, err := pk.GetAddress(common.XMRChain)
+	c.Assert(err, IsNil)
+	from, err := GetRandomEd25519PubKey().GetAddress(common.XMRChain)
+	c.Assert(err, IsNil)
+	tx := common.NewObservedTx(common.Tx{
+		ID: GetRandomTxHash(), Chain: common.XMRChain, FromAddress: from, ToAddress: to,
+		Coins: common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(100))),
+		Gas:   common.Gas{common.NewCoin(common.XMRAsset, cosmos.OneUint())}, Memo: "NOOP",
+	}, 110, pk, 110)
+	tx.XmrMinedHeight = 100
+	old, fresh := tx, tx
+	oldBytes, err := old.GetSignablePayloadWithInbound(true)
+	c.Assert(err, IsNil)
+	freshBytes, err := fresh.GetSignablePayloadWithInbound(true)
+	c.Assert(err, IsNil)
+	c.Assert(oldBytes, DeepEquals, freshBytes)
+	// Two active stale signatures plus a churned-out signature cannot credit.
+	first := &common.QuorumTx{ObsTx: tx, Inbound: true, Attestations: []*common.Attestation{
+		attestObservedTx(c, keys[0], old, true), attestObservedTx(c, keys[1], old, true), attestObservedTx(c, keys[4], old, true),
+	}}
+	_, err = NewObservedTxQuorumHandler(mgr).Run(ctx, types.NewMsgObservedTxQuorum(first, nodes[0].NodeAddress))
+	c.Assert(err, IsNil)
+	before, err := mgr.Keeper().GetVault(ctx, vault.PubKey)
+	c.Assert(err, IsNil)
+	c.Assert(before.Coins.GetCoin(common.XMRAsset).Amount.Uint64(), Equals, uint64(1000))
+	// Bifrost's separate tests supply the fresh canonical inclusion/maturity gate.
+	// One fresh active signature completes this same-content receiver quorum.
+	first.Attestations = append(first.Attestations, attestObservedTx(c, keys[2], fresh, true))
+	_, err = NewObservedTxQuorumHandler(mgr).Run(ctx, types.NewMsgObservedTxQuorum(first, nodes[2].NodeAddress))
+	c.Assert(err, IsNil)
+	after, err := mgr.Keeper().GetVault(ctx, vault.PubKey)
+	c.Assert(err, IsNil)
+	c.Assert(after.Coins.GetCoin(common.XMRAsset).Amount.Uint64(), Equals, uint64(1100))
+	_, err = NewObservedTxQuorumHandler(mgr).Run(ctx, types.NewMsgObservedTxQuorum(first, nodes[2].NodeAddress))
+	c.Assert(err, IsNil)
+	again, err := mgr.Keeper().GetVault(ctx, vault.PubKey)
+	c.Assert(err, IsNil)
+	c.Assert(again.Coins.GetCoin(common.XMRAsset).Amount.Uint64(), Equals, uint64(1100))
+}

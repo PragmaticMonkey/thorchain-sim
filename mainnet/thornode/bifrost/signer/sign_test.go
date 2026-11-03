@@ -1657,3 +1657,81 @@ func (s *SignSuite) TestXMRMonovaultKeygenEnableHaltAndFailures(c *C) {
 		c.Check(bridge.mimirCalls[constants.MimirKeyHaltMonovaultKeygen], Equals, test.haltCalls, Commentf("case %q", test.name))
 	}
 }
+
+// Capture the actual processTransaction handoff rather than assuming the
+// signer supplies an ordinary mined observation to Observer.
+type s22aSignedObservationCapture struct {
+	observations []types.TxIn
+}
+
+func (o *s22aSignedObservationCapture) ObserveSigned(tx types.TxIn) {
+	o.observations = append(o.observations, tx)
+}
+
+func (*s22aSignedObservationCapture) IsChainClientStarted(common.Chain) bool { return true }
+
+func (s *SignCoverageSuite) TestS22aXMRMigrationInstantObservation(c *C) {
+	vaultKey, err := common.NewPubKey(pubkeymanager.MockPubkey)
+	c.Assert(err, IsNil)
+	source := types2.GetRandomEd25519PubKey()
+	sourceAddress, err := source.GetAddress(common.XMRChain)
+	c.Assert(err, IsNil)
+	target := types2.GetRandomEd25519PubKey()
+	targetAddress, err := target.GetAddress(common.XMRChain)
+	c.Assert(err, IsNil)
+	bridge := &mockSignBridge{
+		blockHeight: 100,
+		constants: map[string]int64{
+			constants.SigningTransactionPeriod.String(): 300,
+			constants.ChurnInterval.String():            43200,
+		},
+		mimirs: map[string]int64{},
+		vault:  types2.Vault{PubKey: vaultKey, Status: types2.VaultStatus_RetiringVault},
+	}
+	storage, err := NewSignerStore(c.MkDir(), config.LevelDBOptions{}, "")
+	c.Assert(err, IsNil)
+	defer func() { c.Assert(storage.Close(), IsNil) }()
+	capture := &s22aSignedObservationCapture{}
+	chain := &MockChainClient{}
+	sign := &Signer{
+		logger: log.Logger, observer: capture, storage: storage,
+		thorchainBridge: bridge, constantsProvider: NewConstantsProvider(bridge),
+		chains:    map[common.Chain]chainclients.ChainClient{common.XMRChain: chain},
+		pubkeyMgr: pubkeymanager.NewMockPoolAddressValidator(), m: GetMetricForTest(c),
+		localPubKeyECDSA: vaultKey, tssKeysignMetricMgr: metrics.NewTssKeysignMetricMgr(),
+	}
+	item := NewTxOutStoreItem(90, types.TxOutItem{
+		Chain: common.XMRChain, VaultPubKey: vaultKey, VaultPubKeyFrost: source,
+		ToAddress: targetAddress, Memo: "MIGRATE:90",
+	}, 0)
+	// A saved signed payload follows the same successful-broadcast handoff as
+	// a newly signed migration and lets this test avoid a live FROST ceremony.
+	item.SignedTx = []byte("s22a-signed-migration")
+	item.Observation = &types.TxInItem{
+		BlockHeight: 100, Tx: strings.Repeat("a", 64), Memo: item.TxOutItem.Memo,
+		Sender: sourceAddress.String(), To: targetAddress.String(), ObservedVaultPubKey: source,
+		Coins: common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(1))),
+	}
+	c.Assert(storage.Set(item), IsNil)
+	sign.processTransaction(item)
+	c.Assert(chain.broadcastCount, Equals, 1)
+	c.Assert(capture.observations, HasLen, 1)
+	instant := capture.observations[0]
+	c.Assert(instant.MemPool, Equals, true)
+	c.Assert(instant.Filtered, Equals, true)
+	c.Assert(instant.ConfirmationRequired, Equals, int64(0))
+	c.Assert(instant.AllowFutureObservation, Equals, true)
+	c.Assert(instant.TxArray, HasLen, 1)
+	c.Assert(instant.TxArray[0].ObservedVaultPubKey, Equals, source)
+	router, err := thorclient.NewThorchainBridge(config.BifrostClientConfiguration{
+		ChainID: "thorchain", ChainHost: "127.0.0.1",
+	}, nil, nil)
+	c.Assert(err, IsNil)
+	raw := instant.TxArray[0]
+	observed := common.NewObservedTx(common.NewTx(common.TxID(raw.Tx), common.Address(raw.Sender), common.Address(raw.To), raw.Coins, raw.Gas, raw.Memo), raw.BlockHeight, raw.ObservedVaultPubKey, raw.BlockHeight)
+	inbound, outbound, err := router.GetInboundOutbound(common.ObservedTxs{observed})
+	c.Assert(err, IsNil)
+	c.Assert(inbound, HasLen, 0)
+	c.Assert(outbound, HasLen, 1)
+	c.Assert(storage.List(), HasLen, 0)
+}

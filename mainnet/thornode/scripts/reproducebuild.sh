@@ -29,7 +29,10 @@ git checkout "$COMMIT"
 git branch -d "$TAG" || true
 git checkout -b "$TAG"
 
-make docker-gitlab-build
+# The clone above is upstream, and the image hash below is compared against the
+# upstream published image, so pin the build to the upstream image name rather
+# than any CI_REGISTRY_IMAGE in the environment (see Makefile).
+CI_REGISTRY_IMAGE='' make docker-gitlab-build
 
 HASH=$(docker run --rm --entrypoint /bin/sh -it registry.gitlab.com/thorchain/thornode:"$TAG" -c 'sha256sum /usr/bin/thornode')
 

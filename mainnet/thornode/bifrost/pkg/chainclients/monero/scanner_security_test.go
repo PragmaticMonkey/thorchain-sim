@@ -527,17 +527,7 @@ func TestAuthenticatedMigrationReplayObserverAckRejectAndReorg(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/monero/vaults/register":
 			// Registration must carry scanner continuity, otherwise the vault is
 			// silently skipped during lookup refresh and later reads as unregistered.
-			var req sidecar.RegisterVaultReq
-			if decodeErr := json.NewDecoder(r.Body).Decode(&req); decodeErr != nil {
-				http.Error(w, decodeErr.Error(), http.StatusBadRequest)
-				return
-			}
-			nextHeight := uint64(locationHeight) + 1
-			_ = json.NewEncoder(w).Encode(sidecar.RegisterVaultResp{
-				Registered:         true,
-				EffectiveBirthday:  uint64(req.VaultCreationHeight),
-				ExpectedNextHeight: &nextHeight,
-			})
+			_ = json.NewEncoder(w).Encode(testRegisterVaultResponse(uint64(locationHeight) + 1))
 		case r.Method == http.MethodGet && (r.URL.Path == "/v1/monero/chain/block/100" || r.URL.Path == "/v1/monero/chain/block/104"):
 			canonicalMu.RLock()
 			height := int64(100)
@@ -636,7 +626,7 @@ func TestAuthenticatedMigrationReplayObserverAckRejectAndReorg(t *testing.T) {
 	observed.XmrTxKey = strings.Repeat("1", 64)
 	observed.SpentOutputRefs = []common.OutputRef{*spentRef}
 	scanner.setCurrentHeight(99)
-	queued, err := scanner.EnqueueAuthenticatedInternalInboundReplay(observed)
+	queued, err := scanner.EnqueueAuthenticatedInternalInboundReplay(observed, true)
 	if err == nil || queued {
 		t.Fatalf("expected replay enrollment to retry while scanner is behind: queued=%v err=%v", queued, err)
 	}
@@ -644,7 +634,7 @@ func TestAuthenticatedMigrationReplayObserverAckRejectAndReorg(t *testing.T) {
 		t.Fatalf("scanner-behind enrollment must not persist an unbound replay: count=%d err=%v", count, countErr)
 	}
 	scanner.setCurrentHeight(100)
-	queued, err = scanner.EnqueueAuthenticatedInternalInboundReplay(observed)
+	queued, err = scanner.EnqueueAuthenticatedInternalInboundReplay(observed, true)
 	if err == nil || !queued {
 		t.Fatalf("expected replay to be durable before failed reconciliation: queued=%v err=%v", queued, err)
 	}
@@ -653,7 +643,7 @@ func TestAuthenticatedMigrationReplayObserverAckRejectAndReorg(t *testing.T) {
 		t.Fatalf("failed enrollment lost durable replay: count=%d err=%v", count, countErr)
 	}
 	failMarkObserved.Store(false)
-	queued, err = scanner.EnqueueAuthenticatedInternalInboundReplay(observed)
+	queued, err = scanner.EnqueueAuthenticatedInternalInboundReplay(observed, true)
 	if err != nil || !queued {
 		t.Fatalf("retry authenticated replay enrollment: queued=%v err=%v", queued, err)
 	}
@@ -824,7 +814,7 @@ func TestAuthenticatedMigrationReplayObserverAckRejectAndReorg(t *testing.T) {
 		t.Fatal(err)
 	}
 	scanner.setCurrentHeight(int64(relocatedHeight))
-	queued, err = scanner.EnqueueAuthenticatedInternalInboundReplay(observed)
+	queued, err = scanner.EnqueueAuthenticatedInternalInboundReplay(observed, true)
 	if err != nil || !queued {
 		t.Fatalf("late relocated replay enrollment: queued=%v err=%v", queued, err)
 	}
@@ -922,14 +912,8 @@ func TestFetchTxsSkipsDelayedIncomingChangeForPreviouslyObservedOutgoingSameVaul
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/monero/addresses/"):
 			_ = json.NewEncoder(w).Encode(sidecar.Addresses{Addresses: []string{vaultAddress}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/monero/vaults/register":
-			var req sidecar.RegisterVaultReq
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
 			_ = json.NewEncoder(w).Encode(sidecar.RegisterVaultResp{
 				Registered:         true,
-				EffectiveBirthday:  uint64(req.VaultCreationHeight),
 				ExpectedNextHeight: uint64Ptr(scannerNextHeight.Load()),
 			})
 		default:

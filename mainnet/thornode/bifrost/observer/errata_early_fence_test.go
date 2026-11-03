@@ -68,8 +68,8 @@ func TestXMRExactBlockAndReceiptFailureRetainDurableRetry(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, tombstone.hasCommittedRevertedOutcome())
 			require.Nil(t, tombstone.VoterReverted)
-			// This is the shared admission API called by S11's mutation/outcome
-			// guards; the sibling's guard integration is parent-owned.
+			// The shared admission API must reject observations while local
+			// quarantine is still pending.
 			admitted, err := o.storage.admitXMRObservation(errataTestObservation(er.Id.String(), er.Chain, 300))
 			require.NoError(t, err)
 			require.False(t, admitted)

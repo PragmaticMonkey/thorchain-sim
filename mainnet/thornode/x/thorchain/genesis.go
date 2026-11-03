@@ -190,7 +190,7 @@ func initGenesis(ctx cosmos.Context, keeper keeper.Keeper, data GenesisState) []
 	for _, nodeAccount := range data.NodeAccounts {
 		if nodeAccount.Status == NodeActive {
 			// Only Active node will become validator
-			pk, err := cosmos.GetPubKeyFromBech32(cosmos.Bech32PubKeyTypeConsPub, nodeAccount.ValidatorConsPubKey)
+			pk, err := cosmos.GetEd25519ConsPubKey(nodeAccount.ValidatorConsPubKey)
 			if err != nil {
 				ctx.Logger().Error("fail to parse consensus public key", "key", nodeAccount.ValidatorConsPubKey, "error", err)
 				panic(err)
@@ -224,11 +224,22 @@ func initGenesis(ctx cosmos.Context, keeper keeper.Keeper, data GenesisState) []
 		keeper.SetObservedTxOutVoter(ctx, voter)
 	}
 
+	parkedHeight := int64(0)
 	for idx := range data.TxOuts {
 		if err := keeper.SetTxOut(ctx, &data.TxOuts[idx]); err != nil {
 			ctx.Logger().Error("fail to save tx out during genesis", "error", err)
 			panic(err)
 		}
+		for _, item := range data.TxOuts[idx].TxArray {
+			if item.Parked && item.OutHash.IsEmpty() {
+				parkedHeight = max(parkedHeight, data.TxOuts[idx].Height)
+			}
+		}
+	}
+	// The parked horizon is not exported; rebuild it from the parked items so
+	// outbound matching still reaches them.
+	if parkedHeight > 0 {
+		keeper.SetParkedOutboundHeight(ctx, parkedHeight)
 	}
 
 	if data.LastSignedHeight > 0 {
@@ -577,6 +588,11 @@ func ExportGenesis(ctx cosmos.Context, k keeper.Keeper) GenesisState {
 		tcyStakers = append(tcyStakers, staker)
 	}
 
+	// Keep the existing outbound-based inbound selection. We deliberately do not
+	// scan all historical inbounds to preserve ADD receipts across export/import.
+	// An omitted inbound cannot be corrected by later errata: custody stays
+	// unchanged and any pending claim remains usable. General inbound retention
+	// is a separate change. Ordinary in-place upgrades retain the database.
 	var observedTxInVoters ObservedTxVoters
 	var outs []TxOut
 	startBlockHeight := ctx.BlockHeight() - k.GetConstants().GetInt64Value(constants.SigningTransactionPeriod)

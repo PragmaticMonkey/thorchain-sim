@@ -1694,6 +1694,30 @@ func (s *signedTxPayloadStore) ImportVerifiedExact(
 	return s.recordUnfinalizedExact(observeKey, ownerVault, observedTxHash, true)
 }
 
+// The event alone is also written by non-final observations. The transaction
+// index proves finalization, but callers must still inspect this alias's own
+// claim and barrier: another alias may have finalized the same transaction.
+func (s *signedTxPayloadStore) finalizedAliasEventLocked(observeKey, txHash string) (bool, error) {
+	indexed, err := s.db.Get([]byte(signedTxObservedTxKey(txHash)), nil)
+	if errors.Is(err, leveldb.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("get finalized xmr transaction index: %w", err)
+	}
+	if normalizeSignedTxClaimHash(string(indexed)) == "" {
+		return false, errors.New("observed xmr transaction reverse index is malformed")
+	}
+	_, err = s.db.Get([]byte(signedTxObserveEventKey(observeKey, txHash)), nil)
+	if errors.Is(err, leveldb.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("get finalized xmr alias event: %w", err)
+	}
+	return true, nil
+}
+
 func (s *signedTxPayloadStore) recordUnfinalizedExact(
 	observeKey,
 	ownerVault,
@@ -1717,54 +1741,55 @@ func (s *signedTxPayloadStore) recordUnfinalizedExact(
 	} else if quarantined {
 		return signedTxPayloadClaim{}, false, errXMRSigningClaimQuarantined
 	}
-	if visibilityOnly {
-		// Exact finalization releases reusable aliases. A delayed import of that
-		// same observed transaction must not reacquire the alias and block the
-		// next consolidation (or another legitimate wire-memoless outbound).
-		if indexed, observedErr := s.db.Get([]byte(signedTxObservedTxKey(observedTxHash)), nil); observedErr == nil {
-			if normalizeSignedTxClaimHash(string(indexed)) == "" {
-				return signedTxPayloadClaim{}, false, errors.New("observed xmr transaction reverse index is malformed")
-			}
-			if _, eventErr := s.db.Get([]byte(signedTxObserveEventKey(observeKey, observedTxHash)), nil); eventErr == nil {
-				return signedTxPayloadClaim{}, false, nil
-			} else if !errors.Is(eventErr, leveldb.ErrNotFound) {
-				return signedTxPayloadClaim{}, false, fmt.Errorf("get finalized xmr import alias event: %w", eventErr)
-			}
-		} else if !errors.Is(observedErr, leveldb.ErrNotFound) {
-			return signedTxPayloadClaim{}, false, fmt.Errorf("get finalized xmr import transaction index: %w", observedErr)
-		}
-	}
-	batch := new(leveldb.Batch)
-	if _, err := s.recordObservationLocked(batch, observeKey, observedTxHash); err != nil {
+	finalized, err := s.finalizedAliasEventLocked(observeKey, observedTxHash)
+	if err != nil {
 		return signedTxPayloadClaim{}, false, err
 	}
-	if err := s.putCommittedAliasLocked(batch, observeKey, observedTxHash); err != nil {
-		return signedTxPayloadClaim{}, false, err
-	}
-	indexed, err := s.db.Get([]byte(signedTxPayloadObserveKey(observeKey)), nil)
-	if errors.Is(err, leveldb.ErrNotFound) {
-		if err = s.db.Write(batch, signedTxPayloadWriteOptions); err != nil {
-			return signedTxPayloadClaim{}, false, fmt.Errorf("record unmatched committed-unfinalized xmr observation: %w", err)
-		}
+	if finalized && visibilityOnly {
+		// Delayed visibility imports cannot reacquire a finalized reusable alias.
 		return signedTxPayloadClaim{}, false, nil
 	}
-	if err != nil {
+	releasedFinal := false
+	if finalized {
+		committed, found, committedErr := s.committedAliasLocked(observeKey)
+		if committedErr != nil {
+			return signedTxPayloadClaim{}, false, committedErr
+		}
+		releasedFinal = !found || committed.TxHash != observedTxHash
+	}
+	var claim signedTxPayloadClaim
+	indexed, err := s.db.Get([]byte(signedTxPayloadObserveKey(observeKey)), nil)
+	if err == nil {
+		value, claimErr := s.db.Get([]byte(signedTxPayloadClaimKey(string(indexed))), nil)
+		if claimErr != nil {
+			return signedTxPayloadClaim{}, false, fmt.Errorf("get xmr claim for committed-unfinalized observation: %w", claimErr)
+		}
+		claim, err = decodeSignedTxPayloadClaim(value)
+		if err != nil {
+			return signedTxPayloadClaim{}, false, err
+		}
+	} else if !errors.Is(err, leveldb.ErrNotFound) {
 		return signedTxPayloadClaim{}, false, fmt.Errorf("get xmr claim alias for committed-unfinalized observation: %w", err)
 	}
-	value, err := s.db.Get([]byte(signedTxPayloadClaimKey(string(indexed))), nil)
-	if err != nil {
-		return signedTxPayloadClaim{}, false, fmt.Errorf("get xmr claim for committed-unfinalized observation: %w", err)
+	matches := strings.EqualFold(claim.OwnerVault, ownerVault) &&
+		slices.Contains(claim.ObserveKeys, observeKey) && claim.SignedTxHash != "" &&
+		strings.EqualFold(claim.SignedTxHash, observedTxHash)
+	if releasedFinal && !matches {
+		// At-least-once callbacks can replay a non-final event after finalization.
+		// Do not reacquire the released alias or disturb its successor's barrier.
+		// A matching unfinished claim still needs its own completion below.
+		return claim, false, nil
 	}
-	claim, err := decodeSignedTxPayloadClaim(value)
-	if err != nil {
+	batch := new(leveldb.Batch)
+	if _, err = s.recordObservationLocked(batch, observeKey, observedTxHash); err != nil {
 		return signedTxPayloadClaim{}, false, err
 	}
-	if !strings.EqualFold(claim.OwnerVault, ownerVault) ||
-		!slices.Contains(claim.ObserveKeys, observeKey) ||
-		claim.SignedTxHash == "" ||
-		!strings.EqualFold(claim.SignedTxHash, observedTxHash) {
+	if err = s.putCommittedAliasLocked(batch, observeKey, observedTxHash); err != nil {
+		return signedTxPayloadClaim{}, false, err
+	}
+	if !matches {
 		if err = s.db.Write(batch, signedTxPayloadWriteOptions); err != nil {
-			return signedTxPayloadClaim{}, false, fmt.Errorf("record ambiguous committed-unfinalized xmr observation: %w", err)
+			return signedTxPayloadClaim{}, false, fmt.Errorf("record unmatched committed-unfinalized xmr observation: %w", err)
 		}
 		return claim, false, nil
 	}
@@ -1898,21 +1923,16 @@ func (s *signedTxPayloadStore) completeObservedAlias(
 	// event, and any outstanding same-hash barrier still needs completion.
 	replayedFinal := false
 	if requireExactHash {
-		if indexed, observedErr := s.db.Get([]byte(signedTxObservedTxKey(observedTxHash)), nil); observedErr == nil {
-			if normalizeSignedTxClaimHash(string(indexed)) == "" {
-				return signedTxPayloadClaim{}, false, errors.New("observed xmr transaction reverse index is malformed")
+		finalized, finalizedErr := s.finalizedAliasEventLocked(observeKey, observedTxHash)
+		if finalizedErr != nil {
+			return signedTxPayloadClaim{}, false, finalizedErr
+		}
+		if finalized {
+			committed, found, committedErr := s.committedAliasLocked(observeKey)
+			if committedErr != nil {
+				return signedTxPayloadClaim{}, false, committedErr
 			}
-			if _, eventErr := s.db.Get([]byte(signedTxObserveEventKey(observeKey, observedTxHash)), nil); eventErr == nil {
-				committed, found, committedErr := s.committedAliasLocked(observeKey)
-				if committedErr != nil {
-					return signedTxPayloadClaim{}, false, committedErr
-				}
-				replayedFinal = !found || committed.TxHash != observedTxHash
-			} else if !errors.Is(eventErr, leveldb.ErrNotFound) {
-				return signedTxPayloadClaim{}, false, fmt.Errorf("get finalized xmr alias event: %w", eventErr)
-			}
-		} else if !errors.Is(observedErr, leveldb.ErrNotFound) {
-			return signedTxPayloadClaim{}, false, fmt.Errorf("get finalized xmr transaction index: %w", observedErr)
+			replayedFinal = !found || committed.TxHash != observedTxHash
 		}
 	}
 	batch := new(leveldb.Batch)

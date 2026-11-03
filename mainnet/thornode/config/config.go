@@ -1101,6 +1101,9 @@ type BifrostBlockScannerConfiguration struct {
 	DBPath                     string        `mapstructure:"db_path"`
 	ChainID                    common.Chain  `mapstructure:"chain_id"`
 
+	// ObservationReadinessTimeout bounds canonical evidence work; it does not extend evidence freshness.
+	ObservationReadinessTimeout time.Duration `mapstructure:"observation_readiness_timeout"`
+
 	// ScanBlocks indicates whether mempool transactions should be scanned.
 	ScanMemPool bool `mapstructure:"scan_mempool"`
 

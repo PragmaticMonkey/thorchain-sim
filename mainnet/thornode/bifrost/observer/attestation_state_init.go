@@ -75,16 +75,27 @@ func (s *AttestationGossip) sendAttestationState(stream network.Stream) {
 	// admission later; no transport operation holds a cleanup reader.
 	s.mu.Lock()
 
+	// State-transfer records are independent and the receiver verifies and
+	// inserts each attestation separately, so their map traversal order is not
+	// canonicalized. AttestationsCopy omits committed evidence; a cached state
+	// with no remaining transferable evidence is therefore expected and skipped.
+	// Map-owned states always have a valid item and evidence: publication happens
+	// only after validation, and pooling happens only after map deletion.
 	// Collect all QuorumTxs
 	allQuorumTxs := make([]*common.QuorumTx, 0, len(s.observedTxs))
 	for k, ots := range s.observedTxs {
 		ots.mu.Lock()
+		attestations := ots.AttestationsCopy()
+		if len(attestations) == 0 {
+			ots.mu.Unlock()
+			continue
+		}
 
 		quorumTxs := &common.QuorumTx{
 			ObsTx:                  *ots.Item.ObservedTx,
 			Inbound:                k.Inbound,
 			AllowFutureObservation: k.AllowFutureObservation,
-			Attestations:           ots.AttestationsCopy(),
+			Attestations:           attestations,
 		}
 		allQuorumTxs = append(allQuorumTxs, quorumTxs)
 
@@ -94,6 +105,11 @@ func (s *AttestationGossip) sendAttestationState(stream network.Stream) {
 	allNetworkFees := make([]*common.QuorumNetworkFee, 0, len(s.networkFees))
 	for _, nf := range s.networkFees {
 		nf.mu.Lock()
+		attestations := nf.AttestationsCopy()
+		if len(attestations) == 0 {
+			nf.mu.Unlock()
+			continue
+		}
 		nfCopy := &common.NetworkFee{
 			Chain:           nf.Item.Chain,
 			Height:          nf.Item.Height,
@@ -102,7 +118,7 @@ func (s *AttestationGossip) sendAttestationState(stream network.Stream) {
 		}
 		allNetworkFees = append(allNetworkFees, &common.QuorumNetworkFee{
 			NetworkFee:   nfCopy,
-			Attestations: nf.AttestationsCopy(),
+			Attestations: attestations,
 		})
 		nf.mu.Unlock()
 	}
@@ -110,6 +126,11 @@ func (s *AttestationGossip) sendAttestationState(stream network.Stream) {
 	allSolvencies := make([]*common.QuorumSolvency, 0, len(s.solvencies))
 	for _, solvency := range s.solvencies {
 		solvency.mu.Lock()
+		attestations := solvency.AttestationsCopy()
+		if len(attestations) == 0 {
+			solvency.mu.Unlock()
+			continue
+		}
 		sCopy := &common.Solvency{
 			Id:     solvency.Item.Id,
 			Chain:  solvency.Item.Chain,
@@ -119,7 +140,7 @@ func (s *AttestationGossip) sendAttestationState(stream network.Stream) {
 		}
 		allSolvencies = append(allSolvencies, &common.QuorumSolvency{
 			Solvency:     sCopy,
-			Attestations: solvency.AttestationsCopy(),
+			Attestations: attestations,
 		})
 		solvency.mu.Unlock()
 	}
@@ -127,13 +148,18 @@ func (s *AttestationGossip) sendAttestationState(stream network.Stream) {
 	allErrataTxs := make([]*common.QuorumErrataTx, 0, len(s.errataTxs))
 	for _, errataTx := range s.errataTxs {
 		errataTx.mu.Lock()
+		attestations := errataTx.AttestationsCopy()
+		if len(attestations) == 0 {
+			errataTx.mu.Unlock()
+			continue
+		}
 		eTxCopy := &common.ErrataTx{
 			Chain: errataTx.Item.Chain,
 			Id:    errataTx.Item.Id,
 		}
 		allErrataTxs = append(allErrataTxs, &common.QuorumErrataTx{
 			ErrataTx:     eTxCopy,
-			Attestations: errataTx.AttestationsCopy(),
+			Attestations: attestations,
 		})
 		errataTx.mu.Unlock()
 	}
@@ -141,13 +167,18 @@ func (s *AttestationGossip) sendAttestationState(stream network.Stream) {
 	allPriceFeeds := make([]*common.QuorumPriceFeed, 0, len(s.priceFeeds))
 	for _, priceFeed := range s.priceFeeds {
 		priceFeed.mu.Lock()
+		attestations := priceFeed.AttestationsCopy()
+		if len(attestations) == 0 {
+			priceFeed.mu.Unlock()
+			continue
+		}
 		pfCopy := &common.PriceFeed{
 			Time:  priceFeed.Item.Time,
 			Rates: priceFeed.Item.Rates,
 		}
 		allPriceFeeds = append(allPriceFeeds, &common.QuorumPriceFeed{
 			PriceFeed:    pfCopy,
-			Attestations: priceFeed.AttestationsCopy(),
+			Attestations: attestations,
 		})
 		priceFeed.mu.Unlock()
 	}
@@ -282,7 +313,7 @@ func (s *AttestationGossip) sendAttestationStateBatch(stream network.Stream, bat
 		kept := batch.QuoTxs[:0]
 		for _, tx := range batch.QuoTxs {
 			if tx.ObsTx.Tx.Chain.Equals(common.XMRChain) {
-				if !s.admitXMRObservationLocked(tx.ObsTx) {
+				if !s.admitXMRObservationLocked(tx.ObsTx, tx.Inbound) {
 					continue
 				}
 			}
@@ -450,10 +481,15 @@ func (s *AttestationGossip) receiveBatchedAttestationState(stream network.Stream
 
 func (s *AttestationGossip) processAttestationStateBatch(logger zerolog.Logger, batch common.QuorumState) {
 	ctx := context.TODO()
+	// This batch came from a peer. Ignore malformed nil records at the trust
+	// boundary rather than letting one bad entry panic the stream worker.
 	for _, qt := range batch.QuoTxs {
+		if qt == nil {
+			continue
+		}
 		for _, att := range qt.Attestations {
 			logger.Debug().Msg("handling attestation from peer state dump")
-			s.handleObservedTxAttestation(ctx, common.AttestTx{
+			s.handleActiveObservedTxAttestation(ctx, common.AttestTx{
 				ObsTx:                  qt.ObsTx,
 				Inbound:                qt.Inbound,
 				Attestation:            att,
@@ -462,36 +498,48 @@ func (s *AttestationGossip) processAttestationStateBatch(logger zerolog.Logger, 
 		}
 	}
 	for _, nf := range batch.QuoNetworkFees {
+		if nf == nil {
+			continue
+		}
 		for _, att := range nf.Attestations {
 			logger.Debug().Msg("handling network fee from peer state dump")
-			s.handleNetworkFeeAttestation(ctx, common.AttestNetworkFee{
+			s.handleActiveNetworkFeeAttestation(ctx, common.AttestNetworkFee{
 				NetworkFee:  nf.NetworkFee,
 				Attestation: att,
 			})
 		}
 	}
 	for _, solvency := range batch.QuoSolvencies {
+		if solvency == nil {
+			continue
+		}
 		for _, att := range solvency.Attestations {
 			logger.Debug().Msg("handling solvency from peer state dump")
-			s.handleSolvencyAttestation(ctx, common.AttestSolvency{
+			s.handleActiveSolvencyAttestation(ctx, common.AttestSolvency{
 				Solvency:    solvency.Solvency,
 				Attestation: att,
 			})
 		}
 	}
 	for _, errataTx := range batch.QuoErrataTxs {
+		if errataTx == nil {
+			continue
+		}
 		for _, att := range errataTx.Attestations {
 			logger.Debug().Msg("handling errata tx from peer state dump")
-			s.handleErrataAttestation(ctx, common.AttestErrataTx{
+			s.handleActiveErrataAttestation(ctx, common.AttestErrataTx{
 				ErrataTx:    errataTx.ErrataTx,
 				Attestation: att,
 			})
 		}
 	}
 	for _, priceFeed := range batch.QuoPriceFeeds {
+		if priceFeed == nil {
+			continue
+		}
 		for _, att := range priceFeed.Attestations {
 			logger.Debug().Msg("handling price feed from peer state dump")
-			s.handlePriceFeedAttestation(ctx, common.AttestPriceFeed{
+			s.handleActivePriceFeedAttestation(ctx, common.AttestPriceFeed{
 				PriceFeed:   priceFeed.PriceFeed,
 				Attestation: att,
 			})

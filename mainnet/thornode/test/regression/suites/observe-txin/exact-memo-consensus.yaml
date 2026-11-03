@@ -1,0 +1,140 @@
+{{ template "5-validators-btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+# Three exact observations plus one case-variant observation are four legacy
+# matches, but neither exact memo bucket has the four-of-five quorum.
+type: tx-observed-in
+signer: {{ addr_thor_cat }}
+txs:
+  - tx:
+      id: '{{ observe_txid 1 }}'
+      chain: BTC
+      from_address: {{ addr_btc_cat }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "100000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "+:BTC.BTC"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: tx-observed-in
+signer: {{ addr_thor_fox }}
+txs:
+  - tx:
+      id: '{{ observe_txid 1 }}'
+      chain: BTC
+      from_address: {{ addr_btc_cat }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "100000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "+:BTC.BTC"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: tx-observed-in
+signer: {{ addr_thor_pig }}
+txs:
+  - tx:
+      id: '{{ observe_txid 1 }}'
+      chain: BTC
+      from_address: {{ addr_btc_cat }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "100000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "+:BTC.BTC"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: tx-observed-in
+signer: {{ addr_thor_frog }}
+txs:
+  - tx:
+      id: '{{ observe_txid 1 }}'
+      chain: BTC
+      from_address: {{ addr_btc_cat }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "100000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "+:btc.btc"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+# The case-mutated vote must remain in a separate bucket and must not execute
+# the inbound transaction.
+type: check
+endpoint: http://localhost:1317/thorchain/tx/details/{{ observe_txid 1 }}
+asserts:
+  - (.consensus_height // 0) == 0
+  - (.finalised_height // 0) == 0
+  - (.tx.tx.id // "") == ""
+  - .txs | length == 2
+  - '[.txs[] | select(.tx.memo == "+:BTC.BTC") | .signers | length] == [3]'
+  - '[.txs[] | select(.tx.memo == "+:btc.btc") | .signers | length] == [1]'
+---
+# A fourth byte-exact observation reaches quorum for the canonical memo.
+type: tx-observed-in
+signer: {{ addr_thor_goat }}
+txs:
+  - tx:
+      id: '{{ observe_txid 1 }}'
+      chain: BTC
+      from_address: {{ addr_btc_cat }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "100000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "+:BTC.BTC"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tx/details/{{ observe_txid 1 }}
+asserts:
+  - .consensus_height > 0
+  - .finalised_height > 0
+  - .tx.tx.memo == "+:BTC.BTC"
+  - .tx.signers | length == 4
+  - .txs | length == 2
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tx/{{ observe_txid 1 }}
+asserts:
+  - .observed_tx.tx.memo == "+:BTC.BTC"
+  - .observed_tx.status == "done"

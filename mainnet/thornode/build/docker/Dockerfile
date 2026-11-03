@@ -46,6 +46,10 @@ ARG COMMIT=unknown
 
 RUN make install
 
+# Fail the build if the node binary is not a position-independent executable.
+# hadolint ignore=DL4006
+RUN readelf -h /go/bin/thornode | grep -q "Type:.*DYN" && readelf -l /go/bin/thornode | grep -q INTERP
+
 ########################################################################################
 # Runtime
 ########################################################################################

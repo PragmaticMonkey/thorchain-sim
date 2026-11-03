@@ -115,12 +115,19 @@ func GetParties(keys []string, localPartyKey string) (btss.SortedPartyIDs, *btss
 	var localPartyID *btss.PartyID
 	var unSortedPartiesID []*btss.PartyID
 	sort.Strings(keys)
+	seenKeys := make(map[string]struct{}, len(keys))
 	for idx, item := range keys {
 		pk, err := sdk.UnmarshalPubKey(sdk.AccPK, item) // nolint:staticcheck
 		if err != nil {
 			return nil, nil, fmt.Errorf("fail to get account pub key address(%s): %w", item, err)
 		}
 		key := new(big.Int).SetBytes(pk.Bytes())
+		// tss-lib requires party keys to be distinct; reject a duplicate here
+		// rather than letting it surface as a panic in tss.NewParameters
+		if _, ok := seenKeys[key.String()]; ok {
+			return nil, nil, fmt.Errorf("duplicate party key(%s)", item)
+		}
+		seenKeys[key.String()] = struct{}{}
 		// Set up the parameters
 		// Note: The `id` and `moniker` fields are for convenience to allow you to easily track participants.
 		// The `id` should be a unique string representing this party in the network and `moniker` can be anything (even left blank).

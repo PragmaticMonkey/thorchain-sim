@@ -217,6 +217,11 @@ func (m *MockThorchainBridge) GetObservedTxVoter(txID string) (*types.QueryObser
 	return nil, nil
 }
 
+func (m *MockThorchainBridge) GetObservedTxVoterUncached(txID string) (*types.QueryObservedTxVoter, bool, error) {
+	voter, err := m.GetObservedTxVoter(txID)
+	return voter, voter != nil, err
+}
+
 func (m *MockThorchainBridge) GetObservedTxOutVoter(txID string) (*types.QueryObservedTxVoter, error) {
 	return m.GetObservedTxVoter(txID)
 }

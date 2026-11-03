@@ -11,6 +11,14 @@ const (
 	MimirKeyWasmMinGasPrice           = "WasmMinGasPrice"
 	MimirKeyScheduledMigration        = "ScheduledMigration"
 	MimirKeyDisableTSSSignerFiltering = "DisableTSSSignerFiltering"
+	// Any positive value immediately halts new ordinary keygen failure reports
+	// from Bifrost and Asgard failure-blame penalties on THORNode. Unset/0 permits
+	// both. THORNode still records incoming failure votes, resets Ready nodes and
+	// emits failure events. Retries, success handling and observation penalties
+	// are unchanged; already-applied penalties are not reversed.
+	// Enable only after every validator runs this release; older handlers ignore
+	// the key and would apply penalties that upgraded handlers skip.
+	MimirKeyHaltKeygenFailureReporting = "HaltKeygenFailureReporting"
 	// MimirKeySignatureRefreshBlocks tunes the bifrost vault keep-alive self-sign
 	// staleness threshold in THORChain blocks (read by bifrost only, never by
 	// consensus code). Unset defaults to ~1 day of blocks; 0 disables the keep-alive.

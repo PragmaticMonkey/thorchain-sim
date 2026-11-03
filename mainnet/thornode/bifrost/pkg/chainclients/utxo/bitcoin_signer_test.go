@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec"
@@ -60,6 +61,11 @@ type BitcoinSignerSuite struct {
 	keys   *thorclient.Keys
 
 	vinsUnspentFixtureAddress string
+	// txDetailsBody, when set, answers THORChain tx details queries.
+	txDetailsBody string
+	// rawTxBody, when set, answers getrawtransaction; rawTxCalls counts them.
+	rawTxBody  string
+	rawTxCalls int
 }
 
 var _ = Suite(&BitcoinSignerSuite{})
@@ -105,6 +111,9 @@ func (s *BitcoinSignerSuite) SetUpTest(c *C) {
 		case req.RequestURI == thorclient.ChainVersionEndpoint:
 			_, err := rw.Write([]byte(`{"current":"` + types2.GetCurrentVersion().String() + `"}`))
 			c.Assert(err, IsNil)
+		case strings.HasPrefix(req.RequestURI, "/thorchain/tx/details/") && s.txDetailsBody != "":
+			_, err := rw.Write([]byte(s.txDetailsBody))
+			c.Assert(err, IsNil)
 		default:
 			r := struct {
 				Method string `json:"method"`
@@ -128,6 +137,12 @@ func (s *BitcoinSignerSuite) SetUpTest(c *C) {
 			case "getblock":
 				httpTestHandler(c, rw, "../../../../test/fixtures/btc/block.json")
 			case "getrawtransaction":
+				s.rawTxCalls++
+				if s.rawTxBody != "" {
+					_, err = rw.Write([]byte(s.rawTxBody))
+					c.Assert(err, IsNil)
+					return
+				}
 				httpTestHandler(c, rw, "../../../../test/fixtures/btc/tx.json")
 			case "getinfo":
 				httpTestHandler(c, rw, "../../../../test/fixtures/btc/getinfo.json")
@@ -672,4 +687,101 @@ func (s *BitcoinSignerSuite) TestToAddressCanNotRoundTripShouldBlock(c *C) {
 	buf, _, _, err := s.client.SignTx(txOutItem, 1)
 	c.Assert(err, IsNil)
 	c.Assert(buf, IsNil)
+}
+
+// destinationKeysignMock signs the actual digest so allowed cases exercise script
+// verification, while the counter proves refused cases never join keysign.
+type destinationKeysignMock struct {
+	tss.MockThorchainKeyManager
+	privateKey *btcec.PrivateKey
+	calls      atomic.Int64
+}
+
+func (m *destinationKeysignMock) RemoteSign(msg []byte, _ common.SigningAlgo, _ string, _ int64) ([]byte, []byte, error) {
+	m.calls.Add(1)
+	sig, err := m.privateKey.Sign(msg)
+	if err != nil {
+		return nil, nil, err
+	}
+	result := make([]byte, 64)
+	sig.R.FillBytes(result[:32])
+	sig.S.FillBytes(result[32:])
+	return result, nil, nil
+}
+
+type signerDestinationCase struct {
+	name    string
+	address string
+	allowed bool
+}
+
+func checkSignerDestinations(c *C, client *Client, cases []signerDestinationCase) {
+	keyBytes, err := hex.DecodeString("b404c5ec58116b5f0fe13464a92e46626fc5db130e418cbce98df86ffe9317c5")
+	c.Assert(err, IsNil)
+	privateKey, _ := btcec.PrivKeyFromBytes(btcec.S256(), keyBytes)
+	vaultPubKey, err := bech32AccountPubKey(privateKey)
+	c.Assert(err, IsNil)
+	c.Assert(vaultPubKey.Equals(client.nodePubKey), Equals, false)
+	signer := &destinationKeysignMock{privateKey: privateKey}
+	client.tssKeySigner = signer
+	inHash := thorchain.GetRandomTxHash()
+	asset := client.cfg.ChainID.GetGasAsset()
+	for _, test := range cases {
+		tx := stypes.TxOutItem{
+			Chain:       client.cfg.ChainID,
+			ToAddress:   common.Address(test.address),
+			VaultPubKey: vaultPubKey,
+			Coins:       common.Coins{common.NewCoin(asset, cosmos.NewUint(100000000))},
+			MaxGas:      common.Gas{common.NewCoin(asset, cosmos.NewUint(1000))},
+			InHash:      inHash,
+			Memo:        "OUT:" + inHash.String(),
+		}
+		checkpoints := [][]byte{nil}
+		if !test.allowed {
+			// A refused destination must stand down before checkpoint decoding too.
+			checkpoints = append(checkpoints, []byte("{"))
+		}
+		for _, checkpoint := range checkpoints {
+			tx.Checkpoint = checkpoint
+			signer.calls.Store(0)
+			signed, retry, observed, signErr := client.SignTx(tx, 1)
+			info := Commentf("%s: %s, checkpoint=%q", test.name, test.address, checkpoint)
+			c.Check(signErr, IsNil, info)
+			c.Check(retry, IsNil, info)
+			if test.allowed {
+				c.Check(len(signed) > 0, Equals, true, info)
+				c.Check(observed, NotNil, info)
+				c.Check(signer.calls.Load() > 0, Equals, true, info)
+			} else {
+				c.Check(signed, IsNil, info)
+				c.Check(observed, IsNil, info)
+				c.Check(signer.calls.Load(), Equals, int64(0), info)
+			}
+		}
+	}
+}
+
+func (s *BitcoinSignerSuite) TestSignTxDestinationNetwork(c *C) {
+	params := s.client.getChainCfgBTC()
+	pkh, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), params)
+	c.Assert(err, IsNil)
+	sh, err := btcutil.NewAddressScriptHashFromHash(make([]byte, 20), params)
+	c.Assert(err, IsNil)
+	wpkh, err := btcutil.NewAddressWitnessPubKeyHash(make([]byte, 20), params)
+	c.Assert(err, IsNil)
+	wsh, err := btcutil.NewAddressWitnessScriptHash(make([]byte, 32), params)
+	c.Assert(err, IsNil)
+	tr, err := btcutil.NewAddressTaproot(make([]byte, 32), params)
+	c.Assert(err, IsNil)
+	foreign, err := btcutil.NewAddressWitnessPubKeyHash(make([]byte, 20), &btcchaincfg.SimNetParams)
+	c.Assert(err, IsNil)
+	checkSignerDestinations(c, s.client, []signerDestinationCase{
+		{"foreign P2WPKH", foreign.String(), false},
+		{"P2PKH", pkh.String(), true},
+		{"P2SH", sh.String(), true},
+		{"P2WPKH", wpkh.String(), true},
+		{"P2WSH", wsh.String(), true},
+		{"P2TR", tr.String(), true},
+		{"uppercase P2WPKH", strings.ToUpper(wpkh.String()), true},
+	})
 }

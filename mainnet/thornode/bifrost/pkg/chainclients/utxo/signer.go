@@ -115,6 +115,17 @@ func (c *Client) SignTx(tx stypes.TxOutItem, thorchainHeight int64) ([]byte, []b
 		return nil, nil, nil, nil
 	}
 
+	// skip outbounds that a vault has already paid, whatever vault this attempt
+	// is scheduled on
+	if existing, found := c.existingOutboundPayment(tx); found != signercache.LookupNotFound {
+		c.log.Warn().
+			Str("existing_tx", existing).
+			Bool("confirmed_live", found == signercache.LookupFound).
+			Interface("tx", tx).
+			Msg("outbound already paid by a live transaction or could not be ruled out, not signing")
+		return nil, nil, nil, nil
+	}
+
 	sourceScript, err := c.getSourceScript(tx)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("fail to get source pay to address script: %w", err)
@@ -178,6 +189,30 @@ func (c *Client) SignTx(tx stypes.TxOutItem, thorchainHeight int64) ([]byte, []b
 	// verify address
 	if !strings.EqualFold(outputAddrStr, tx.ToAddress.String()) {
 		c.log.Info().Msgf("output address: %s, to address: %s can't roundtrip", outputAddrStr, tx.ToAddress.String())
+		return nil, nil, nil, nil
+	}
+	// Registered segwit prefixes can decode and roundtrip on the wrong network.
+	validForNet := true
+	switch c.cfg.ChainID {
+	case common.BTCChain:
+		addr, ok := outputAddr.(btcutil.Address)
+		validForNet = ok && addr.IsForNet(c.getChainCfgBTC())
+	case common.LTCChain:
+		addr, ok := outputAddr.(ltcutil.Address)
+		validForNet = ok && addr.IsForNet(c.getChainCfgLTC())
+	case common.DOGEChain:
+		addr, ok := outputAddr.(dogutil.Address)
+		validForNet = ok && addr.IsForNet(c.getChainCfgDOGE())
+		// dogutil decodes Bitcoin-style segwit, but Dogecoin has no native segwit.
+		switch outputAddr.(type) {
+		case *dogutil.AddressWitnessPubKeyHash, *dogutil.AddressWitnessScriptHash:
+			validForNet = false
+		default:
+		}
+	default: // BCH and ZEC keep their existing address checks.
+	}
+	if !validForNet {
+		c.log.Warn().Interface("tx", tx).Msg("refusing outbound destination for unsupported chain network")
 		return nil, nil, nil, nil
 	}
 	switch outputAddr.(type) {

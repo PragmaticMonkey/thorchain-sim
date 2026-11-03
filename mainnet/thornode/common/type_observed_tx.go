@@ -183,20 +183,7 @@ func (m ObservedTx) Equals(tx2 ObservedTx) bool {
 	if !m.HasEquivalentCanonicalMinedHeight(tx2) {
 		return false
 	}
-	if !strings.EqualFold(m.Aggregator, tx2.Aggregator) {
-		return false
-	}
-	if !strings.EqualFold(m.AggregatorTarget, tx2.AggregatorTarget) {
-		return false
-	}
-	emptyAmt := cosmos.ZeroUint()
-	if m.AggregatorTargetLimit == nil {
-		m.AggregatorTargetLimit = &emptyAmt
-	}
-	if tx2.AggregatorTargetLimit == nil {
-		tx2.AggregatorTargetLimit = &emptyAmt
-	}
-	if !m.AggregatorTargetLimit.Equal(*tx2.AggregatorTargetLimit) {
+	if !m.HasEquivalentAggregator(tx2) {
 		return false
 	}
 	if !spentOutputRefsEqual(m.SpentOutputRefs, tx2.SpentOutputRefs) {
@@ -212,6 +199,51 @@ func (m ObservedTx) Equals(tx2 ObservedTx) bool {
 		return false
 	}
 	return true
+}
+
+// HasEquivalentAggregator compares the aggregator metadata that
+// CommonOutboundTxHandler authorizes against. Both the voter's candidate
+// partitioning (Equals) and the consensus tally (EqualsConsensus) must use it,
+// or a first-inserted candidate can inherit quorum for metadata nobody voted for
+// and a legitimate outbound gets slashed as unauthorized.
+func (m ObservedTx) HasEquivalentAggregator(tx2 ObservedTx) bool {
+	// Deterministic case-insensitive comparison, matching the convention at
+	// x/thorchain/handler_common_outbound.go: this is the same consensus path and
+	// must not disagree with the authorization check there.
+	// The identical-string case is the overwhelmingly common one and is worth a
+	// fast path: getConsensusTx tallies candidates in an O(n^2) loop and every
+	// Byzantine node can add a candidate, while ToLower allocates for the
+	// mixed-case checksummed addresses these fields normally hold. a == b
+	// trivially implies ToLower(a) == ToLower(b), so semantics are unchanged.
+	if !equalASCIIFold(m.Aggregator, tx2.Aggregator) {
+		return false
+	}
+	if !equalASCIIFold(m.AggregatorTarget, tx2.AggregatorTarget) {
+		return false
+	}
+	return aggregatorTargetLimit(m.AggregatorTargetLimit).Equal(aggregatorTargetLimit(tx2.AggregatorTargetLimit))
+}
+
+// equalASCIIFold reports whether a and b are equal under strings.ToLower, without
+// allocating when they are already identical.
+func equalASCIIFold(a, b string) bool {
+	if a == b {
+		return true
+	}
+	// nolint:staticcheck // SA6005: ToLower is intentionally used instead of EqualFold for determinism
+	return strings.ToLower(a) == strings.ToLower(b)
+}
+
+// aggregatorTargetLimit treats an absent limit as zero, without mutating the
+// caller. A non-nil pointer to a zero-value cosmos.Uint carries a nil big.Int
+// (what an empty encoded field unmarshals to) and would panic in Equal, so it
+// is treated as absent too -- these comparisons run inside observed-tx handlers
+// where a panic halts the chain.
+func aggregatorTargetLimit(u *cosmos.Uint) cosmos.Uint {
+	if u == nil || u.IsNil() {
+		return cosmos.ZeroUint()
+	}
+	return *u
 }
 
 func (m ObservedTx) HasEquivalentSpentOutputRefs(tx2 ObservedTx) bool {
@@ -248,6 +280,7 @@ func (m ObservedTx) HasEquivalentCanonicalMinedHeight(tx2 ObservedTx) bool {
 func (m ObservedTx) EqualsConsensus(tx2 ObservedTx) bool {
 	return m.ObservedPubKey.Equals(tx2.ObservedPubKey) &&
 		m.Tx.EqualsEx(tx2.Tx) &&
+		m.HasEquivalentAggregator(tx2) &&
 		m.HasEquivalentSpentOutputRefs(tx2) &&
 		m.HasEquivalentXMRTxKey(tx2) &&
 		m.HasEquivalentCanonicalMinedHeight(tx2)
@@ -256,6 +289,7 @@ func (m ObservedTx) EqualsConsensus(tx2 ObservedTx) bool {
 func (m ObservedTx) EqualsConsensusIgnoreGas(tx2 ObservedTx) bool {
 	return m.ObservedPubKey.Equals(tx2.ObservedPubKey) &&
 		m.Tx.EqualsExIgnoreGas(tx2.Tx) &&
+		m.HasEquivalentAggregator(tx2) &&
 		m.HasEquivalentSpentOutputRefs(tx2) &&
 		m.HasEquivalentXMRTxKey(tx2) &&
 		m.HasEquivalentCanonicalMinedHeight(tx2)

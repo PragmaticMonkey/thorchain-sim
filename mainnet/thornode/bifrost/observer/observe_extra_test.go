@@ -21,6 +21,7 @@ import (
 	. "gopkg.in/check.v1"
 
 	"gitlab.com/thorchain/thornode/v3/bifrost/metrics"
+	"gitlab.com/thorchain/thornode/v3/bifrost/p2p/conversion"
 	"gitlab.com/thorchain/thornode/v3/bifrost/pkg/chainclients"
 	"gitlab.com/thorchain/thornode/v3/bifrost/pubkeymanager"
 	"gitlab.com/thorchain/thornode/v3/bifrost/thorclient/types"
@@ -1525,7 +1526,7 @@ func (s *ObserveExtraSuite) TestHandleQuorumTxCommittedWithOurAttestation(c *C) 
 		logger:                            log.Logger,
 		pubKey:                            pubKey,
 		observedTxs:                       make(map[txKey]*AttestationState[*attestableObservedTx]),
-		observerHandleObservedTxCommitted: obs.handleObservedTxCommitted,
+		observerHandleObservedTxCommitted: obs.acceptObservedTxCommitted,
 	}
 
 	// Create a QuorumTx with our attestation
@@ -1724,6 +1725,10 @@ func (s *ObserveExtraSuite) TestAttestationStateAddAttestationInvalidItem(c *C) 
 
 func newTestAttestationGossip(c *C, peers []peer.ID) (*AttestationGossip, *MockGRPCClient) {
 	privKey := secp256k1.GenPrivKey()
+	selfPeer, err := conversion.GetPeerIDFromSecp256PubKey(privKey.PubKey().Bytes())
+	c.Assert(err, IsNil)
+	peers = append([]peer.ID(nil), peers...)
+	peers[0] = selfPeer
 
 	grpcClient := &MockGRPCClient{
 		sendQuorumTxFunc: func(ctx context.Context, tx *common.QuorumTx, opts ...grpc.CallOption) (*ebifrost.SendQuorumTxResult, error) {
@@ -1834,14 +1839,8 @@ func (s *ObserveExtraSuite) TestAttestObservedTxPropagatesAllowFutureObservation
 	err := ag.AttestObservedTx(context.Background(), tx, false, true)
 	c.Assert(err, IsNil)
 
-	key := txKey{
-		Chain:                  tx.Tx.Chain,
-		ID:                     tx.Tx.ID,
-		UniqueHash:             tx.Tx.Hash(0),
-		AllowFutureObservation: true,
-		Finalized:              tx.IsFinal(),
-		Inbound:                false,
-	}
+	key, keyErr := observedTxKey(*tx, false, true)
+	c.Assert(keyErr, IsNil)
 
 	// Future observations must use a distinct key, otherwise they collide with
 	// normal outbound observations for the same transaction.
@@ -2050,13 +2049,17 @@ func (s *ObserveExtraSuite) TestHandleObservedTxAttestationSupermajority(c *C) {
 		BlockHeight:    100,
 		FinaliseHeight: 100,
 	}
+	signable, err := obsTx.GetSignablePayloadWithInbound(true)
+	c.Assert(err, IsNil)
+	signature, err := ag.privKey.Sign(signable)
+	c.Assert(err, IsNil)
 
 	msg := common.AttestTx{
 		ObsTx:   obsTx,
 		Inbound: true,
 		Attestation: &common.Attestation{
 			PubKey:    ag.pubKey,
-			Signature: []byte("sig1"),
+			Signature: signature,
 		},
 	}
 
@@ -2078,16 +2081,21 @@ func (s *ObserveExtraSuite) TestHandleNetworkFeeAttestationSupermajority(c *C) {
 	ag.activeVals = map[peer.ID]bool{"self": true}
 	ag.avMu.Unlock()
 
+	networkFee := &common.NetworkFee{
+		Chain:           common.BTCChain,
+		Height:          100,
+		TransactionSize: 250,
+		TransactionRate: 10,
+	}
+	signable, err := networkFee.GetSignablePayload()
+	c.Assert(err, IsNil)
+	signature, err := ag.privKey.Sign(signable)
+	c.Assert(err, IsNil)
 	msg := common.AttestNetworkFee{
-		NetworkFee: &common.NetworkFee{
-			Chain:           common.BTCChain,
-			Height:          100,
-			TransactionSize: 250,
-			TransactionRate: 10,
-		},
+		NetworkFee: networkFee,
 		Attestation: &common.Attestation{
 			PubKey:    ag.pubKey,
-			Signature: []byte("sig1"),
+			Signature: signature,
 		},
 	}
 
@@ -2108,17 +2116,21 @@ func (s *ObserveExtraSuite) TestHandleSolvencyAttestationSupermajority(c *C) {
 	ag.activeVals = map[peer.ID]bool{"self": true}
 	ag.avMu.Unlock()
 
+	solvency := &common.Solvency{
+		Chain:  common.BTCChain,
+		Height: 200,
+		PubKey: stypes.GetRandomPubKey(),
+		Coins:  common.Coins{common.NewCoin(common.BTCAsset, cosmos.NewUint(1000))},
+	}
+	signable, err := solvency.GetSignablePayload()
+	c.Assert(err, IsNil)
+	signature, err := ag.privKey.Sign(signable)
+	c.Assert(err, IsNil)
 	msg := common.AttestSolvency{
-		Solvency: &common.Solvency{
-			Id:     "sol1",
-			Chain:  common.BTCChain,
-			Height: 200,
-			PubKey: stypes.GetRandomPubKey(),
-			Coins:  common.Coins{common.NewCoin(common.BTCAsset, cosmos.NewUint(1000))},
-		},
+		Solvency: solvency,
 		Attestation: &common.Attestation{
 			PubKey:    ag.pubKey,
-			Signature: []byte("sig1"),
+			Signature: signature,
 		},
 	}
 
@@ -2139,14 +2151,19 @@ func (s *ObserveExtraSuite) TestHandleErrataAttestationSupermajority(c *C) {
 	ag.activeVals = map[peer.ID]bool{"self": true}
 	ag.avMu.Unlock()
 
+	errata := &common.ErrataTx{
+		Chain: common.BTCChain,
+		Id:    "errata1",
+	}
+	signable, err := errata.GetSignablePayload()
+	c.Assert(err, IsNil)
+	signature, err := ag.privKey.Sign(signable)
+	c.Assert(err, IsNil)
 	msg := common.AttestErrataTx{
-		ErrataTx: &common.ErrataTx{
-			Chain: common.BTCChain,
-			Id:    "errata1",
-		},
+		ErrataTx: errata,
 		Attestation: &common.Attestation{
 			PubKey:    ag.pubKey,
-			Signature: []byte("sig1"),
+			Signature: signature,
 		},
 	}
 
@@ -2205,11 +2222,10 @@ func (s *ObserveExtraSuite) TestSendObservedTxAttestationsNoUnsent(c *C) {
 		Tx: common.Tx{ID: "tx1", Chain: common.BTCChain},
 	}
 
-	pool := NewAttestationStatePool[*attestableObservedTx]()
-	state := pool.NewAttestationState(&attestableObservedTx{ObservedTx: &obsTx})
-	// No attestations added - should be a no-op
-
-	ag.sendObservedTxAttestationsToThornode(context.Background(), obsTx, state, true, false, true)
+	key, err := observedTxKey(obsTx, true, false)
+	c.Assert(err, IsNil)
+	// No state exists, so delivery should be a no-op.
+	ag.deliverObservedTxAttestations(context.Background(), key, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -2231,7 +2247,7 @@ func (s *ObserveExtraSuite) TestSendNetworkFeeAttestationsSuccess(c *C) {
 		{attestation: &common.Attestation{PubKey: []byte("pk1"), Signature: []byte("sig1")}, sent: false},
 	}
 
-	ag.sendNetworkFeeAttestationsToThornode(context.Background(), nf, state, true)
+	ag.sendNetworkFeeAttestationsToThornode(context.Background(), nf, state.UnsentAttestations())
 	c.Assert(sent, Equals, true)
 }
 
@@ -2254,7 +2270,7 @@ func (s *ObserveExtraSuite) TestSendSolvencyAttestationsSuccess(c *C) {
 		{attestation: &common.Attestation{PubKey: []byte("pk1"), Signature: []byte("sig1")}, sent: false},
 	}
 
-	ag.sendSolvencyAttestationsToThornode(context.Background(), sol, state, true)
+	ag.sendSolvencyAttestationsToThornode(context.Background(), sol, state.UnsentAttestations())
 	c.Assert(sent, Equals, true)
 }
 
@@ -2277,7 +2293,7 @@ func (s *ObserveExtraSuite) TestSendErrataAttestationsSuccess(c *C) {
 		{attestation: &common.Attestation{PubKey: []byte("pk1"), Signature: []byte("sig1")}, sent: false},
 	}
 
-	ag.sendErrataAttestationsToThornode(context.Background(), errata, state, true)
+	ag.sendErrataAttestationsToThornode(context.Background(), errata, state.UnsentAttestations())
 	c.Assert(sent, Equals, true)
 }
 
@@ -2330,13 +2346,8 @@ func (s *ObserveExtraSuite) TestHandleQuorumTxCommittedWithState(c *C) {
 	}
 
 	// Add the observed tx to state first
-	k := txKey{
-		Chain:      obsTx.Tx.Chain,
-		ID:         obsTx.Tx.ID,
-		UniqueHash: obsTx.Tx.Hash(obsTx.BlockHeight),
-		Finalized:  obsTx.IsFinal(),
-		Inbound:    true,
-	}
+	k, keyErr := observedTxKey(obsTx, true, false)
+	c.Assert(keyErr, IsNil)
 
 	state := ag.observedTxsPool.NewAttestationState(&attestableObservedTx{ObservedTx: &obsTx, inbound: true})
 	state.attestations = []attestationSentState{
@@ -2480,7 +2491,7 @@ func (s *ObserveExtraSuite) TestProcessAttestationStateBatch(c *C) {
 		},
 		QuoSolvencies: []*common.QuorumSolvency{
 			{
-				Solvency:     &common.Solvency{Id: "sol_batch", Chain: common.BTCChain, Height: 100},
+				Solvency:     &common.Solvency{Chain: common.BTCChain, Height: 100},
 				Attestations: []*common.Attestation{{PubKey: []byte("pk3"), Signature: []byte("sig3")}},
 			},
 		},
@@ -2491,6 +2502,16 @@ func (s *ObserveExtraSuite) TestProcessAttestationStateBatch(c *C) {
 			},
 		},
 	}
+	signStateItem := func(payload []byte, err error) *common.Attestation {
+		c.Assert(err, IsNil)
+		signature, signErr := ag.privKey.Sign(payload)
+		c.Assert(signErr, IsNil)
+		return &common.Attestation{PubKey: ag.pubKey, Signature: signature}
+	}
+	batch.QuoTxs[0].Attestations[0] = signStateItem(batch.QuoTxs[0].ObsTx.GetSignablePayloadWithInbound(false))
+	batch.QuoNetworkFees[0].Attestations[0] = signStateItem(batch.QuoNetworkFees[0].NetworkFee.GetSignablePayload())
+	batch.QuoSolvencies[0].Attestations[0] = signStateItem(batch.QuoSolvencies[0].Solvency.GetSignablePayload())
+	batch.QuoErrataTxs[0].Attestations[0] = signStateItem(batch.QuoErrataTxs[0].ErrataTx.GetSignablePayload())
 
 	ag.processAttestationStateBatch(log.Logger, batch)
 
@@ -2545,6 +2566,10 @@ func (s *ObserveExtraSuite) TestHandleObservedTxAttestationFutureObservation(c *
 		FinaliseHeight: 100,
 		ObservedPubKey: stypes.GetRandomPubKey(),
 	}
+	signable, err := obsTx.GetSignablePayloadWithInbound(true)
+	c.Assert(err, IsNil)
+	signature, err := ag.privKey.Sign(signable)
+	c.Assert(err, IsNil)
 
 	msg := common.AttestTx{
 		ObsTx:                  obsTx,
@@ -2552,7 +2577,7 @@ func (s *ObserveExtraSuite) TestHandleObservedTxAttestationFutureObservation(c *
 		AllowFutureObservation: true,
 		Attestation: &common.Attestation{
 			PubKey:    ag.pubKey,
-			Signature: []byte("sig1"),
+			Signature: signature,
 		},
 	}
 
@@ -2655,7 +2680,7 @@ func (s *ObserveExtraSuite) TestSendObservedTxAttestationsGrpcError(c *C) {
 	}
 
 	// Should log error but not panic
-	ag.sendObservedTxAttestationsToThornode(context.Background(), obsTx, state, true, false, true)
+	ag.sendObservedTxAttestationsToThornode(context.Background(), obsTx, state.UnsentAttestations(), true, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -2675,7 +2700,7 @@ func (s *ObserveExtraSuite) TestSendNetworkFeeAttestationsGrpcError(c *C) {
 		{attestation: &common.Attestation{PubKey: []byte("pk1"), Signature: []byte("sig1")}, sent: false},
 	}
 
-	ag.sendNetworkFeeAttestationsToThornode(context.Background(), nf, state, true)
+	ag.sendNetworkFeeAttestationsToThornode(context.Background(), nf, state.UnsentAttestations())
 }
 
 // ---------------------------------------------------------------------------
@@ -2695,7 +2720,7 @@ func (s *ObserveExtraSuite) TestSendSolvencyAttestationsGrpcError(c *C) {
 		{attestation: &common.Attestation{PubKey: []byte("pk1"), Signature: []byte("sig1")}, sent: false},
 	}
 
-	ag.sendSolvencyAttestationsToThornode(context.Background(), sol, state, true)
+	ag.sendSolvencyAttestationsToThornode(context.Background(), sol, state.UnsentAttestations())
 }
 
 // ---------------------------------------------------------------------------
@@ -2715,7 +2740,7 @@ func (s *ObserveExtraSuite) TestSendErrataAttestationsGrpcError(c *C) {
 		{attestation: &common.Attestation{PubKey: []byte("pk1"), Signature: []byte("sig1")}, sent: false},
 	}
 
-	ag.sendErrataAttestationsToThornode(context.Background(), errata, state, true)
+	ag.sendErrataAttestationsToThornode(context.Background(), errata, state.UnsentAttestations())
 }
 
 // ---------------------------------------------------------------------------

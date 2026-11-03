@@ -21,6 +21,8 @@ import (
 	"github.com/libp2p/go-libp2p-core/peer"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	. "gopkg.in/check.v1"
 
 	"gitlab.com/thorchain/thornode/v3/bifrost/metrics"
@@ -36,6 +38,7 @@ import (
 	"gitlab.com/thorchain/thornode/v3/common/cosmos"
 	"gitlab.com/thorchain/thornode/v3/config"
 	"gitlab.com/thorchain/thornode/v3/x/thorchain"
+	"gitlab.com/thorchain/thornode/v3/x/thorchain/ebifrost"
 	types2 "gitlab.com/thorchain/thornode/v3/x/thorchain/types"
 )
 
@@ -1047,4 +1050,97 @@ func (s *ObserverSuite) TestPeerConcurrencyLimits(c *C) {
 		c.Assert(exists, Equals, false)
 		peerMgr.mu.Unlock()
 	}
+}
+
+// The signer supplies a prefiltered mempool observation with zero confirmations.
+// Exercise the real queue, conversion, direction routing and delivery boundary,
+// then independently supply the target's mined pending and confirmed observations.
+func TestS22aMigrationInstantSourceAndMinedTarget(t *testing.T) {
+	for _, kind := range []string{"signer"} {
+		t.Run(kind, func(t *testing.T) {
+			ag, _, keys, client, _, _ := setupTestGossip(t)
+			ag.setActiveValidators(common.PubKeys{observerTestPubKey(t, keys.privKey)})
+			bridge, err := thorclient.NewThorchainBridge(config.BifrostClientConfiguration{
+				ChainID: "thorchain", ChainHost: "127.0.0.1",
+			}, nil, nil)
+			require.NoError(t, err)
+			var sent []common.QuorumTx
+			client.sendQuorumTxFunc = func(_ context.Context, tx *common.QuorumTx, _ ...grpc.CallOption) (*ebifrost.SendQuorumTxResult, error) {
+				sent = append(sent, *tx)
+				return &ebifrost.SendQuorumTxResult{}, nil
+			}
+			tx, target := s22aMigrationObservation(t)
+			sourceItem := &types.TxInItem{
+				BlockHeight: 100, Tx: tx.Tx.ID.String(), Memo: tx.Tx.Memo,
+				Sender: tx.Tx.FromAddress.String(), To: tx.Tx.ToAddress.String(),
+				Coins: tx.Tx.Coins, Gas: tx.Tx.Gas, ObservedVaultPubKey: tx.ObservedPubKey,
+				TxKey: observerTestHash("s22a-signer-tx-key"),
+			}
+			for _, ref := range tx.SpentOutputRefs {
+				copyRef := ref
+				sourceItem.SpentOutputRefs = append(sourceItem.SpentOutputRefs, &copyRef)
+			}
+			o := &Observer{
+				logger: ag.logger, thorchainBridge: bridge, attestationGossip: ag,
+				tssKeysignMetricMgr: metrics.NewTssKeysignMetricMgr(),
+				globalTxsQueue:      make(chan types.TxIn, 1),
+			}
+
+			o.ObserveSigned(types.TxIn{
+				Chain: common.XMRChain, TxArray: []*types.TxInItem{sourceItem},
+				MemPool: true, Filtered: true, ConfirmationRequired: 0, AllowFutureObservation: true,
+			})
+
+			instant := <-o.globalTxsQueue
+			instantHeight := TxInKey(&instant).height
+			converted, invalid, err := o.getThorchainTxIns(&instant, false, instantHeight)
+			require.NoError(t, err)
+			require.Empty(t, invalid)
+			inbound, outbound, err := bridge.GetInboundOutbound(converted)
+			require.NoError(t, err)
+			require.Empty(t, inbound, "source-vault self-observation must not create target credit")
+			require.Len(t, outbound, 1)
+			require.True(t, outbound[0].IsFinal(), "pin the existing instant-outbound representation")
+			sendDeckForTest(t, o, &instant, false, instantHeight)
+			require.Len(t, sent, 1)
+			require.False(t, sent[0].Inbound)
+			require.Equal(t, kind == "signer", sent[0].AllowFutureObservation)
+
+			targetItem := *sourceItem
+			targetItem.BlockHeight = 101
+			targetItem.ObservedVaultPubKey = target
+			targetItem.SpentOutputRefs, targetItem.TxKey = nil, ""
+			targetDeck := types.TxIn{
+				Chain: common.XMRChain, TxArray: []*types.TxInItem{&targetItem},
+				ConfirmationRequired: 10,
+			}
+			// The Monero policy floor is separately exercised with the real client.
+			finaliseHeight := TxInKey(&targetDeck).height
+			converted, invalid, err = o.getThorchainTxIns(&targetDeck, false, finaliseHeight)
+			require.NoError(t, err)
+			require.Empty(t, invalid)
+			inbound, outbound, err = bridge.GetInboundOutbound(converted)
+			require.NoError(t, err)
+			require.Len(t, inbound, 1)
+			require.Empty(t, outbound)
+			require.False(t, inbound[0].IsFinal())
+			sendDeckForTest(t, o, &targetDeck, false, finaliseHeight)
+			require.Len(t, sent, 1, "mined but pending target credit stays held")
+			sendDeckForTest(t, o, &targetDeck, true, finaliseHeight)
+			require.Len(t, sent, 2)
+			require.True(t, sent[1].Inbound)
+			require.True(t, sent[1].ObsTx.IsFinal())
+			require.Equal(t, int64(111), sent[1].ObsTx.BlockHeight)
+		})
+	}
+}
+
+// sendDeckForTest runs one deck through conversion and delivery as
+// processTxIns does, requiring that conversion rejects no item.
+func sendDeckForTest(t *testing.T, o *Observer, deck *types.TxIn, final bool, finaliseHeight int64) {
+	t.Helper()
+	txs, invalid, err := o.getThorchainTxIns(deck, final, finaliseHeight)
+	require.NoError(t, err)
+	require.Empty(t, invalid)
+	o.sendObservedTxs(txs, deck.AllowFutureObservation)
 }

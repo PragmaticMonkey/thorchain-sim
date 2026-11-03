@@ -215,6 +215,8 @@ type KeeperObservedTx interface {
 	GetObservedTxOutVoter(ctx cosmos.Context, hash common.TxID) (ObservedTxVoter, error)
 	SetObservedLink(ctx cosmos.Context, _, _ common.TxID)
 	GetObservedLink(ctx cosmos.Context, inhash common.TxID) []common.TxID
+	SetObservedConsensusLink(ctx cosmos.Context, inhash, outhash common.TxID)
+	GetObservedConsensusLink(ctx cosmos.Context, inhash common.TxID) []common.TxID
 	SetRefundCleanup(ctx cosmos.Context, key string)
 	HasRefundCleanup(ctx cosmos.Context, key string) bool
 	PruneRefundCleanups(ctx cosmos.Context)
@@ -228,6 +230,8 @@ type KeeperTxOut interface {
 	GetTxOut(ctx cosmos.Context, height int64) (*TxOut, error)
 	GetTxOutValue(ctx cosmos.Context, height int64) (cosmos.Uint, cosmos.Uint, error)
 	GetTOIsValue(ctx cosmos.Context, tois ...TxOutItem) (cosmos.Uint, cosmos.Uint)
+	GetParkedOutboundHeight(ctx cosmos.Context) (int64, error)
+	SetParkedOutboundHeight(ctx cosmos.Context, height int64)
 }
 
 type KeeperLiquidityFees interface {
@@ -438,6 +442,7 @@ type KeeperAdvSwapQueues interface {
 	GetAdvSwapQueueItemIterator(ctx cosmos.Context) cosmos.Iterator
 	GetAdvSwapQueueItem(ctx cosmos.Context, txID common.TxID, index int) (MsgSwap, error)
 	HasAdvSwapQueueItem(ctx cosmos.Context, txID common.TxID, index int) bool
+	GetAdvSwapQueueItemIndices(ctx cosmos.Context, txID common.TxID) ([]int, error)
 	RemoveAdvSwapQueueItem(ctx cosmos.Context, txID common.TxID, index int) error
 	RemoveAdvSwapQueueItemMsg(ctx cosmos.Context, msg MsgSwap) error
 	GetAdvSwapQueueIndexIterator(_ cosmos.Context, _ types.SwapType, _, _ common.Asset) cosmos.Iterator

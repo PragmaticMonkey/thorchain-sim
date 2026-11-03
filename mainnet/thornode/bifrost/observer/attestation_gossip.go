@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"gitlab.com/thorchain/thornode/v3/bifrost/p2p/conversion"
 	chainclienttypes "gitlab.com/thorchain/thornode/v3/bifrost/pkg/chainclients/shared/types"
 	"gitlab.com/thorchain/thornode/v3/bifrost/thorclient"
+	tctypes "gitlab.com/thorchain/thornode/v3/bifrost/thorclient/types"
 	"gitlab.com/thorchain/thornode/v3/common"
 	"gitlab.com/thorchain/thornode/v3/common/cosmos"
 	"gitlab.com/thorchain/thornode/v3/config"
@@ -125,25 +127,34 @@ func (q *quorumStateBatcher) flush() {
 	}
 }
 
-// txKey contains the properties that are required to uniquely identify an observed tx
+// txKey contains the properties that are required to uniquely identify an
+// observed tx. PayloadHash is the hash of the observation's canonical signed
+// payload, so two observations only share a key when every signed field
+// matches; AllowFutureObservation is the only dimension here that no observer
+// signs.
 type txKey struct {
 	Chain                  common.Chain
 	ID                     common.TxID
-	UniqueHash             string
+	PayloadHash            [sha256.Size]byte
 	AllowFutureObservation bool
-	Finalized              bool
 	Inbound                bool
 }
 
-func observedTxKey(obsTx common.ObservedTx, inbound, allowFutureObservation bool) txKey {
+// observedTxKey commits the bucket identity to every canonical signed field,
+// including inbound routing semantics. AllowFutureObservation is the only
+// unsigned routing field and therefore remains an explicit key dimension.
+func observedTxKey(obsTx common.ObservedTx, inbound, allowFutureObservation bool) (txKey, error) {
+	payload, err := obsTx.GetSignablePayloadWithInbound(inbound)
+	if err != nil {
+		return txKey{}, fmt.Errorf("fail to derive observed tx state identity: %w", err)
+	}
 	return txKey{
 		Chain:                  obsTx.Tx.Chain,
 		ID:                     obsTx.Tx.ID,
-		UniqueHash:             obsTx.AttestationUniqueHash(),
+		PayloadHash:            sha256.Sum256(payload),
 		AllowFutureObservation: allowFutureObservation,
-		Finalized:              obsTx.IsFinal(),
 		Inbound:                inbound,
-	}
+	}, nil
 }
 
 // attestableObservedTx binds an ObservedTx to its inbound/outbound classification
@@ -175,12 +186,23 @@ type EventClientInterface interface {
 
 // AttestationGossip handles observed tx attestations to/from other nodes
 type AttestationGossip struct {
+	observationReadinessBudget func(common.Chain) time.Duration
+	observationTipValidator    func(context.Context, common.ObservedTx, tctypes.ObservationValidation) error
+	observationValidationMu    sync.Mutex
+	// Final inbound entries contain canonical proofs. Mined outbound entries
+	// retain only the locally admitted occurrence; they cannot authorize inbound.
+	observationValidations        map[[sha256.Size]byte]tctypes.ObservationValidation
+	observationValidationRequired func(common.Chain) bool
+	observationGeneration         func(common.Chain) uint64
+	observationValidator          func(context.Context, common.ObservedTx, *tctypes.ObservationValidation) (tctypes.ObservationValidation, error)
+
 	logger zerolog.Logger
 	host   host.Host
 
 	grpcClient  ebifrost.LocalhostBifrostClient
 	eventClient EventClientInterface
 	bridge      thorclient.ThorchainBridge
+	m           *metrics.Metrics
 
 	privKey cryptotypes.PrivKey // our private key, cached for performance
 	pubKey  []byte              // our public key, cached for performance
@@ -230,10 +252,10 @@ type AttestationGossip struct {
 	priceFeedsDelay *Delay
 
 	activeVals map[peer.ID]bool // active val peer IDs
-	avMu       sync.Mutex
+	avMu       sync.RWMutex
 
 	certificateObserver               *Observer
-	observerHandleObservedTxCommitted func(tx common.ObservedTx, allowFutureObservation bool)
+	observerHandleObservedTxCommitted func(tx common.ObservedTx, allowFutureObservation bool) error
 	observerHandleErrataTxCommitted   func(errata common.ErrataTx, outcome common.ErrataTxOutcome) error
 	observerApplySpentOutputRefs      func(request spentOutputRefsImport, onOutcome func(applied bool))
 	observerApplyCommittedSpentRefs   func(context.Context, common.PubKey, common.TxID) (common.ObservedTx, bool)
@@ -295,6 +317,7 @@ func NewAttestationGossip(
 		grpcClient:  grpcClient,
 		config:      config,
 		bridge:      bridge,
+		m:           m,
 		eventClient: eventClient,
 
 		// Initialize generic maps
@@ -384,49 +407,186 @@ func normalizeConfig(config *config.BifrostAttestationGossipConfig) {
 
 // Set the active validators list
 func (s *AttestationGossip) setActiveValidators(activeVals common.PubKeys) {
-	s.avMu.Lock()
-	defer s.avMu.Unlock()
+	// Build the replacement completely before publishing it. A conversion error
+	// must abort the update: accepting a partial set would lower quorum and prune
+	// valid evidence from every attestation bucket.
 	activePeers := make(map[peer.ID]bool, len(activeVals))
 	for _, pub := range activeVals {
 		pk, err := cosmos.GetPubKeyFromBech32(cosmos.Bech32PubKeyTypeAccPub, pub.String())
 		if err != nil {
 			s.logger.Error().Err(err).Msg("fail to convert bech32 pubkey to raw secp256k1 pubkey")
-			continue
+			s.recordActiveValidatorRefresh(false)
+			return
 		}
 		peerID, err := conversion.GetPeerIDFromSecp256PubKey(pk.Bytes())
 		if err != nil {
 			s.logger.Error().Err(err).Msg("fail to convert secp256k1 pubkey to peer ID")
-			continue
+			s.recordActiveValidatorRefresh(false)
+			return
 		}
 		activePeers[peerID] = true
 	}
 
+	// Publish membership as one atomic snapshot. Identical polls are ignored so
+	// they do not rescan every otherwise unchanged attestation bucket.
+	s.avMu.Lock()
+	defer s.avMu.Unlock()
+	// Refresh health tracks successful validation, not membership changes.
+	// An unchanged or empty result is still a completely validated snapshot.
+	defer s.recordActiveValidatorRefresh(true)
+	if maps.Equal(s.activeVals, activePeers) {
+		return
+	}
+
+	// An empty fetch can be transient. Stop admitting ordinary votes immediately,
+	// but retain existing evidence until a non-empty active set can prune it.
+	if len(activePeers) != 0 {
+		// Admission holds avMu for reading through state insertion. Taking the write
+		// lock before the state lock makes a membership update atomic with pruning:
+		// no signer can be admitted against the old set after this update completes.
+		s.mu.Lock()
+		isActive := activeAttestationFilter(activePeers)
+		pruneInactiveAttestationStates(s.observedTxs, s.observedTxsPool, isActive)
+		pruneInactiveAttestationStates(s.networkFees, s.networkFeesPool, isActive)
+		pruneInactiveAttestationStates(s.solvencies, s.solvenciesPool, isActive)
+		pruneInactiveAttestationStates(s.errataTxs, s.errataTxsPool, isActive)
+		pruneInactiveAttestationStates(s.priceFeeds, s.priceFeedsPool, isActive)
+		s.mu.Unlock()
+	}
 	s.activeVals = activePeers
+}
+
+func (s *AttestationGossip) recordActiveValidatorRefresh(success bool) {
+	if s == nil || s.m == nil {
+		return
+	}
+	if success {
+		s.m.GetGauge(metrics.LastActiveValidatorRefresh).SetToCurrentTime()
+	} else {
+		s.m.GetCounter(metrics.ActiveValidatorRefreshFailures).Inc()
+	}
+}
+
+// Cache conversion and membership once per distinct encoded signer across all
+// five categories. The cache belongs to one immutable membership snapshot and
+// is discarded after pruning; later churn cannot reuse a stale decision.
+func activeAttestationFilter(activePeers map[peer.ID]bool) func(*common.Attestation) bool {
+	activeByKey := make(map[string]bool, len(activePeers))
+	return func(attestation *common.Attestation) bool {
+		if attestation == nil {
+			return false
+		}
+		if active, cached := activeByKey[string(attestation.PubKey)]; cached {
+			return active
+		}
+		signer, err := attestationSignerPeer(attestation)
+		active := err == nil && activePeers[signer]
+		activeByKey[string(attestation.PubKey)] = active
+		return active
+	}
 }
 
 // Get the number of active validators
 func (s *AttestationGossip) activeValidatorCount() int {
-	s.avMu.Lock()
-	defer s.avMu.Unlock()
+	s.avMu.RLock()
+	defer s.avMu.RUnlock()
 	return len(s.activeVals)
 }
 
 // Check if a public key belongs to an active validator
 func (s *AttestationGossip) isActiveValidator(p peer.ID) bool {
-	s.avMu.Lock()
-	defer s.avMu.Unlock()
+	s.avMu.RLock()
+	defer s.avMu.RUnlock()
 	_, ok := s.activeVals[p]
 	return ok
 }
 
 func (s *AttestationGossip) getActiveValidators() map[peer.ID]bool {
-	s.avMu.Lock()
-	defer s.avMu.Unlock()
-	return s.activeVals
+	s.avMu.RLock()
+	defer s.avMu.RUnlock()
+	// Return a snapshot so callers cannot mutate membership without avMu.
+	return maps.Clone(s.activeVals)
+}
+
+func attestationSignerPeer(attestation *common.Attestation) (peer.ID, error) {
+	if attestation == nil {
+		return "", fmt.Errorf("attestation is nil")
+	}
+	if len(attestation.PubKey) == 0 {
+		return "", fmt.Errorf("attestation pubkey is empty")
+	}
+	return conversion.GetPeerIDFromSecp256PubKey(attestation.PubKey)
+}
+
+// lockActiveAttestation returns a membership snapshot and keeps it stable until
+// the caller unlocks avMu. It authenticates the embedded signer; the transport
+// peer is only a delivery channel and cannot lend its active status to another
+// key's signature.
+func (s *AttestationGossip) lockActiveAttestation(attestation *common.Attestation) (int, bool) {
+	signer, err := attestationSignerPeer(attestation)
+	if err != nil {
+		s.logger.Debug().Err(err).Msg("skipping attestation with invalid embedded signer")
+		return 0, false
+	}
+
+	s.avMu.RLock()
+	active := s.activeVals[signer]
+	if !active {
+		s.avMu.RUnlock()
+		s.logger.Debug().Str("signer", signer.String()).Msg("skipping attestation from non-active embedded signer")
+		return 0, false
+	}
+	return len(s.activeVals), true
+}
+
+// pruneInactiveAttestationStates applies a completed active-set replacement to
+// one state category. The caller holds the membership write lock and state-map
+// lock, so old-set votes cannot be admitted while pruning. Buckets are
+// independent, making map traversal order irrelevant to the resulting state.
+func pruneInactiveAttestationStates[K comparable, T AttestableItem](
+	states map[K]*AttestationState[T],
+	pool *AttestationStatePool[T],
+	isActive func(*common.Attestation) bool,
+) {
+	for key, state := range states {
+		state.mu.Lock()
+		retained := state.attestations[:0]
+		removed := false
+		for _, item := range state.attestations {
+			if !isActive(item.attestation) {
+				removed = true
+				continue
+			}
+			retained = append(retained, item)
+		}
+		if !removed {
+			state.mu.Unlock()
+			continue
+		}
+		for i := range retained {
+			if !retained[i].committed {
+				// A surviving vote may need to be replayed under the new active set.
+				retained[i].sent = false
+			}
+		}
+		clear(state.attestations[len(retained):])
+		state.attestations = retained
+
+		if len(retained) != 0 {
+			state.mu.Unlock()
+			continue
+		}
+		delete(states, key)
+		canPool := state.deliveryDone == nil
+		state.mu.Unlock()
+		if pool != nil && canPool {
+			pool.PutAttestationState(state)
+		}
+	}
 }
 
 func (s *AttestationGossip) SetObserverHandleObservedTxCommitted(o *Observer) {
-	s.observerHandleObservedTxCommitted = o.handleObservedTxCommitted
+	s.observerHandleObservedTxCommitted = o.acceptObservedTxCommitted
 }
 
 func (s *AttestationGossip) SetObserverHandleErrataTxCommitted(o *Observer) {
@@ -442,6 +602,7 @@ func (s *AttestationGossip) SetObserverStorage(storage *ObserverStorage) {
 	if s.batcher != nil {
 		s.batcher.mu.Lock()
 		s.batcher.observerStorage = storage
+		s.batcher.admitObservation = s.admitXMRObservationIn
 		s.batcher.mu.Unlock()
 	}
 }
@@ -563,13 +724,21 @@ func (s *AttestationGossip) handleQuorumTxCommitted(en *ebifrost.EventNotificati
 		return
 	}
 
+	receiptFailed := false
 	if s.observerHandleObservedTxCommitted != nil {
-		// if our attestation is in the quorum tx, we can remove it from our observer deck.
+		// Observer first durably accepts responsibility for our committed work.
+		// Gossip may then retire it while any failed local callback is retried.
 		for _, att := range qtx.Attestations {
 			if bytes.Equal(att.PubKey, s.pubKey) {
 				// we have attested to this tx, and it has been committed to the chain.
 				s.logger.Debug().Msg("our attestation is in the quorum tx, passing to observer to remove from ondeck")
-				s.observerHandleObservedTxCommitted(qtx.ObsTx, qtx.AllowFutureObservation)
+				if err := s.observerHandleObservedTxCommitted(qtx.ObsTx, qtx.AllowFutureObservation); err != nil {
+					receiptFailed = true
+					s.logger.Error().Err(err).Msg("Observer could not durably retain committed observation; keep gossip evidence retryable")
+				}
+				// Keep local occurrence provenance while this bucket can forward
+				// late votes. Each send revalidates it; invalidation or bucket
+				// expiry releases it. Commit may remove the only deck item.
 				break
 			}
 		}
@@ -618,7 +787,11 @@ func (s *AttestationGossip) handleQuorumTxCommitted(en *ebifrost.EventNotificati
 		}
 	}
 
-	k := observedTxKey(qtx.ObsTx, qtx.Inbound, qtx.AllowFutureObservation)
+	k, err := observedTxKey(qtx.ObsTx, qtx.Inbound, qtx.AllowFutureObservation)
+	if err != nil {
+		s.logger.Error().Err(err).Msg("fail to derive committed observed tx key")
+		return
+	}
 
 	s.mu.Lock()
 	as, ok := s.observedTxs[k]
@@ -633,7 +806,9 @@ func (s *AttestationGossip) handleQuorumTxCommitted(en *ebifrost.EventNotificati
 	}
 
 	defer as.mu.Unlock()
-	as.MarkAttestationsCommitted(qtx.Attestations)
+	if !receiptFailed {
+		as.MarkAttestationsCommitted(qtx.Attestations)
+	}
 }
 
 // Handle a committed quorum network fee event
@@ -750,6 +925,22 @@ func (s *AttestationGossip) handleQuorumErrataTxCommitted(en *ebifrost.EventNoti
 	as.MarkAttestationsCommitted(qe.Attestations)
 }
 
+// Caller holds s.mu. Give each queued price a full reconciliation interval to
+// be sent: a tick must not discard an update just received during another RPC.
+func (s *AttestationGossip) pruneExpiredPriceFeedsLocked(now time.Time) {
+	for key, state := range s.priceFeeds {
+		state.mu.Lock()
+		expired := now.Sub(state.firstAttestationObserved) >= s.config.ObserveReconcileInterval
+		if expired {
+			delete(s.priceFeeds, key)
+		}
+		state.mu.Unlock()
+		if expired {
+			s.priceFeedsPool.PutAttestationState(state)
+		}
+	}
+}
+
 // Snapshot keys, not pooled state pointers: cleanup can run between attempts.
 // No global map mutex is held across an observation RPC, and a queued XMR
 // cleanup writer gets a turn before the next XMR key is read.
@@ -768,34 +959,37 @@ func (s *AttestationGossip) reconcileObservedTxs(ctx context.Context) {
 	}
 }
 
-func (s *AttestationGossip) reconcileObservedTx(ctx context.Context, k txKey) {
-	if k.Chain.Equals(common.XMRChain) {
-		s.xmrErrataBarrier.RLock()
-		defer s.xmrErrataBarrier.RUnlock()
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, xmrAttestationTimeout(s.config.PeerTimeout))
-		defer cancel()
-	}
+// reconcileObservedTx prunes or late-delivers one key. XMR rechecks the live
+// state under the errata barrier reader, so evidence purged by cleanup is never
+// sent. Delivery itself holds no shared lock.
+func (s *AttestationGossip) reconcileObservedTx(ctx context.Context, key txKey) {
 	s.mu.Lock()
-	state, ok := s.observedTxs[k]
-	if !ok {
+	state, exists := s.observedTxs[key]
+	if !exists {
 		s.mu.Unlock()
 		return
 	}
 	state.mu.Lock()
-	if state.ExpiredAfterQuorum(s.config.LateObserveTimeout, s.config.NonQuorumTimeout) {
-		delete(s.observedTxs, k)
-		// Every production pool get holds mu, so the state cannot be reused
-		// until its old mutex has been unlocked.
+	expired := state.ExpiredAfterQuorum(s.config.LateObserveTimeout, s.config.NonQuorumTimeout)
+	late := !expired && state.ShouldSendLate(s.config.MinTimeBetweenAttestations)
+	if expired {
+		delete(s.observedTxs, key)
+		// The unsigned future flag is the sole extra bucket dimension. Keep
+		// shared provenance until both possible buckets have retired: O(1).
+		sibling := key
+		sibling.AllowFutureObservation = !sibling.AllowFutureObservation
+		if _, live := s.observedTxs[sibling]; !live && state.Item != nil && state.Item.ObservedTx != nil {
+			s.forgetObservationValidation(*state.Item.ObservedTx, key.Inbound)
+		}
+	}
+	canPool := expired && state.deliveryDone == nil
+	state.mu.Unlock()
+	if canPool {
 		s.observedTxsPool.PutAttestationState(state)
-		state.mu.Unlock()
-		s.mu.Unlock()
-		return
 	}
 	s.mu.Unlock()
-	defer state.mu.Unlock()
-	if state.ShouldSendLate(s.config.MinTimeBetweenAttestations) {
-		s.sendObservedTxAttestationsToThornode(ctx, *state.Item.ObservedTx, state, k.Inbound, k.AllowFutureObservation, false)
+	if late {
+		s.deliverObservedTxAttestations(ctx, key, false)
 	}
 }
 
@@ -827,6 +1021,13 @@ func (s *AttestationGossip) Start(ctx context.Context) {
 			// prune old attestations and check for late ones to send
 			now := time.Now()
 			s.reconcileObservedTxs(ctx)
+
+			// Select late-delivery keys under s.mu, then perform every RPC after
+			// releasing it. Each key is delivered independently; traversal order is
+			// not used for a state or quorum decision.
+			var networkFeeDeliveries []common.NetworkFee
+			var solvencyDeliveries []common.TxID
+			var errataDeliveries []common.ErrataTx
 			s.mu.Lock()
 
 			// Prune network fees
@@ -834,10 +1035,16 @@ func (s *AttestationGossip) Start(ctx context.Context) {
 				state.mu.Lock()
 				if state.ExpiredAfterQuorum(s.config.LateObserveTimeout, s.config.NonQuorumTimeout) {
 					delete(s.networkFees, k)
-					s.networkFeesPool.PutAttestationState(state)
-				} else if state.ShouldSendLate(s.config.MinTimeBetweenAttestations) {
+					canPool := state.deliveryDone == nil
+					state.mu.Unlock()
+					if canPool {
+						s.networkFeesPool.PutAttestationState(state)
+					}
+					continue
+				}
+				if state.ShouldSendLate(s.config.MinTimeBetweenAttestations) {
 					s.logger.Debug().Msg("sending late network fee attestations")
-					s.sendNetworkFeeAttestationsToThornode(ctx, *state.Item, state, false)
+					networkFeeDeliveries = append(networkFeeDeliveries, k)
 				}
 				state.mu.Unlock()
 			}
@@ -847,10 +1054,16 @@ func (s *AttestationGossip) Start(ctx context.Context) {
 				state.mu.Lock()
 				if state.ExpiredAfterQuorum(s.config.LateObserveTimeout, s.config.NonQuorumTimeout) {
 					delete(s.solvencies, k)
-					s.solvenciesPool.PutAttestationState(state)
-				} else if state.ShouldSendLate(s.config.MinTimeBetweenAttestations) {
+					canPool := state.deliveryDone == nil
+					state.mu.Unlock()
+					if canPool {
+						s.solvenciesPool.PutAttestationState(state)
+					}
+					continue
+				}
+				if state.ShouldSendLate(s.config.MinTimeBetweenAttestations) {
 					s.logger.Debug().Msg("sending late solvency attestations")
-					s.sendSolvencyAttestationsToThornode(ctx, *state.Item, state, false)
+					solvencyDeliveries = append(solvencyDeliveries, k)
 				}
 				state.mu.Unlock()
 			}
@@ -860,22 +1073,38 @@ func (s *AttestationGossip) Start(ctx context.Context) {
 				state.mu.Lock()
 				if state.ExpiredAfterQuorum(s.config.LateObserveTimeout, s.config.NonQuorumTimeout) {
 					delete(s.errataTxs, k)
-					s.errataTxsPool.PutAttestationState(state)
-				} else if state.ShouldSendLate(s.config.MinTimeBetweenAttestations) {
+					canPool := state.deliveryDone == nil
+					state.mu.Unlock()
+					if canPool {
+						s.errataTxsPool.PutAttestationState(state)
+					}
+					continue
+				}
+				if state.ShouldSendLate(s.config.MinTimeBetweenAttestations) {
 					s.logger.Debug().Msg("sending late errata attestations")
-					s.sendErrataAttestationsToThornode(ctx, *state.Item, state, false)
+					errataDeliveries = append(errataDeliveries, k)
 				}
 				state.mu.Unlock()
 			}
 
-			// Prune price feeds
-			s.priceFeeds = make(map[string]*AttestationState[*common.PriceFeed])
+			s.pruneExpiredPriceFeedsLocked(now)
 
 			// Prune XMR spent-ref conflict memory
 			s.pruneAuthorizedXMRSpentRefsLocked(now)
 			s.pruneHistoricalXMRSpentRefCertificatesLocked(now)
 
 			s.mu.Unlock()
+			// Delivery may block on thornode, so it must remain outside s.mu. The
+			// key-based helper rechecks the live state before marking evidence sent.
+			for _, key := range networkFeeDeliveries {
+				s.deliverNetworkFeeAttestations(ctx, key, false)
+			}
+			for _, key := range solvencyDeliveries {
+				s.deliverSolvencyAttestations(ctx, key, false)
+			}
+			for _, key := range errataDeliveries {
+				s.deliverErrataAttestations(ctx, key, false)
+			}
 			s.triggerPendingObservedXMRSpentRefsReconcile(ctx)
 			s.triggerHistoricalXMRSpentRefCertificateReconcile(ctx)
 			s.reconcileMimirConfigs()

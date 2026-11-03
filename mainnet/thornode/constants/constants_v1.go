@@ -142,6 +142,7 @@ func NewConstantValue() *ConstantVals {
 			MultipleAffiliatesMaxCount:          5,                  // maximum number of nested affiliates
 			BondSlashBan:                        5_000_00000000,     // 5000 RUNE - amount to slash bond of banned nodes
 			BankSendEnabled:                     0,                  // enable/disable cosmos bank send messages
+			WasmDeployEnabled:                   0,                  // enable/disable storing and instantiating wasm contracts
 			RUNEPoolHaltDeposit:                 0,                  // enable/disable RUNEPool deposit (block height)
 			RUNEPoolHaltWithdraw:                0,                  // enable/disable RUNEPool withdraw (block height)
 			MinRuneForTCYStakeDistribution:      2_100_00000000,     // Set what is the minimum amount of rune need it on TCY fund in order to be distributed

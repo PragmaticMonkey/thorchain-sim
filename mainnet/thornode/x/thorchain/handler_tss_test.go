@@ -801,6 +801,8 @@ func (s *HandlerTssSuite) TestTssHandlerPreservesDisabledRetryValidity(c *C) {
 
 func (s *HandlerTssSuite) TestKeygenSuccessHandler(c *C) {
 	helper := newTssHandlerTestHelper(c)
+	// Halting failure penalties must leave success and late-reporter penalties intact.
+	helper.keeper.SetMimir(helper.ctx, constants.MimirKeyHaltKeygenFailureReporting, 1)
 	handler := NewTssHandler(NewDummyMgrWithKeeper(helper.keeper))
 	slasher := handler.mgr.Slasher()
 	dummySlasher, ok := slasher.(*DummySlasher)
@@ -979,28 +981,11 @@ func (s *HandlerTssSuite) TestXMRMonovaultKeygenFinalizesOnSuperMajority(c *C) {
 	c.Assert(vault.VaultCreationHeightXmr, Equals, observedMoneroHeight)
 }
 
-// TestXMRMonovaultKeygenFailureSubmitterIsSlashedButNotJailedAfterSuccessConsensus
-// pins the on-chain half of the XMR keygen mass-jailing fix for a failure
-// submitter whose vote has a different ID from the eventual success vote:
-//
-// Defect 1 (different-ID trap): a member whose local FROST DKG timed out
-// submits a keygen *failure* with blame, which carries a different msg ID
-// than the success (getTssID hashes the blame). When the finishers reach 2/3
-// success consensus, the failure submitter has still not signed the success
-// ID and may never be able to.
-//
-// Defect 2 (broken self-heal): judgeLateSigner receives the voter by value
-// and persists MajorityConsensusBlockHeight itself, but the vault-finalize
-// path that runs right after it calls SetTssVoter with the handler's stale
-// copy, zeroing the field again. XMR monovault keygen always finalizes on
-// the consensus-reaching message, so the first late same-ID signer hits the
-// "first consensus" branch instead of the release branch: it is NOT released,
-// and every remaining absentee is RE-jailed with a fresh release height.
-//
-// The fix keeps the penalty as slash points only for XMR monovault keygen: a
-// same-ID late success reporter is refunded once it reports, while the
-// different-ID failure submitter remains slash-pointed but must not be jailed.
-func (s *HandlerTssSuite) TestXMRMonovaultKeygenFailureSubmitterIsSlashedButNotJailedAfterSuccessConsensus(c *C) {
+// A manually supplied failure report has a different ID from later success.
+// XMR's disabled Bifrost forwarding is tested separately: this handler test
+// checks that a failure reporter gets only duplicate-message costs, not an
+// additional penalty for absence from the success voter.
+func (s *HandlerTssSuite) TestXMRMonovaultKeygenFailureSubmitterRetainsOnlyMessageCosts(c *C) {
 	helper := newTssHandlerTestHelper(c)
 	handler := NewTssHandler(NewDummyMgrWithKeeper(helper.keeper))
 	dummySlasher, ok := handler.mgr.Slasher().(*DummySlasher)
@@ -1019,8 +1004,8 @@ func (s *HandlerTssSuite) TestXMRMonovaultKeygenFailureSubmitterIsSlashedButNotJ
 	keygenTime := int64(1024)
 	keygenHeight := helper.ctx.BlockHeight()
 
-	// members[0] is the victim: its DKG timed out waiting for peers, so it
-	// blames the members it did not hear from. members[1] is merely slow.
+	// members[0] is the victim: its DKG timed out waiting for a peer, so it
+	// blames the member it did not hear from. members[1] is merely slow.
 	// members[2:] finish in time; 6 of 8 is a supermajority.
 	victim := helper.members[0]
 	victimAddr, err := victim.GetThorAddress()
@@ -1029,31 +1014,8 @@ func (s *HandlerTssSuite) TestXMRMonovaultKeygenFailureSubmitterIsSlashedButNotJ
 	slowAddr, err := slowMember.GetThorAddress()
 	c.Assert(err, IsNil)
 
-	failureMsg, err := NewMsgTssPoolV3(
-		helper.members.Strings(),
-		poolPubKey,
-		nil,
-		nil,
-		XMRMonovaultKeygen,
-		keygenHeight,
-		[]Blame{{
-			FailReason: "round1 commitments timeout",
-			Round:      "frostDKGRound1",
-			BlameNodes: []Node{
-				{Pubkey: helper.members[6].String()},
-				{Pubkey: helper.members[7].String()},
-			},
-		}},
-		xmrMonovaultChains().Strings(),
-		victimAddr,
-		keygenTime,
-		common.EmptyPubKey,
-		nil,
-		nil,
-		common.EmptyPubKey,
-		0,
-	)
-	c.Assert(err, IsNil)
+	failureMsg := xmrAbsenceReport(c, helper, 0, 7)
+	c.Assert(handler.validate(helper.ctx, failureMsg), IsNil)
 	c.Assert(handler.handle(helper.ctx, failureMsg), IsNil)
 
 	successMsgFor := func(member common.PubKey) *MsgTssPool {
@@ -1094,21 +1056,16 @@ func (s *HandlerTssSuite) TestXMRMonovaultKeygenFailureSubmitterIsSlashedButNotJ
 	c.Assert(voter.HasConsensus(), Equals, true)
 	c.Assert(helper.keeper.VaultExists(helper.ctx, poolPubKey), Equals, true)
 
-	// XMR monovault keygen is slash-only: both non-signers of the success
-	// ID are penalized, but neither is jailed.
-	failKeygenSlashPoints := helper.constAccessor.GetInt64Value(constants.FailKeygenSlashPoints)
+	// Neither the unattributed failure vote nor absence from the success
+	// voter adds points or jail.
 	for _, addr := range []cosmos.AccAddress{victimAddr, slowAddr} {
 		jail, jailErr := helper.keeper.GetNodeAccountJail(helper.ctx, addr)
 		c.Assert(jailErr, IsNil)
 		c.Assert(jail.IsJailed(helper.ctx), Equals, false)
-		points, pointsOk := dummySlasher.pts[addr.String()]
-		c.Assert(pointsOk, Equals, true)
-		c.Assert(points >= failKeygenSlashPoints, Equals, true)
+		c.Assert(dummySlasher.pts[addr.String()], Equals, int64(0))
 	}
 
-	// Defect 2 fixed: the slow member signs the same success ID late and the
-	// persisted MajorityConsensusBlockHeight makes the slash-point refund
-	// branch reachable.
+	// A late matching success also adds or refunds no absentee points.
 	helper.ctx = helper.ctx.WithBlockHeight(helper.ctx.BlockHeight() + 10)
 	c.Assert(handler.handle(helper.ctx, successMsgFor(slowMember)), IsNil)
 	slowJail, err := helper.keeper.GetNodeAccountJail(helper.ctx, slowAddr)
@@ -1119,32 +1076,17 @@ func (s *HandlerTssSuite) TestXMRMonovaultKeygenFailureSubmitterIsSlashedButNotJ
 	c.Assert(err, IsNil)
 	c.Assert(victimJailAfterLateSign.IsJailed(helper.ctx), Equals, false)
 
-	// Defect 1 fixed by slash-only treatment: the victim's failure carries a
-	// different ID, so it still cannot satisfy the success ID, but the stuck
-	// penalty is slash points rather than jail.
+	// Repeating the different-ID failure incurs only the duplicate-message cost.
 	c.Assert(handler.handle(helper.ctx, failureMsg), IsNil)
 	victimJail, err := helper.keeper.GetNodeAccountJail(helper.ctx, victimAddr)
 	c.Assert(err, IsNil)
 	c.Assert(victimJail.IsJailed(helper.ctx), Equals, false)
-	victimPoints, ok := dummySlasher.pts[victimAddr.String()]
-	c.Assert(ok, Equals, true)
-	c.Assert(victimPoints >= failKeygenSlashPoints, Equals, true)
+	c.Assert(dummySlasher.pts[victimAddr.String()], Equals, helper.constAccessor.GetInt64Value(constants.ObserveSlashPoints))
 }
 
-// TestXMRMonovaultKeygenReleasesLateSigner pins the fix for defect 2 of the XMR
-// keygen mass-jailing (issue #3092). Every member eventually reports the same
-// keygen success; members report in slice order, so 2/3 consensus crosses at
-// reporter index smCount-1 and the member at index smCount is the first success
-// report to land strictly after consensus - the one judgeLateSigner jails at the
-// crossing. judgeLateSigner mutates the caller's voter so the vault-finalize
-// SetTssVoter persists MajorityConsensusBlockHeight, which makes the release
-// path reachable: once all members have reported, none may remain in keygen
-// jail. Without the fix the first post-consensus reporter stayed stuck. Under
-// slash-only (C2) no member is jailed for XMR keygen, so the surviving mechanism
-// this pins is the slash-point refund on the release branch: absentees are
-// slash-pointed at the consensus crossing and must be refunded to zero once they
-// report late, which only happens if MajorityConsensusBlockHeight persists.
-func (s *HandlerTssSuite) TestXMRMonovaultKeygenReleasesLateSigner(c *C) {
+// Once all members report the same XMR success, ordinary vote costs net
+// to zero and late members incur no absent-reporter penalty or jail.
+func (s *HandlerTssSuite) TestXMRMonovaultKeygenAllSuccessReportsHaveNoPenalty(c *C) {
 	helper := newTssHandlerTestHelper(c)
 	dummyMgr := NewDummyMgrWithKeeper(helper.keeper)
 	handler := NewTssHandler(dummyMgr)
@@ -1185,29 +1127,20 @@ func (s *HandlerTssSuite) TestXMRMonovaultKeygenReleasesLateSigner(c *C) {
 		c.Assert(handler.handle(ctx, msg), IsNil)
 	}
 
-	// No member may remain in keygen jail once all have reported success - in
-	// particular the first reporter after consensus, which defect 2 left stuck.
+	// Ordinary pre-consensus vote costs net to zero; late reports add none.
 	for _, member := range helper.members {
 		addr, err := member.GetThorAddress()
 		c.Assert(err, IsNil)
 		jail, err := helper.keeper.GetNodeAccountJail(ctx, addr)
 		c.Assert(err, IsNil)
 		c.Assert(jail.IsJailed(ctx), Equals, false)
-		// Late reporters are slash-pointed at the consensus crossing and refunded
-		// by the release branch once they report. If C1 regresses and
-		// MajorityConsensusBlockHeight fails to persist, the release branch is
-		// never reached and post-consensus reporters keep positive slash points.
 		c.Assert(dummySlasher.pts[addr.String()], Equals, int64(0))
 	}
 }
 
-// TestXMRMonovaultKeygenSlashesButDoesNotJailAbsentees pins C2 (slash-only) for
-// the XMR keygen mass-jailing (issue #3092). Only enough members to cross 2/3
-// consensus report; the rest never do. For XMR monovault keygen those absentees
-// accrue slash points but must NOT be jailed - jailing honest-but-skewed members
-// at scale is what threatened quorum. Asgard keygen keeps the jail penalty
-// (asserted by TestKeygenSuccessHandler).
-func (s *HandlerTssSuite) TestXMRMonovaultKeygenSlashesButDoesNotJailAbsentees(c *C) {
+// A success quorum must not punish XMR members whose local outcome or
+// delivery prevented a matching report. Asgard retains its absence policy.
+func (s *HandlerTssSuite) TestXMRMonovaultKeygenDoesNotPenalizeAbsentees(c *C) {
 	helper := newTssHandlerTestHelper(c)
 	dummyMgr := NewDummyMgrWithKeeper(helper.keeper)
 	handler := NewTssHandler(dummyMgr)
@@ -1260,20 +1193,18 @@ func (s *HandlerTssSuite) TestXMRMonovaultKeygenSlashesButDoesNotJailAbsentees(c
 		c.Assert(handler.handle(ctx, msg), IsNil)
 	}
 
-	// Absentees are slash-pointed for the missed keygen but not jailed.
+	// Absentees are neither charged slash points nor jailed.
 	for _, member := range helper.members[smCount:] {
 		addr, err := member.GetThorAddress()
 		c.Assert(err, IsNil)
 		jail, err := helper.keeper.GetNodeAccountJail(ctx, addr)
 		c.Assert(err, IsNil)
 		c.Assert(jail.IsJailed(ctx), Equals, false)
-		pts, ptsOk := dummySlasher.pts[addr.String()]
-		c.Assert(ptsOk, Equals, true)
-		c.Assert(pts > 0, Equals, true)
+		c.Assert(dummySlasher.pts[addr.String()], Equals, int64(0))
 	}
 }
 
-// TestXMRMonovaultKeygenDoesNotReleaseForeignKeygenJail pins that a slash-only
+// TestXMRMonovaultKeygenDoesNotReleaseForeignKeygenJail pins that an absence-exempt
 // XMR monovault keygen never lifts a jail it did not impose. The keygen-vote jail
 // reason is a generic string shared across keygen types, and Asgard + XMR keygens
 // can live in the same block over the same members, so a late XMR success report
@@ -1325,8 +1256,8 @@ func (s *HandlerTssSuite) TestXMRMonovaultKeygenDoesNotReleaseForeignKeygenJail(
 		c.Assert(handler.handle(ctx, msg), IsNil)
 	}
 
-	// The foreign Asgard keygen jail must remain: XMR keygen is slash-only and
-	// releases nothing.
+	// The foreign Asgard keygen jail must remain: XMR success imposes
+	// and releases no jail.
 	jail, err := helper.keeper.GetNodeAccountJail(ctx, victimAddr)
 	c.Assert(err, IsNil)
 	c.Assert(jail.IsJailed(ctx), Equals, true)

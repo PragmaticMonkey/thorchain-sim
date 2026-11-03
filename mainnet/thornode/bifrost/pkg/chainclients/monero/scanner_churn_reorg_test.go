@@ -134,6 +134,7 @@ func TestChurnReconcilesReorgBeforeReplay(t *testing.T) {
 				scanner, _ := newChurnScanner(t, server.URL, store, vault)
 				scanner.SetLocalSignedTxHandler(func(string) (bool, error) { return false, nil })
 				scanner.SetErrataQueue(errataQueue)
+				acknowledgeLocalInvalidations(t, scanner)
 				return scanner
 			}
 			scanner := newScanner()
@@ -283,6 +284,7 @@ func TestRegistrationCatchupReconcilesReorgInCheckpointedChunk(t *testing.T) {
 	scanner.SetLocalSignedTxHandler(func(string) (bool, error) { return false, nil })
 	scanner.SetErrataQueue(errataQueue)
 
+	acknowledgeLocalInvalidations(t, scanner)
 	txIn, err := scanner.FetchTxs(1100, 1100)
 	require.NoError(t, err)
 	require.Empty(t, txIn.TxArray, "orphan from the checkpointed chunk reached Observer")

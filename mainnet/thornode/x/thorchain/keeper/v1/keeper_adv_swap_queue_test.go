@@ -301,6 +301,47 @@ func (s *KeeperAdvSwapQueueSuite) TestLimitSwapTTLRemoval(c *C) {
 	c.Assert(len(emptyHashes), Equals, 0)
 }
 
+func (s *KeeperAdvSwapQueueSuite) TestGetAdvSwapQueueItemIndices(c *C) {
+	ctx, k := setupKeeperForTest(c)
+
+	msg := MsgSwap{
+		Tx:          GetRandomTx(),
+		TradeTarget: cosmos.NewUint(10 * common.One),
+		SwapType:    types.SwapType_limit,
+	}
+	other := MsgSwap{
+		Tx:          GetRandomTx(),
+		TradeTarget: cosmos.NewUint(10 * common.One),
+		SwapType:    types.SwapType_limit,
+	}
+	c.Assert(k.SetAdvSwapQueueItem(ctx, other), IsNil)
+
+	indices, err := k.GetAdvSwapQueueItemIndices(ctx, msg.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Check(indices, HasLen, 0)
+
+	// non-contiguous indices, as affiliate sub-swaps produce
+	for _, index := range []uint32{10, 0, 2} {
+		msg.Index = index
+		c.Assert(k.SetAdvSwapQueueItem(ctx, msg), IsNil)
+	}
+	indices, err = k.GetAdvSwapQueueItemIndices(ctx, msg.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Check(indices, DeepEquals, []int{0, 2, 10})
+
+	// an indexed tx id ("<hash>-<n>") shares the key prefix with its base hash
+	indexed := msg
+	indexed.Tx.ID = common.TxID(msg.Tx.ID.String() + "-1")
+	indexed.Index = 3
+	c.Assert(k.SetAdvSwapQueueItem(ctx, indexed), IsNil)
+	indices, err = k.GetAdvSwapQueueItemIndices(ctx, msg.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Check(indices, DeepEquals, []int{0, 2, 10})
+	indices, err = k.GetAdvSwapQueueItemIndices(ctx, indexed.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Check(indices, DeepEquals, []int{3})
+}
+
 // TestSetAdvSwapQueueItemStateSkipsIndex verifies enqueue (SetAdvSwapQueueItem)
 // creates the market index while the EndBlock re-write path
 // (SetAdvSwapQueueItemState) persists the item blob WITHOUT touching the index.

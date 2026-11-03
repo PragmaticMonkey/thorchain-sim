@@ -31,8 +31,8 @@ type ObserverStorage struct {
 	certificateMu          sync.Mutex
 	beforeCertificateWrite func() error
 
-	// beforeSyncTxWrite is a deterministic failure hook used only by durable
-	// duplicate-handoff tests. Production leaves it nil.
+	// beforeSyncTxWrite injects failure in synchronous deck and commit-receipt
+	// writes for tests. Production leaves it nil.
 	beforeSyncTxWrite func() error
 
 	// beforeErrataWrite is a deterministic failure hook for committed-event
@@ -41,17 +41,25 @@ type ObserverStorage struct {
 }
 
 const (
-	LegacyOnDeckKey           = "ondeck-tx"
-	LegacyMigrationHandledKey = "ondeck-migration-handled"
-	OnDeckTxKeyPrefix         = "txs:"
-	PendingErrataKeyPrefix    = "errata:v1:"
-	ErrataTombstoneKeyPrefix  = "errata-tombstone-v1:"
+	LegacyOnDeckKey               = "ondeck-tx"
+	LegacyMigrationHandledKey     = "ondeck-migration-handled"
+	OnDeckTxKeyPrefix             = "txs:"
+	PendingErrataKeyPrefix        = "errata:v1:"
+	ErrataTombstoneKeyPrefix      = "errata-tombstone-v1:"
+	LocalReobservationKeyPrefix   = "local-reobservation-v1:"
+	CommittedObservationKeyPrefix = "committed-observation-v1:"
 )
 
 // admitXMRObservation reads durable admission without acquiring observer,
 // gossip, state or batch locks. Callers serialize their own local mutation
 // against cleanup, which persists the tombstone before purging volatile state.
 func (s *ObserverStorage) admitXMRObservation(tx common.ObservedTx) (bool, error) {
+	return s.admitObservationWithLocalOccurrence(tx, true, nil)
+}
+
+// Local provenance supplements the deck only after this node signed the exact
+// payload. It cannot override network errata, exhausted history or reversal.
+func (s *ObserverStorage) admitObservationWithLocalOccurrence(tx common.ObservedTx, inbound bool, local *types.ObservationOccurrence) (bool, error) {
 	if s == nil || s.db == nil {
 		return false, errors.New("errata storage is not ready")
 	}
@@ -59,9 +67,94 @@ func (s *ObserverStorage) admitXMRObservation(tx common.ObservedTx) (bool, error
 	if err != nil {
 		return false, err
 	}
+
+	if tombstone != nil && tombstone.HistoryExhausted {
+		return false, nil
+	}
+	if tombstone != nil && !tombstone.isPermanentlyReverted() && len(tombstone.OrphanOccurrences) > 0 {
+		// Instant source certificates have no mined occurrence to invalidate.
+		if tombstone.LocalOnly && !tombstone.Committed && tx.Tx.Chain.Equals(common.XMRChain) && tx.XmrMinedHeight <= 0 {
+			return true, nil
+		}
+		// Hashless peer envelopes cannot distinguish a same-height replacement.
+		// Only a durably admitted local item can supply that provenance.
+		if !tx.Tx.Chain.Equals(common.XMRChain) || tombstone.blocksObservedTx(tx) {
+			if local != nil && tombstone.LocalOnly && !tombstone.Committed &&
+				local.Chain.Equals(tx.Tx.Chain) && local.TxID.Equals(tx.Tx.ID) &&
+				(!tx.Tx.Chain.UsesHeightScopedErrata() || local.Height == tx.XmrMinedHeight) && local.Height > 0 && local.BlockHash != "" &&
+				(!inbound || (tx.IsFinal() && !tombstone.mayReuseOrphanFinalPayload(tx))) {
+				item := &types.TxInItem{BlockHeight: local.Height, BlockHash: local.BlockHash}
+				if !tombstone.blocksTxInItem(&types.TxIn{Chain: tx.Tx.Chain}, item) {
+					return true, nil
+				}
+			}
+
+			for _, future := range []bool{false, true} {
+				data, getErr := s.db.Get([]byte(createObserverTxKey(tx.Tx.Chain, tx.FinaliseHeight, future)), nil)
+				if errors.Is(getErr, leveldb.ErrNotFound) {
+					continue
+				}
+				if getErr != nil {
+					return false, getErr
+				}
+				var deck types.TxIn
+				if getErr = json.Unmarshal(data, &deck); getErr != nil {
+					return false, getErr
+				}
+				for _, item := range deck.TxArray {
+					if item != nil && item.EqualsObservedTx(tx) &&
+						(!tx.Tx.Chain.UsesHeightScopedErrata() || item.BlockHeight == tx.XmrMinedHeight) && !tombstone.blocksTxInItem(&deck, item) {
+						return true, nil
+					}
+				}
+			}
+			return false, nil
+		}
+	}
 	// Gossip admission and validated batch enqueue must use the original mined
 	// location, not the observation height rewritten during finalization.
 	return tombstone == nil || !tombstone.blocksObservedTx(tx), nil
+}
+
+// Only a scanner-owned mined deck can establish outbound provenance. A peer's
+// signature (even our own replayed signature) never invokes this producer path.
+func (s *ObserverStorage) localMinedObservation(tx common.ObservedTx) (*types.ObservationOccurrence, error) {
+	if s == nil || s.db == nil || tx.XmrMinedHeight <= 0 {
+		return nil, nil
+	}
+	tombstone, err := s.getErrataTombstone(tx.Tx.Chain, tx.Tx.ID.String())
+	if err != nil {
+		return nil, err
+	}
+	// Ordinary outbounds do not need a deck exception after commitment. Avoid
+	// decoding a whole deck unless this TxID actually has local orphan history.
+	if tombstone == nil || len(tombstone.OrphanOccurrences) == 0 || !tombstone.LocalOnly || tombstone.Committed || tombstone.HistoryExhausted || tombstone.isPermanentlyReverted() {
+		return nil, nil
+	}
+	data, err := s.db.Get([]byte(createObserverTxKey(tx.Tx.Chain, tx.FinaliseHeight, false)), nil)
+	if errors.Is(err, leveldb.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var deck types.TxIn
+	if err = json.Unmarshal(data, &deck); err != nil {
+		return nil, err
+	}
+	if deck.MemPool || deck.AllowFutureObservation {
+		return nil, nil
+	}
+	for _, item := range deck.TxArray {
+		if item != nil && item.EqualsObservedTx(tx) && item.BlockHeight == tx.XmrMinedHeight && item.BlockHash != "" {
+			required, requirementErr := confirmationRequirementAtFinaliseHeight(tx.FinaliseHeight, item.BlockHeight)
+			if requirementErr != nil {
+				return nil, requirementErr
+			}
+			return &types.ObservationOccurrence{Chain: tx.Tx.Chain, TxID: tx.Tx.ID, Height: item.BlockHeight, BlockHash: item.BlockHash, ConfirmationRequired: required}, nil
+		}
+	}
+	return nil, nil
 }
 
 type persistedErrata struct {
@@ -88,7 +181,24 @@ type errataCleanupMutation struct {
 	Delete         bool
 }
 
+type orphanOccurrence struct {
+	// LegacyRebuild is granted only by startup cleanup of a hashless saved
+	// deck. It exempts this history entry, never a later detected orphan.
+	LegacyRebuild         bool    `json:"legacy_rebuild,omitempty"`
+	FinaliseHeights       []int64 `json:"finalise_heights,omitempty"`
+	UnknownPayloadHistory bool    `json:"unknown_payload_history,omitempty"`
+	ConfirmationRequired  int64   `json:"confirmation_required,omitempty"`
+	ReobservePending      bool    `json:"reobserve_pending,omitempty"`
+	Height                int64   `json:"height"`
+	BlockHash             string  `json:"block_hash"`
+}
+
 type errataTombstone struct {
+	// Reaching a history limit holds this TxID at every location. Never evict
+	// old safety history, or prevent sibling transactions from being cleaned up.
+	HistoryExhausted  bool                   `json:"history_exhausted,omitempty"`
+	LocalOnly         bool                   `json:"local_only,omitempty"`
+	OrphanOccurrences []orphanOccurrence     `json:"orphan_occurrences,omitempty"`
 	Chain             common.Chain           `json:"chain"`
 	TxID              common.TxID            `json:"tx_id"`
 	OrphanHeight      int64                  `json:"orphan_height"`
@@ -115,7 +225,7 @@ func (t errataTombstone) hasCommittedRevertedOutcome() bool {
 // blocksMinedHeight keeps ordinary errata barriers scoped to the exact orphaned
 // location, except a known XMR reversal, even before local completion.
 func (t errataTombstone) blocksMinedHeight(height int64) bool {
-	if t.isPermanentlyReverted() || t.hasCommittedRevertedOutcome() {
+	if t.HistoryExhausted || t.isPermanentlyReverted() || t.hasCommittedRevertedOutcome() {
 		return true
 	}
 	if t.OrphanHeight > 0 && height == t.OrphanHeight {
@@ -127,11 +237,11 @@ func (t errataTombstone) blocksMinedHeight(height int64) bool {
 // blocksObservedTx fails closed when an observation cannot establish its
 // mining location. Permanent reversal is TxID-wide and needs no location.
 func (t errataTombstone) blocksObservedTx(tx common.ObservedTx) bool {
-	if t.isPermanentlyReverted() {
+	if t.HistoryExhausted || t.isPermanentlyReverted() {
 		return true
 	}
 	height, err := tx.CanonicalMinedHeight()
-	return err != nil || t.blocksMinedHeight(height)
+	return err != nil || t.blocksMinedHeight(height) || slices.ContainsFunc(t.OrphanOccurrences, func(o orphanOccurrence) bool { return o.Height == height })
 }
 
 // canonicalTxInMinedHeight reads the scanner-owned location before finalization
@@ -147,11 +257,30 @@ func canonicalTxInMinedHeight(txIn *types.TxIn, item *types.TxInItem) (int64, bo
 }
 
 func (t errataTombstone) blocksTxInItem(txIn *types.TxIn, item *types.TxInItem) bool {
-	if !txIn.Chain.UsesHeightScopedErrata() {
-		return t.blocksMinedHeight(item.BlockHeight)
+	if txIn == nil || item == nil || t.HistoryExhausted || t.isPermanentlyReverted() {
+		return true
 	}
-	height, ok := canonicalTxInMinedHeight(txIn, item)
-	return !ok || t.blocksMinedHeight(height)
+	if !t.LocalOnly {
+		if !txIn.Chain.UsesHeightScopedErrata() {
+			if t.blocksMinedHeight(item.BlockHeight) {
+				return true
+			}
+		} else {
+			height, ok := canonicalTxInMinedHeight(txIn, item)
+			if !ok || t.blocksMinedHeight(height) {
+				return true
+			}
+		}
+	}
+	if (txIn.MemPool || txIn.AllowFutureObservation) && (t.LocalOnly || txIn.Chain.UsesHeightScopedErrata()) {
+		return !t.LocalOnly
+	}
+	for _, occurrence := range t.OrphanOccurrences {
+		if occurrence.Height == item.BlockHeight && (item.BlockHash == "" || strings.EqualFold(occurrence.BlockHash, item.BlockHash)) {
+			return true
+		}
+	}
+	return false
 }
 
 func appendUniqueErrataHeight(heights []int64, height int64) []int64 {
@@ -224,6 +353,26 @@ func validateErrataTombstone(tombstone errataTombstone) error {
 		tombstone.OrphanHeight < 0 || tombstone.Generation == 0 || tombstone.VerifyAfterHeight < 0 {
 		return errors.New("observer errata tombstone is invalid")
 	}
+
+	if len(tombstone.OrphanOccurrences) > 64 {
+		return errors.New("local orphan occurrence history exceeds limit")
+	}
+	for _, occurrence := range tombstone.OrphanOccurrences {
+		if occurrence.Height <= 0 || occurrence.ConfirmationRequired < 0 {
+			return errors.New("invalid local orphan occurrence")
+		}
+		if occurrence.LegacyRebuild && (occurrence.BlockHash != "" || occurrence.UnknownPayloadHistory || len(occurrence.FinaliseHeights) == 0) {
+			return errors.New("invalid startup legacy occurrence")
+		}
+		if len(occurrence.FinaliseHeights) > 64 {
+			return errors.New("local final payload history exceeds limit")
+		}
+		for _, height := range occurrence.FinaliseHeights {
+			if height < occurrence.Height {
+				return errors.New("invalid local final payload height")
+			}
+		}
+	}
 	for _, height := range tombstone.OrphanHeights {
 		if height <= 0 {
 			return errors.New("observer errata tombstone has an invalid orphan height")
@@ -265,6 +414,8 @@ type errataTombstoneUpdate struct {
 	voterReverted     *bool
 	outcome           common.ErrataTxOutcome
 	recordDelivery    bool
+	legacyRebuild     bool
+	historyExhausted  map[string]struct{}
 }
 
 // applyErrata atomically fsyncs every tombstone and the corresponding exact
@@ -279,16 +430,21 @@ func (s *ObserverStorage) applyErrata(
 	return s.applyErrataBatch(block, errataTombstoneUpdate{recordDelivery: true}, mutations)
 }
 
-// applyLegacyErrata writes only the TxID tombstone and deck cleanup. Producers
-// without an acknowledgement callback retain their original one-shot gossip
-// behavior and must not silently enter XMR's durable retry outbox.
-func (s *ObserverStorage) applyLegacyErrata(
-	block types.ErrataBlock,
-	mutations []errataDeckMutation,
-) error {
+// applyObservationCleanup returns TxID-wide holds only after the cleanup batch
+// is durable. Callers can then revoke all volatile work for those IDs without
+// another storage read or broadening ordinary occurrence-scoped cleanup.
+func (s *ObserverStorage) applyObservationCleanup(block types.ErrataBlock, mutations []errataDeckMutation, durableOutbox, startupLegacy bool) (map[string]struct{}, error) {
+	if startupLegacy && (!block.LocalOnly || !block.Reobserve || block.BlockHash != "") {
+		return nil, errors.New("startup legacy cleanup requires a hashless local rebuild")
+	}
 	s.errataMu.Lock()
 	defer s.errataMu.Unlock()
-	return s.applyErrataBatch(block, errataTombstoneUpdate{}, mutations)
+	exhausted := make(map[string]struct{})
+	update := errataTombstoneUpdate{recordDelivery: durableOutbox && !startupLegacy, legacyRebuild: startupLegacy, historyExhausted: exhausted}
+	if err := s.applyErrataBatch(block, update, mutations); err != nil {
+		return nil, err
+	}
+	return exhausted, nil
 }
 
 // applyCommittedErrata is retained for focused storage tests. Committed means
@@ -324,6 +480,12 @@ func (s *ObserverStorage) applyErrataBatch(
 	if update.voterReverted != nil && update.verifyAfterHeight != 0 {
 		return errors.New("observer errata voter result update is invalid")
 	}
+	if block.LocalOnly {
+		if block.Height <= 0 || update.forceCommitted || update.voterReverted != nil {
+			return errors.New("invalid local orphan invalidation")
+		}
+		update.recordDelivery = false
+	}
 	batch := new(leveldb.Batch)
 	seen := make(map[string]struct{}, len(block.Txs))
 	for _, tx := range block.Txs {
@@ -333,6 +495,7 @@ func (s *ObserverStorage) applyErrataBatch(
 		}
 		seen[key] = struct{}{}
 		tombstone := errataTombstone{
+			LocalOnly:    block.LocalOnly,
 			Chain:        tx.Chain,
 			TxID:         tx.TxID,
 			OrphanHeight: block.Height,
@@ -346,9 +509,21 @@ func (s *ObserverStorage) applyErrataBatch(
 		if existing, err := s.getErrataTombstone(tx.Chain, tx.TxID.String()); err != nil {
 			return err
 		} else if existing != nil {
-			hadLocalDelivery = existing.OrphanHeight > 0 || len(existing.OrphanHeights) > 0
+			hadLocalDelivery = !existing.LocalOnly && (existing.OrphanHeight > 0 || len(existing.OrphanHeights) > 0)
 			tombstone = *existing
-			if block.Height <= 0 || tombstone.blocksMinedHeight(block.Height) {
+			if !block.LocalOnly && existing.LocalOnly {
+				// Local occurrences keep their hashes and payload histories;
+				// only network-reported heights gain the network barrier.
+				tombstone.OrphanHeight = 0
+				tombstone.OrphanHeights = nil
+			}
+			sameOccurrence := tombstone.blocksMinedHeight(block.Height)
+			if block.LocalOnly && tombstone.LocalOnly {
+				sameOccurrence = slices.ContainsFunc(tombstone.OrphanOccurrences, func(o orphanOccurrence) bool {
+					return o.Height == block.Height && strings.EqualFold(o.BlockHash, block.BlockHash)
+				})
+			}
+			if block.Height <= 0 || sameOccurrence || block.LocalOnly {
 				// The scanner can crash after this batch is fsynced but before it
 				// consumes OnStored. Its restart replay is the same handoff, not a
 				// new generation: preserve a committed receipt so an already-final
@@ -359,14 +534,81 @@ func (s *ObserverStorage) applyErrataBatch(
 				}
 				tombstone.Generation++
 				tombstone.OrphanHeight = block.Height
-				tombstone.OrphanHeights = appendUniqueErrataHeight(tombstone.OrphanHeights, existing.OrphanHeight)
+				if !existing.LocalOnly {
+					tombstone.OrphanHeights = appendUniqueErrataHeight(tombstone.OrphanHeights, existing.OrphanHeight)
+				}
 				tombstone.OrphanHeights = appendUniqueErrataHeight(tombstone.OrphanHeights, block.Height)
 				// Delivery and an explicit voter result are TxID-scoped. A later
 				// scanner height refines the exact local barrier without reopening
 				// an already-delivered errata outbox entry.
 			}
 		}
+		if block.LocalOnly {
+			heights := slices.Clone(block.FinaliseHeights[errataObservationKey(tx.Chain, tx.TxID.String())])
+			if update.legacyRebuild && len(heights) == 0 {
+				return errors.New("startup legacy cleanup has no saved final payload history")
+			}
+			occurrence := orphanOccurrence{Height: block.Height, BlockHash: block.BlockHash, ReobservePending: block.Reobserve, ConfirmationRequired: block.ConfirmationRequired, FinaliseHeights: heights, UnknownPayloadHistory: len(heights) == 0, LegacyRebuild: update.legacyRebuild}
+			if !slices.ContainsFunc(tombstone.OrphanOccurrences, func(o orphanOccurrence) bool {
+				return o.Height == occurrence.Height && strings.EqualFold(o.BlockHash, occurrence.BlockHash)
+			}) {
+
+				if len(tombstone.OrphanOccurrences) >= 64 {
+					tombstone.HistoryExhausted = true
+				} else {
+					if len(occurrence.FinaliseHeights) > 64 {
+						occurrence.FinaliseHeights = occurrence.FinaliseHeights[:64]
+						tombstone.HistoryExhausted = true
+					}
+					tombstone.OrphanOccurrences = append(tombstone.OrphanOccurrences, occurrence)
+				}
+			}
+			for i := range tombstone.OrphanOccurrences {
+				old := &tombstone.OrphanOccurrences[i]
+				if old.Height != occurrence.Height || !strings.EqualFold(old.BlockHash, occurrence.BlockHash) {
+					continue
+				}
+				// A normal invalidation never inherits or grants startup permission,
+				// including an ordinary hashless invalidation at the same height.
+				if !update.legacyRebuild {
+					old.LegacyRebuild = false
+				}
+				if len(old.FinaliseHeights) == 0 {
+					old.UnknownPayloadHistory = true
+				}
+				for _, height := range heights {
+					if !slices.Contains(old.FinaliseHeights, height) {
+						if len(old.FinaliseHeights) >= 64 {
+							tombstone.HistoryExhausted = true
+						} else {
+							old.FinaliseHeights = append(old.FinaliseHeights, height)
+						}
+					}
+				}
+
+			}
+			if block.Reobserve {
+				for i := range tombstone.OrphanOccurrences {
+					if tombstone.OrphanOccurrences[i].Height == block.Height && strings.EqualFold(tombstone.OrphanOccurrences[i].BlockHash, block.BlockHash) {
+						tombstone.OrphanOccurrences[i].ReobservePending = true
+						tombstone.OrphanOccurrences[i].ConfirmationRequired = max(tombstone.OrphanOccurrences[i].ConfirmationRequired, block.ConfirmationRequired)
+					}
+				}
+			}
+
+			if block.Reobserve && !tombstone.HistoryExhausted && !tombstone.isPermanentlyReverted() {
+				pending := types.ObservationOccurrence{Chain: tx.Chain, TxID: tx.TxID, Height: block.Height, BlockHash: block.BlockHash, ConfirmationRequired: block.ConfirmationRequired}
+				encoded, encodeErr := json.Marshal(pending)
+				if encodeErr != nil {
+					return encodeErr
+				}
+				batch.Put([]byte(localReobservationKey(pending)), encoded)
+			}
+		} else {
+			tombstone.LocalOnly = false
+		}
 		if update.forceCommitted {
+			tombstone.LocalOnly = false
 			tombstone.Committed = true
 			if tombstone.Outcome == common.ErrataTxOutcome_ERRATA_TX_OUTCOME_UNSPECIFIED && tombstone.VoterReverted == nil && tombstone.VerifyAfterHeight == 0 {
 				tombstone.VerifyAfterHeight = update.verifyAfterHeight
@@ -406,6 +648,9 @@ func (s *ObserverStorage) applyErrataBatch(
 		}
 		if err := validateErrataTombstone(tombstone); err != nil {
 			return err
+		}
+		if tombstone.HistoryExhausted && update.historyExhausted != nil {
+			update.historyExhausted[errataObservationKey(tx.Chain, tx.TxID.String())] = struct{}{}
 		}
 		encoded, err := json.Marshal(tombstone)
 		if err != nil {
@@ -1372,4 +1617,238 @@ func (s *ObserverStorage) completePendingXMRCertificate(tx common.AttestTx) erro
 	s.certificateMu.Lock()
 	defer s.certificateMu.Unlock()
 	return s.db.Delete([]byte(key), &opt.WriteOptions{Sync: true})
+}
+
+// PendingLocalReobservations is read once at startup. Runtime retries use the
+// pending map, not repeated history scans during each deck pass.
+func localReobservationKey(occurrence types.ObservationOccurrence) string {
+	return fmt.Sprintf("%s%s/%s/%d/%s", LocalReobservationKeyPrefix, occurrence.Chain, occurrence.TxID, occurrence.Height, strings.ToLower(occurrence.BlockHash))
+}
+
+func (s *ObserverStorage) PendingLocalReobservations() ([]types.ObservationOccurrence, error) {
+	pending := make(map[string]types.ObservationOccurrence)
+	iter := s.db.NewIterator(util.BytesPrefix([]byte(LocalReobservationKeyPrefix)), nil)
+	for iter.Next() {
+		var occurrence types.ObservationOccurrence
+		if err := json.Unmarshal(iter.Value(), &occurrence); err != nil {
+			iter.Release()
+			return nil, err
+		}
+		if occurrence.Chain.IsEmpty() || occurrence.TxID.IsEmpty() || occurrence.Height <= 0 || occurrence.ConfirmationRequired < 0 {
+			iter.Release()
+			return nil, errors.New("invalid durable local reobservation")
+		}
+		tombstone, err := s.getErrataTombstone(occurrence.Chain, occurrence.TxID.String())
+		if err != nil {
+			iter.Release()
+			return nil, err
+		}
+		if tombstone == nil || (!tombstone.HistoryExhausted && !tombstone.isPermanentlyReverted()) {
+			pending[localReobservationKey(occurrence)] = occurrence
+		}
+	}
+	err := iter.Error()
+	iter.Release()
+	if err != nil {
+		return nil, err
+	}
+	// Also read the older flags kept inside tombstones; completion clears both representations.
+	tombstones, err := s.getErrataTombstones()
+	if err != nil {
+		return nil, err
+	}
+	for _, tombstone := range tombstones {
+		if tombstone.HistoryExhausted || tombstone.isPermanentlyReverted() {
+			continue
+		}
+		for _, o := range tombstone.OrphanOccurrences {
+			if o.ReobservePending {
+				occurrence := types.ObservationOccurrence{Chain: tombstone.Chain, TxID: tombstone.TxID, Height: o.Height, BlockHash: o.BlockHash, ConfirmationRequired: o.ConfirmationRequired}
+				pending[localReobservationKey(occurrence)] = occurrence
+			}
+		}
+	}
+	result := make([]types.ObservationOccurrence, 0, len(pending))
+	for _, o := range pending {
+		result = append(result, o)
+	}
+	return result, nil
+}
+
+func (s *ObserverStorage) CompleteLocalReobservation(occurrence types.ObservationOccurrence) error {
+	return s.CompleteLocalReobservations([]types.ObservationOccurrence{occurrence})
+}
+
+func (s *ObserverStorage) CompleteLocalReobservations(occurrences []types.ObservationOccurrence) error {
+	s.errataMu.Lock()
+	defer s.errataMu.Unlock()
+	tombstones := make(map[string]*errataTombstone)
+	for _, occurrence := range occurrences {
+		key := errataTombstoneKey(occurrence.Chain, occurrence.TxID.String())
+		tombstone, found := tombstones[key]
+		if !found {
+			var err error
+			tombstone, err = s.getErrataTombstone(occurrence.Chain, occurrence.TxID.String())
+			if err != nil {
+				return err
+			}
+			if tombstone == nil {
+				continue
+			}
+			tombstones[key] = tombstone
+		}
+		for i := range tombstone.OrphanOccurrences {
+			old := &tombstone.OrphanOccurrences[i]
+			if old.Height == occurrence.Height && strings.EqualFold(old.BlockHash, occurrence.BlockHash) {
+				old.ReobservePending = false
+			}
+		}
+	}
+	batch := new(leveldb.Batch)
+	for _, occurrence := range occurrences {
+		batch.Delete([]byte(localReobservationKey(occurrence)))
+	}
+	for key, tombstone := range tombstones {
+		data, err := json.Marshal(tombstone)
+		if err != nil {
+			return err
+		}
+		batch.Put([]byte(key), data)
+	}
+	if batch.Len() == 0 {
+		return nil
+	}
+	return s.db.Write(batch, &opt.WriteOptions{Sync: true})
+}
+
+// Identity separation is proved only against known old local payloads. Startup
+// legacy rebuilds are the sole exception: the canonical gate still checks fresh
+// inclusion/maturity on every route, but identical old signatures may contribute.
+// Other missing history and detected orphan re-entry stay held.
+func (t errataTombstone) mayReuseOrphanFinalPayload(tx common.ObservedTx) bool {
+	if t.HistoryExhausted {
+		return true
+	}
+	for _, old := range t.OrphanOccurrences {
+		if t.LocalOnly && !t.Committed && old.LegacyRebuild && old.BlockHash == "" {
+			continue
+		}
+		if tx.Tx.Chain.Equals(common.XMRChain) && tx.XmrMinedHeight != old.Height {
+			continue
+		}
+		if old.UnknownPayloadHistory || len(old.FinaliseHeights) == 0 || slices.Contains(old.FinaliseHeights, tx.FinaliseHeight) {
+			return true
+		}
+	}
+	return false
+}
+
+// committedObservation is a local receipt for accepted THORNode work. The item
+// retains the original block anchor even if scanner cleanup removes its deck.
+type committedObservation struct {
+	Tx                     common.ObservedTx `json:"tx"`
+	Item                   *types.TxInItem   `json:"item"`
+	MemPool                bool              `json:"mem_pool"`
+	AllowFutureObservation bool              `json:"allow_future_observation"`
+}
+
+func committedObservationKey(tx common.ObservedTx, future bool) (string, error) {
+	// Final completion supersedes the matching non-final event. These are local
+	// journal keys only; no signed payload or consensus identity is changed.
+	// Nonce and completion bookkeeping already do not bind deck completion.
+	tx.BlockHeight = tx.FinaliseHeight
+	tx.Signers, tx.OutHashes, tx.SolNonce = nil, nil, nil
+	tx.Status = 0
+	payload, err := tx.GetSignablePayloadWithInbound(false)
+	if err != nil {
+		return "", err
+	}
+	var route byte
+	if future {
+		route = 1
+	}
+	digest := sha256.Sum256(append(payload, route))
+	return fmt.Sprintf("%s%x", CommittedObservationKeyPrefix, digest), nil
+}
+
+func validateCommittedObservation(record committedObservation) error {
+	if record.Item == nil || record.Tx.Tx.Chain.IsEmpty() || record.Tx.Tx.ID.IsEmpty() || !record.Item.EqualsObservedTx(record.Tx) {
+		return errors.New("invalid committed observation receipt")
+	}
+	if record.Tx.Tx.Chain.UsesHeightScopedErrata() && !record.MemPool && !record.AllowFutureObservation {
+		height, err := record.Tx.CanonicalMinedHeight()
+		if err != nil || height != record.Item.BlockHeight {
+			return errors.New("committed observation receipt has a different mined height")
+		}
+	}
+	return nil
+}
+
+func (s *ObserverStorage) SaveCommittedObservation(record committedObservation) error {
+	if err := validateCommittedObservation(record); err != nil {
+		return err
+	}
+	key, err := committedObservationKey(record.Tx, record.AllowFutureObservation)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	if s.beforeSyncTxWrite != nil {
+		if err = s.beforeSyncTxWrite(); err != nil {
+			return err
+		}
+	}
+	return s.db.Put([]byte(key), data, &opt.WriteOptions{Sync: true})
+}
+
+func (s *ObserverStorage) PendingCommittedObservations() ([]committedObservation, error) {
+	iter := s.db.NewIterator(util.BytesPrefix([]byte(CommittedObservationKeyPrefix)), nil)
+	defer iter.Release()
+	var records []committedObservation
+	for iter.Next() {
+		var record committedObservation
+		if err := json.Unmarshal(iter.Value(), &record); err != nil {
+			return nil, fmt.Errorf("decode committed observation receipt: %w", err)
+		}
+		if err := validateCommittedObservation(record); err != nil {
+			return nil, err
+		}
+		key, err := committedObservationKey(record.Tx, record.AllowFutureObservation)
+		if err != nil {
+			return nil, err
+		}
+		if string(iter.Key()) != key {
+			return nil, errors.New("committed observation receipt key does not match its payload")
+		}
+		records = append(records, record)
+	}
+	return records, iter.Error()
+}
+
+// CompleteCommittedObservation atomically completes the retry and its exact
+// deck mutation. Failed writes retain both for idempotent callback replay.
+func (s *ObserverStorage) CompleteCommittedObservation(key string, mutation *errataDeckMutation) error {
+	batch := new(leveldb.Batch)
+	batch.Delete([]byte(key))
+	if mutation != nil {
+		deckKey := []byte(createObserverTxKey(mutation.key.chain, mutation.key.height, mutation.key.allowFutureObservation))
+		if mutation.txIn == nil {
+			batch.Delete(deckKey)
+		} else {
+			data, err := json.Marshal(mutation.txIn)
+			if err != nil {
+				return err
+			}
+			batch.Put(deckKey, data)
+		}
+	}
+	if s.beforeSyncTxWrite != nil {
+		if err := s.beforeSyncTxWrite(); err != nil {
+			return err
+		}
+	}
+	return s.db.Write(batch, &opt.WriteOptions{Sync: true})
 }

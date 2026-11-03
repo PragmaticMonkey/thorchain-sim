@@ -311,6 +311,7 @@
               "vault_pub_key_eddsa": "tthorpub1zcjduepqzupdpx7334mjeuuggnvxv3ctkghu0qcz2eml30tgu9ukw58z6uusmmxmys"
             }
           ],
+          "exact_memo_consensus": true,
           "finalised_height": "6",
           "height": "6",
           "out_txs": null,

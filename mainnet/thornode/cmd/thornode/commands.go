@@ -159,6 +159,9 @@ func addModuleInitFlags(startCmd *cobra.Command) {
 	startCmd.Flags().Bool("sim-enable", false, "Enable local disposable WASM and EndBlock simulation queries")
 	startCmd.Flags().String("sim-cache-dir", "", "Separate simulation WASM cache directory (temporary by default)")
 	startCmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
+		if err := checkASLR(); err != nil {
+			return err
+		}
 		serverCtx := server.GetServerContextFromCmd(cmd)
 
 		// Bind flags to the Context's Viper so the app construction can set

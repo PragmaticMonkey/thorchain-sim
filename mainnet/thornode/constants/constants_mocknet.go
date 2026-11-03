@@ -67,6 +67,7 @@ func init() {
 		StableReserveEnabled:                1,
 		MultipleAffiliatesMaxCount:          5,
 		BankSendEnabled:                     1,
+		WasmDeployEnabled:                   1,
 		MaxAbsentKeygenReporters:            0,
 	}
 	boolOverrides = map[ConstantName]bool{

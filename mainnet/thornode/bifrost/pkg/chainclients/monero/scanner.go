@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"slices"
@@ -63,6 +64,8 @@ type Scanner struct {
 	// already halted — meaning vaults can drift indefinitely undetected.
 	solvencyReporter func(int64) error
 
+	observationRescanFloor atomic.Int64
+	observationGeneration  atomic.Uint64
 	currentBlockHeight     *atomic.Int64
 	daemonTipHeight        *atomic.Int64
 	lastFee                *atomic.Uint64
@@ -244,32 +247,49 @@ func isRetryableScannerStateError(err error) bool {
 }
 
 func (s *Scanner) FetchTxs(fetchHeight, chainHeight int64) (stypes.TxIn, error) {
-	txIn, err := s.fetchTxs(fetchHeight, chainHeight)
-	if errors.Is(err, sidecar.ErrUnavailableBlock) {
-		return txIn, btypes.ErrUnavailableBlock
-	}
-	if errors.Is(err, btypes.ErrUnavailableBlock) {
-		return txIn, err
-	}
-	// All block reads, including prefetch, reorg and catch-up reads, leave through
-	// this boundary. A structural height mismatch must never become a generic
-	// stall error that BlockScanner can use to skip the durable cursor forward.
-	if _, ok := errors.AsType[*sidecar.ChainBlockHeightMismatchError](err); !ok {
-		return txIn, err
-	}
-	nextHeight := fetchHeight
-	if state, known := s.sidecar.CachedScannerState(); known && state.NextHeight != nil {
-		nextHeight = int64(*state.NextHeight)
-	}
-	return txIn, &btypes.ScannerRecoveryRequiredError{
-		CurrentHeight: fetchHeight,
-		NextHeight:    nextHeight,
-		Reason:        err.Error(),
-	}
-}
-
-func (s *Scanner) fetchTxs(fetchHeight, chainHeight int64) (stypes.TxIn, error) {
 	txIn := stypes.TxIn{Chain: common.XMRChain}
+	var rescan *observationRescan
+	if s.reorgStore != nil {
+		for attempts := 0; attempts < 64; attempts++ {
+			var err error
+			rescan, err = s.reorgStore.ObservationRescan()
+			if err != nil {
+				return txIn, err
+			}
+			if rescan == nil {
+				break
+			}
+			reason := ""
+			if rescan.Height-1 < s.observationRescanFloor.Load() {
+				reason = "pending observation rescan is below configured scanner floor"
+			}
+			if reason == "" && s.sidecar != nil {
+				state, stateErr := s.sidecar.ScannerState()
+				if stateErr != nil {
+					return txIn, stateErr
+				}
+				if state.NextHeight == nil || *state.NextHeight > math.MaxInt64 {
+					return txIn, errors.New("XMR rescan has no valid authenticated cursor")
+				}
+				limit := s.cursorReplayLimit()
+				if limit <= 0 || int64(*state.NextHeight)-rescan.Height > limit || fetchHeight-rescan.Height > limit {
+					reason = "pending observation rescan exceeds automatic rewind window"
+				}
+			}
+			if reason == "" {
+				break
+			}
+			if err = s.reorgStore.DeferObservationRescan(*rescan, reason); err != nil {
+				return txIn, err
+			}
+			s.logger.Error().Int64("height", rescan.Height).Str("reason", reason).Msg("XMR observation recovery deferred to operator; eligible later recovery and forward scanning continue")
+			rescan = nil
+		}
+		if rescan != nil && rescan.Height < fetchHeight {
+			return txIn, &btypes.RewindRequiredError{NextHeight: rescan.Height}
+		}
+	}
+
 	if s.sidecar == nil {
 		return txIn, fmt.Errorf("monero scanner requires sidecar for chain queries")
 	}
@@ -299,6 +319,11 @@ func (s *Scanner) fetchTxs(fetchHeight, chainHeight int64) (stypes.TxIn, error) 
 	// sync, and journal operations below.
 	s.scanMu.Lock()
 	defer s.scanMu.Unlock()
+	if rescan != nil && rescan.Height == fetchHeight {
+		if err = s.prepareObservationRescan(*rescan); err != nil {
+			return txIn, err
+		}
+	}
 
 	// Registration may rewind the sidecar to an older vault birthday. Refresh
 	// vaults before touching the reorg journal, emitting errata, or advancing
@@ -409,6 +434,18 @@ func (s *Scanner) fetchTxs(fetchHeight, chainHeight int64) (stypes.TxIn, error) 
 		}
 	}
 
+	if rescan != nil && rescan.Height == fetchHeight {
+		expected := *rescan
+		previousFinalize := txIn.FinalizePersistence
+		txIn.FinalizePersistence = func() error {
+			if previousFinalize != nil {
+				if err := previousFinalize(); err != nil {
+					return err
+				}
+			}
+			return s.reorgStore.CompleteObservationRescan(expected)
+		}
+	}
 	replayHandedOff = true
 	return txIn, nil
 }
@@ -498,6 +535,7 @@ func (s *Scanner) EnqueueAuthenticatedOutboundReplay(tx common.ObservedTx) (bool
 	}
 	record := authenticatedInternalInboundReplay{
 		Kind:              authenticatedReplaySourcePayout,
+		SourceVote:        true,
 		TxID:              normalizeTxID(tx.Tx.ID.String()),
 		TxKey:             strings.ToLower(strings.TrimSpace(tx.XmrTxKey)),
 		BlockHeight:       location.Height,
@@ -542,6 +580,7 @@ func (s *Scanner) persistAuthenticatedPayoutReceipt(proof sidecar.Transfer, reco
 	if !ok {
 		return errors.New("cannot build authenticated xmr payout observation")
 	}
+	item.BlockHash = record.BlockHash
 	meta := &reorgBlockMeta{Height: record.BlockHeight, BlockHash: record.BlockHash, PreviousHash: record.PreviousHash, ProvenanceComplete: true}
 	return s.reorgStore.PutAuthenticatedObservation(meta, item)
 }
@@ -551,8 +590,14 @@ func (s *Scanner) persistAuthenticatedPayoutReceipt(proof sidecar.Transfer, reco
 // calls carry a signing height rather than the eventual mined height and are
 // deliberately not enrolled; their normal future scan sees the MarkSpent
 // metadata directly.
-func (s *Scanner) EnqueueAuthenticatedInternalInboundReplay(tx common.ObservedTx) (bool, error) {
+//
+// sourceVote is true for a pre-consensus import. Its replay is claimed ahead
+// of committed catch-up, since it is how a non-combiner casts its own vote.
+func (s *Scanner) EnqueueAuthenticatedInternalInboundReplay(tx common.ObservedTx, sourceVote bool) (bool, error) {
 	if s.internalReplayStore == nil || s.reorgStore == nil || s.sidecar == nil || !isXMRTxMigrateMemo(tx.Tx.Memo) {
+		return false, nil
+	}
+	if !sourceVote && s.internalReplayStore.RecentlyDelivered(tx.Tx.ID.String()) {
 		return false, nil
 	}
 	if err := validateXMRSpentRefsForSidecar(tx); err != nil {
@@ -685,6 +730,7 @@ func (s *Scanner) EnqueueAuthenticatedInternalInboundReplay(tx common.ObservedTx
 		FeeThorchain:           feeThorchain,
 		Memo:                   strings.TrimSpace(tx.Tx.Memo),
 		SpentOutputRefs:        authenticatedInternalSpentRefsFromCommon(tx.SpentOutputRefs),
+		SourceVote:             sourceVote,
 	}
 	// Persist the replay identity before mutating sidecar reconciliation. A
 	// crash at any later point leaves a claim which can repeat MarkObserved.
@@ -1122,6 +1168,7 @@ func (s *Scanner) authenticatedMigrationItemsFromProof(
 	if !ok {
 		return nil, nil, errors.New("sidecar proof could not form source authentication item")
 	}
+	source.BlockHash = record.BlockHash
 	source.SpentOutputRefs = make([]*common.OutputRef, 0, len(record.SpentOutputRefs))
 	for _, ref := range record.SpentOutputRefs {
 		copyRef := &common.OutputRef{
@@ -1150,6 +1197,7 @@ func (s *Scanner) authenticatedMigrationItemsFromProof(
 	if !ok {
 		return nil, nil, errors.New("sidecar proof could not form destination observation")
 	}
+	destination.BlockHash = record.BlockHash
 	return source, destination, nil
 }
 
@@ -1172,7 +1220,17 @@ func (s *Scanner) fetchTransfersByHeight(fetchHeight, chainHeight int64, blockHa
 		// the operator, instead of re-fetching this height forever.
 		return nil, s.mapScannerContinuityError(fetchHeight, err)
 	}
-	return s.transfersToTxInItems(resp, fetchHeight)
+	items, err := s.transfersToTxInItems(resp, fetchHeight)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
+		if item.BlockHeight != fetchHeight {
+			return nil, errors.New("XMR scan returned an observation outside its authenticated block")
+		}
+		item.BlockHash = blockHash
+	}
+	return items, nil
 }
 
 func (s *Scanner) mapScannerContinuityError(fetchHeight int64, err error) error {
@@ -1546,17 +1604,46 @@ func (s *Scanner) canonicalObservationReceipts() ([]scannerObservationReceiptCla
 			Msg("bounding monero observation receipt redelivery; remainder follows next fetch")
 		claims = claims[:maxObservationReceiptsPerFetch]
 	}
+
+	kept := claims[:0]
 	for _, claim := range claims {
+		for _, item := range claim.entry.Items {
+			if item.BlockHash == "" {
+				item.BlockHash = claim.entry.BlockHash
+			}
+			if !strings.EqualFold(item.BlockHash, claim.entry.BlockHash) {
+				return nil, errors.New("XMR receipt item has conflicting original block hash")
+			}
+		}
 		meta, metaErr := s.reorgStore.Get(claim.entry.Height)
 		if metaErr != nil {
 			return nil, metaErr
 		}
-		if meta == nil || !strings.EqualFold(meta.BlockHash, claim.entry.BlockHash) ||
-			!strings.EqualFold(meta.PreviousHash, claim.entry.PreviousHash) {
+		if meta == nil || (strings.EqualFold(meta.BlockHash, claim.entry.BlockHash) && !strings.EqualFold(meta.PreviousHash, claim.entry.PreviousHash)) {
 			return nil, fmt.Errorf("xmr scanner receipt at height %d is not bound to the canonical journal", claim.entry.Height)
 		}
+		if !strings.EqualFold(meta.BlockHash, claim.entry.BlockHash) {
+			txs := make([]stypes.ErrataTx, 0, len(claim.entry.Items))
+			seen := make(map[string]struct{})
+			for _, item := range claim.entry.Items {
+				txID := normalizeTxID(item.Tx)
+				if _, exists := seen[txID]; exists {
+					continue
+				}
+				seen[txID] = struct{}{}
+				txs = append(txs, stypes.ErrataTx{Chain: s.chain, TxID: common.TxID(txID)})
+			}
+			if err := s.deliverLocalInvalidation(claim.entry.Height, claim.entry.BlockHash, txs); err != nil {
+				return nil, err
+			}
+			if err := s.reorgStore.AckObservationReceipts([]scannerObservationReceiptClaim{claim}, nil); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		kept = append(kept, claim)
 	}
-	return claims, nil
+	return kept, nil
 }
 
 // prepareCanonicalObservationHandoff enforces THOR's permanent Reverted
@@ -2054,6 +2141,7 @@ func (s *Scanner) processReorg(
 		return nil, nil
 	}
 
+	s.invalidateObservationView()
 	s.logger.Warn().
 		Int64("height", previousHeight+1).
 		Int64("previous_height", previousHeight).
@@ -2243,11 +2331,6 @@ func (s *Scanner) discoverReorgReplacement(
 		}
 		canonical, err := s.sidecar.ChainBlock(height)
 		if err != nil {
-			if recoveryErr := reorgHeightMismatchRecoveryError(
-				err, previousHeight+1, height, "reorg check",
-			); recoveryErr != nil {
-				return sidecar.ChainBlock{}, nil, nil, recoveryErr
-			}
 			return sidecar.ChainBlock{}, nil, nil, fmt.Errorf(
 				"fail to fetch monero block %d during reorg check: %w", height, err,
 			)
@@ -2274,11 +2357,6 @@ func (s *Scanner) discoverReorgReplacement(
 	for height := anchor.Height + 1; height <= previousHeight; height++ {
 		canonical, err := s.sidecar.ChainBlock(height)
 		if err != nil {
-			if recoveryErr := reorgHeightMismatchRecoveryError(
-				err, previousHeight+1, anchor.Height+1, "reorg replay",
-			); recoveryErr != nil {
-				return sidecar.ChainBlock{}, nil, nil, recoveryErr
-			}
 			return sidecar.ChainBlock{}, nil, nil, fmt.Errorf(
 				"fail to fetch monero replacement block %d: %w", height, err,
 			)
@@ -2293,34 +2371,19 @@ func (s *Scanner) discoverReorgReplacement(
 	return anchor, replacements, oldMetas, nil
 }
 
-// reorgHeightMismatchRecoveryError maps the shared typed height mismatch to
-// terminal reorg recovery before any rewind or journal mutation.
-func reorgHeightMismatchRecoveryError(
-	err error,
-	currentHeight,
-	nextHeight int64,
-	phase string,
-) error {
-	var mismatch *sidecar.ChainBlockHeightMismatchError
-	if !errors.As(err, &mismatch) {
-		return nil
-	}
-	return &btypes.ScannerRecoveryRequiredError{
-		CurrentHeight: currentHeight,
-		NextHeight:    nextHeight,
-		Reason: fmt.Sprintf(
-			"monero %s requested height %d but the chain query returned height %d",
-			phase,
-			mismatch.RequestedHeight,
-			mismatch.ReturnedHeight,
-		),
-	}
-}
-
 func (s *Scanner) emitReorgErrata(
 	blockMeta *reorgBlockMeta,
 	replayedReplacementMetas []*reorgBlockMeta,
 ) error {
+	// Every old occurrence is invalidated before slow location/pool probes or
+	// any relocation watch can leave it eligible for final observation.
+	local := make([]stypes.ErrataTx, 0, len(blockMeta.CustomerTransactions))
+	for _, tx := range blockMeta.CustomerTransactions {
+		local = append(local, stypes.ErrataTx{TxID: common.TxID(tx), Chain: s.chain})
+	}
+	if err := s.deliverLocalInvalidation(blockMeta.Height, blockMeta.BlockHash, local); err != nil {
+		return err
+	}
 	errataTxs := make([]stypes.ErrataTx, 0)
 	for _, tx := range blockMeta.CustomerTransactions {
 		vaultOrigin := !blockMeta.ProvenanceComplete || reorgMetaHasVaultOrigin(blockMeta, tx)
@@ -2372,7 +2435,7 @@ func (s *Scanner) emitReorgErrata(
 			// the journal, or until it disappears and errata becomes final.
 			if err = s.watchRelocationWithRecovery(scannerRelocationWatch{
 				TxID:           tx,
-				OriginalHeight: blockMeta.Height,
+				OriginalHeight: blockMeta.Height, OriginalBlockHash: blockMeta.BlockHash, LocallyInvalidated: true,
 				VaultOrigin:    vaultOrigin,
 				LocationHeight: location.Height,
 				BlockHash:      location.BlockHash,
@@ -2394,7 +2457,7 @@ func (s *Scanner) emitReorgErrata(
 		}
 		if exists {
 			if err := s.watchRelocationWithRecovery(scannerRelocationWatch{
-				TxID: tx, OriginalHeight: blockMeta.Height, InPool: true, VaultOrigin: vaultOrigin,
+				TxID: tx, OriginalHeight: blockMeta.Height, OriginalBlockHash: blockMeta.BlockHash, LocallyInvalidated: true, InPool: true, VaultOrigin: vaultOrigin,
 			}); err != nil {
 				return err
 			}
@@ -2402,7 +2465,7 @@ func (s *Scanner) emitReorgErrata(
 		}
 		if vaultOrigin {
 			if err := s.watchRelocationWithRecovery(scannerRelocationWatch{
-				TxID: tx, OriginalHeight: blockMeta.Height, HoldAbsent: true, VaultOrigin: true,
+				TxID: tx, OriginalHeight: blockMeta.Height, OriginalBlockHash: blockMeta.BlockHash, LocallyInvalidated: true, HoldAbsent: true, VaultOrigin: true,
 			}); err != nil {
 				return err
 			}
@@ -2438,7 +2501,16 @@ func (s *Scanner) watchRelocationWithRecovery(watch scannerRelocationWatch) erro
 	return nil
 }
 
+func (s *Scanner) deliverLocalInvalidation(height int64, hash string, txs []stypes.ErrataTx) error {
+	return s.deliverErrataBlock(stypes.ErrataBlock{Height: height, BlockHash: hash, LocalOnly: true, Txs: txs})
+}
+
 func (s *Scanner) deliverReorgErrata(height int64, errataTxs []stypes.ErrataTx) error {
+	return s.deliverErrataBlock(stypes.ErrataBlock{Height: height, Txs: errataTxs})
+}
+
+func (s *Scanner) deliverErrataBlock(block stypes.ErrataBlock) error {
+	height, errataTxs := block.Height, block.Txs
 	if len(errataTxs) == 0 {
 		return nil
 	}
@@ -2450,7 +2522,6 @@ func (s *Scanner) deliverReorgErrata(height int64, errataTxs []stypes.ErrataTx) 
 	// separately after Thornode explicitly reports ObservedTxVoter.Reverted.
 	terminal := make(chan error, 1)
 	var once sync.Once
-	block := stypes.ErrataBlock{Height: height, Txs: errataTxs}
 	block.OnStored = func() { once.Do(func() { terminal <- nil }) }
 	block.OnRejected = func(err error) { once.Do(func() { terminal <- err }) }
 	// The queue is unbuffered and this runs with scanMu held, so an observer
@@ -2487,7 +2558,17 @@ func (s *Scanner) reconcileRelocationWatches() error {
 	if len(watches) > 0 {
 		s.relocationWatchCursor = normalizeTxID(watches[len(watches)-1].TxID)
 	}
+
 	for _, watch := range watches {
+		if !watch.LocallyInvalidated && watch.OriginalHeight > 0 {
+			if deliveryErr := s.deliverLocalInvalidation(watch.OriginalHeight, watch.OriginalBlockHash, []stypes.ErrataTx{{TxID: common.TxID(watch.TxID), Chain: s.chain}}); deliveryErr != nil {
+				return deliveryErr
+			}
+			watch.LocallyInvalidated = true
+			if storeErr := s.reorgStore.WatchRelocation(watch); storeErr != nil {
+				return storeErr
+			}
+		}
 		location, locationErr := s.sidecar.CanonicalTxLocation(watch.TxID)
 		if locationErr != nil {
 			if !sidecar.IsHTTPStatus(locationErr, http.StatusNotFound) {
@@ -2671,7 +2752,8 @@ func (s *Scanner) refreshAsgardLookup(nextScanHeight int64) error {
 			vault.PubKeyFrost,
 			xmrVaultRegistrationBirthday(vault.VaultCreationHeightXmr, nextScanHeight),
 		); addErr != nil {
-			return fmt.Errorf("fail to refresh active xmr vault %s: %w", vault.PubKey.String(), addErr)
+			s.logger.Debug().Err(addErr).Str("vault_pubkey", vault.PubKey.String()).Msg("skip xmr vault during asgard lookup refresh")
+			continue
 		}
 	}
 
@@ -2688,13 +2770,14 @@ func (s *Scanner) refreshAsgardLookup(nextScanHeight int64) error {
 			s.logger.Debug().Err(vaultErr).Str("vault_pubkey", pair.PubKey.String()).Msg("skip xmr pubkey during asgard lookup refresh")
 			continue
 		}
-		if addErr := s.addFrostVaultToLookup(
+		if err := s.addFrostVaultToLookup(
 			lookup,
 			seenVaults,
 			vault.PubKeyFrost,
 			xmrVaultRegistrationBirthday(vault.VaultCreationHeightXmr, nextScanHeight),
-		); addErr != nil {
-			return fmt.Errorf("fail to refresh xmr vault %s from pubkey lookup: %w", vault.PubKey.String(), addErr)
+		); err != nil {
+			s.logger.Debug().Err(err).Str("vault_pubkey", vault.PubKey.String()).Msg("skip xmr vault during pubkey lookup refresh")
+			continue
 		}
 	}
 
@@ -3248,3 +3331,41 @@ func isFrostScannerHashMismatchErr(err error) bool {
 	}
 	return strings.Contains(strings.ToLower(err.Error()), "scanner sync hash mismatch")
 }
+
+func (s *Scanner) invalidateObservationView() {
+	for {
+		old := s.observationGeneration.Load()
+		// Saturation holds the verifier rather than wrapping to an old generation.
+		if old == math.MaxUint64 || s.observationGeneration.CompareAndSwap(old, old+1) {
+			return
+		}
+	}
+}
+
+// prepareObservationRescan reuses the authenticated, bounded sidecar rewind.
+// The request remains durable until Observer acceptance and cursor persistence.
+func (s *Scanner) prepareObservationRescan(request observationRescan) error {
+	state, err := s.sidecar.ScannerState()
+	if err != nil {
+		return err
+	}
+	if state.NextHeight == nil {
+		return errors.New("XMR rescan has no authenticated cursor")
+	}
+	if int64(*state.NextHeight) <= request.Height {
+		return nil
+	}
+	distance := int64(*state.NextHeight) - request.Height
+	if limit := s.cursorReplayLimit(); limit <= 0 || distance > limit {
+		return errors.New("pending observation rescan exceeds authenticated rewind window; retry bounds check")
+	}
+	anchor, err := s.sidecar.ChainBlock(request.Height - 1)
+	if err != nil {
+		return err
+	}
+	_, err = s.sidecar.RewindScannerForReorg(request.Height, request.Height-1, anchor.Hash)
+	return err
+}
+
+// SetObservationRescanFloor shares the generic scanner's previous-height floor.
+func (s *Scanner) SetObservationRescanFloor(height int64) { s.observationRescanFloor.Store(height) }

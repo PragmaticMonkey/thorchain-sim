@@ -57,11 +57,7 @@ func TestQuorumTxCommittedAppliesXMRSpentRefs(t *testing.T) {
 
 		// Pre-populate the observedTxs map so handleQuorumTxCommitted doesn't
 		// return early at the "!ok" check. We need a matching txKey.
-		k := txKey{
-			Chain:     common.XMRChain,
-			ID:        "xmr-committed-1",
-			Finalized: tx.IsFinal(),
-		}
+		k := mustObservedTxKey(t, tx, false, false)
 		ag.mu.Lock()
 		ag.observedTxs[k] = ag.observedTxsPool.NewAttestationState(&attestableObservedTx{ObservedTx: &tx, inbound: false})
 		ag.mu.Unlock()
@@ -106,11 +102,7 @@ func TestQuorumTxCommittedAppliesXMRSpentRefs(t *testing.T) {
 		payload, err := qtx.Marshal()
 		require.NoError(t, err)
 
-		k := txKey{
-			Chain:     common.BTCChain,
-			ID:        "btc-committed-1",
-			Finalized: tx.IsFinal(),
-		}
+		k := mustObservedTxKey(t, tx, false, false)
 		ag.mu.Lock()
 		ag.observedTxs[k] = ag.observedTxsPool.NewAttestationState(&attestableObservedTx{ObservedTx: &tx, inbound: false})
 		ag.mu.Unlock()
@@ -152,12 +144,7 @@ func TestQuorumTxCommittedAppliesXMRSpentRefs(t *testing.T) {
 		payload, err := qtx.Marshal()
 		require.NoError(t, err)
 
-		k := txKey{
-			Chain:     common.XMRChain,
-			ID:        "xmr-inbound-1",
-			Inbound:   true,
-			Finalized: tx.IsFinal(),
-		}
+		k := mustObservedTxKey(t, tx, true, false)
 		ag.mu.Lock()
 		ag.observedTxs[k] = ag.observedTxsPool.NewAttestationState(&attestableObservedTx{ObservedTx: &tx, inbound: true})
 		ag.mu.Unlock()
@@ -199,11 +186,7 @@ func TestQuorumTxCommittedAppliesXMRSpentRefs(t *testing.T) {
 		payload, err := qtx.Marshal()
 		require.NoError(t, err)
 
-		k := txKey{
-			Chain:     common.XMRChain,
-			ID:        "xmr-norefs-1",
-			Finalized: tx.IsFinal(),
-		}
+		k := mustObservedTxKey(t, tx, false, false)
 		ag.mu.Lock()
 		ag.observedTxs[k] = ag.observedTxsPool.NewAttestationState(&attestableObservedTx{ObservedTx: &tx, inbound: false})
 		ag.mu.Unlock()
@@ -247,8 +230,8 @@ func TestQuorumTxCommittedBookkeepingUsesConsensusImport(t *testing.T) {
 	eventState := ag.observedTxsPool.NewAttestationState(&attestableObservedTx{ObservedTx: &eventTx, inbound: false})
 	consensusState := ag.observedTxsPool.NewAttestationState(&attestableObservedTx{ObservedTx: &consensusTx, inbound: false})
 	ag.mu.Lock()
-	ag.observedTxs[observedTxKey(eventTx, false, false)] = eventState
-	ag.observedTxs[observedTxKey(consensusTx, false, false)] = consensusState
+	ag.observedTxs[mustObservedTxKey(t, eventTx, false, false)] = eventState
+	ag.observedTxs[mustObservedTxKey(t, consensusTx, false, false)] = consensusState
 	ag.mu.Unlock()
 
 	type committedHint struct {
@@ -299,7 +282,7 @@ func TestQuorumTxCommittedWithoutConsensusDoesNotLatchSpentRefs(t *testing.T) {
 	}
 	state := ag.observedTxsPool.NewAttestationState(&attestableObservedTx{ObservedTx: &tx, inbound: false})
 	ag.mu.Lock()
-	ag.observedTxs[observedTxKey(tx, false, false)] = state
+	ag.observedTxs[mustObservedTxKey(t, tx, false, false)] = state
 	ag.mu.Unlock()
 
 	called := make(chan struct{}, 1)

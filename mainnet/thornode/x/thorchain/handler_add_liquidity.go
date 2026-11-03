@@ -558,10 +558,6 @@ func (h AddLiquidityHandler) addLiquidity(ctx cosmos.Context,
 	synthSupply := h.mgr.Keeper().GetTotalSupply(ctx, pool.Asset.GetSyntheticAsset())
 	originalUnits := pool.CalcUnits(synthSupply)
 
-	fetchAddr := runeAddr
-	if fetchAddr.IsEmpty() {
-		fetchAddr = assetAddr
-	}
 	effectiveRuneAddr := runeAddr
 	effectiveAssetAddr := assetAddr
 	// addLiquidity is called both from handle(), which pre-normalizes
@@ -575,6 +571,23 @@ func (h AddLiquidityHandler) addLiquidity(ctx cosmos.Context,
 		// real address. Preserve the staged LP address instead of treating that as
 		// a mismatched counterparty.
 		effectiveAssetAddr = effectiveAssetSender.Address
+	}
+
+	fetchAddr := runeAddr
+	if asset.IsSyntheticAsset() {
+		// Savers positions are always stored under the asset address - Key()
+		// falls back to AssetAddress once RuneAddress is cleared below - so read
+		// under the same key that will be written. Otherwise a caller supplied
+		// rune address (memo destination on a native synth deposit) loads an
+		// empty record and overwrites an existing saver position.
+		if effectiveAssetAddr.IsEmpty() {
+			// Without an asset address there is no saver key to read or write,
+			// so refuse at the fetch rather than after building a record.
+			return errAddLiquidityMismatchAddr
+		}
+		fetchAddr = effectiveAssetAddr
+	} else if fetchAddr.IsEmpty() {
+		fetchAddr = assetAddr
 	}
 	su, err := h.mgr.Keeper().GetLiquidityProvider(ctx, asset, fetchAddr)
 	if err != nil {
@@ -664,6 +677,7 @@ func (h AddLiquidityHandler) addLiquidity(ctx cosmos.Context,
 
 	// if we have an asset address and no asset amount, put the rune pending
 	if stage && pendingAssetAmt.IsZero() {
+		// Native RUNE cannot be orphaned by external-chain errata; no receipt is needed.
 		pool.PendingInboundRune = pool.PendingInboundRune.Add(addRuneAmount)
 		su.PendingRune = pendingRuneAmt
 		su.PendingTxID = requestTxHash
@@ -682,6 +696,7 @@ func (h AddLiquidityHandler) addLiquidity(ctx cosmos.Context,
 
 	// if we have a rune address and no rune asset, put the asset in pending
 	if stage && pendingRuneAmt.IsZero() {
+		recordPendingLiquidity(ctx, h.mgr, &su, requestTxHash, addAssetAmount)
 		pool.PendingInboundAsset = pool.PendingInboundAsset.Add(addAssetAmount)
 		su.PendingAsset = pendingAssetAmt
 		su.PendingTxID = requestTxHash
@@ -709,6 +724,9 @@ func (h AddLiquidityHandler) addLiquidity(ctx cosmos.Context,
 	su.PendingAsset = cosmos.ZeroUint()
 	su.PendingRune = cosmos.ZeroUint()
 	su.PendingTxID = ""
+	// Completion consumes every pending amount, including untracked old/native
+	// deposits. Old receipts stop matching without visiting their voters.
+	su.PendingBatch = ""
 
 	ctx.Logger().Info("pre add liquidity", "pool", pool.Asset, "rune", pool.BalanceRune, "asset", pool.BalanceAsset, "LP units", pool.LPUnits, "synth units", pool.SynthUnits)
 	ctx.Logger().Info("adding liquidity", "rune", addRuneAmount, "asset", addAssetAmount)

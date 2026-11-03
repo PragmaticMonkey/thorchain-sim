@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"gitlab.com/thorchain/thornode/v3/bifrost/blockscanner"
+
 	"github.com/blang/semver"
 	uberatomic "go.uber.org/atomic"
 
@@ -1496,5 +1498,58 @@ func TestSignTxPreservesEmptyBlameTerminalRoundWithoutPosting(t *testing.T) {
 
 	if bridge.calls != 0 {
 		t.Fatalf("expected PostKeysignFailure not to be called, got %d calls", bridge.calls)
+	}
+}
+
+func TestShutdownWaitsForExternalSigningStorage(t *testing.T) {
+	reserved, release := make(chan struct{}), make(chan struct{})
+	released := make(chan error, 1)
+	tssServer := &mockFrostTssServer{fn: func(req tssp.FrostKeySignRequest) (tssp.FrostKeySignResponse, error) {
+		if err := req.ReserveSigningClaim(); err != nil {
+			return tssp.FrostKeySignResponse{}, err
+		}
+		close(reserved)
+		<-release
+		released <- req.ReleaseSigningClaim()
+		return tssp.FrostKeySignResponse{}, errors.New("unsigned shutdown")
+	}}
+	c, tx, server, _ := newFrostSignTxCleanupFixture(t, tssServer, 0)
+	defer server.Close()
+	store, err := blockscanner.NewBlockScannerStorageWithScanPosSync(t.TempDir(), config.LevelDBOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.storage = store
+	c.signedTxPayloadStore = newSignedTxPayloadStore(store.GetInternalDb())
+	c.wg = &sync.WaitGroup{}
+	c.stopchan = make(chan struct{})
+	c.blockScanner, err = blockscanner.NewBlockScanner(config.BifrostBlockScannerConfiguration{ChainID: common.XMRChain, StartBlockHeight: 100}, store, failClosedTestMetrics(t), &confirmationBridge{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := make(chan struct{})
+	go func() { _, _, _, _ = c.SignTx(tx, 12345); close(signed) }()
+	select {
+	case <-reserved:
+	case <-time.After(3 * time.Second):
+		t.Fatal("signing did not reserve claim")
+	}
+	stopped := make(chan struct{})
+	go func() { c.Stop(); close(stopped) }()
+	<-c.stopchan
+	early := false
+	select {
+	case <-stopped:
+		early = true
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-signed
+	<-stopped
+	if err := <-released; err != nil {
+		t.Errorf("claim release raced storage close: %v", err)
+	}
+	if early {
+		t.Error("storage closed before the external signing operation drained")
 	}
 }

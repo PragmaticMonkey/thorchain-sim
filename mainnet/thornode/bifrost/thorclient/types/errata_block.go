@@ -3,6 +3,16 @@ package types
 import "gitlab.com/thorchain/thornode/v3/common"
 
 type ErrataBlock struct {
+	// FinaliseHeights is Observer-owned local identity history. It is populated
+	// from removed deck keys, not inferred from the shared recovery floor.
+	FinaliseHeights      map[string][]int64 `json:"-"`
+	ConfirmationRequired int64              `json:"confirmation_required,omitempty"`
+	// Reobserve requests restart-safe canonical extraction after local cleanup.
+	Reobserve bool `json:"reobserve,omitempty"`
+	// LocalOnly invalidates one orphaned occurrence without voting network errata.
+	LocalOnly bool `json:"local_only,omitempty"`
+	// BlockHash is the original block, never the replacement canonical hash.
+	BlockHash  string `json:"block_hash,omitempty"`
 	Height     int64
 	Txs        []ErrataTx
 	DeliveryID string

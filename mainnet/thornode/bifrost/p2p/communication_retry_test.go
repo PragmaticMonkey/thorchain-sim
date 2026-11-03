@@ -85,6 +85,7 @@ func TestStreamPolicyClassification(t *testing.T) {
 		{messages.TSSKeySignVerMsg, tssStreamPolicy{attempts: 1}},
 		{messages.TSSControlMsg, tssStreamPolicy{attempts: 1}},
 		{messages.TSSTaskDone, tssStreamPolicy{attempts: 1}},
+		{messages.TSSFrostDKGPresenceMsg, tssStreamPolicy{attempts: 3, fullClose: true}},
 		{messages.TSSFrostDKGRound1Msg, tssStreamPolicy{attempts: 3, fullClose: true}},
 		{messages.TSSFrostDKGRound2Msg, tssStreamPolicy{attempts: 3, fullClose: true}},
 		{messages.TSSFrostDKGRound3Msg, tssStreamPolicy{attempts: 3, fullClose: true}},

@@ -68,7 +68,7 @@ func TestLateMigrationReplayIncludesOnlyEligibleSourceProof(t *testing.T) {
 			observed := common.NewObservedTx(voter.Tx.Tx, 100, source, 100)
 			observed.XmrTxKey = voter.Tx.XmrTxKey
 			observed.SpentOutputRefs = []common.OutputRef{*refs[0]}
-			queued, err := scanner.EnqueueAuthenticatedInternalInboundReplay(observed)
+			queued, err := scanner.EnqueueAuthenticatedInternalInboundReplay(observed, true)
 			require.NoError(t, err)
 			require.True(t, queued)
 			items, claims, err := scanner.replayAuthenticatedInternalInbounds(201, 201)
@@ -295,6 +295,7 @@ func TestLatePayoutReplayRecreatesPrunedJournalAndPersistsSource(t *testing.T) {
 			require.Len(t, claims[0].entry.Items, 1)
 			item := claims[0].entry.Items[0]
 			require.Equal(t, int64(100), item.BlockHeight)
+			require.Equal(t, blockHash, item.BlockHash, "authenticated payout replay must preserve its original occurrence")
 			require.Equal(t, observed.Tx.Memo, item.Memo)
 			require.Equal(t, source, item.ObservedVaultPubKey)
 			require.NotEmpty(t, item.SpentOutputRefs)

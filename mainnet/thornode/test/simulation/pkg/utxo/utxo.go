@@ -282,7 +282,9 @@ func (c *Client) SignTx(tx SimTx) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		redeemTx.Version = 6
+		// Match bifrost: sign transparent ZEC as v5 (ZIP-225/244); v6 deferred
+		// (see bifrost/pkg/chainclients/utxo/signer.go).
+		redeemTx.Version = 5
 		zecTx = &zcash.Tx{MsgTx: redeemTx, ExpiryHeight: expiry, ConsensusBranchID: branch}
 		inputs := make([]*btcwire.TxOut, len(redeemTx.TxIn))
 		for i, input := range redeemTx.TxIn {

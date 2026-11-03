@@ -36,7 +36,7 @@ func TestPendingXMRCertificateCompletesEquivalentSignedVoter(t *testing.T) {
 			sig, signErr := key.Sign(lowerBytes)
 			require.NoError(t, signErr)
 			require.NoError(t, verifySignature(upperBytes, sig, key.PubKey().Bytes()))
-			require.True(t, voter.Add(upper, node.NodeAddress))
+			require.Equal(t, thortypes.ObservedTxVoteAdded, voter.Add(upper, node.NodeAddress))
 		}
 	}
 	canonical := voter.GetTx(nodes)

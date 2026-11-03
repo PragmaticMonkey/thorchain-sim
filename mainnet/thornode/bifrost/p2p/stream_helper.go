@@ -21,7 +21,16 @@ const (
 	LengthHeader        = 4 // LengthHeader represent how many bytes we used as header
 	TimeoutReadPayload  = time.Second * 40
 	TimeoutWritePayload = time.Second * 40
-	MaxPayload          = 20000000 // 20M
+	// MaxPayload is the coarse wire-level frame gate. Largest measured honest
+	// legacy payloads: ECDSA keygen round-1 broadcast ~318 KB (128-iteration
+	// DLN proofs plus JSON/base64 wrapping), keygen round-2b ~200 KB, and a
+	// maxKeysignPerRequest(15)-message keysign bulk ~262 KB. FROST sessions
+	// (XMR) legitimately declare frames up to FrostMaxSessionPayload (1 MB),
+	// so the gate sits just above that and the per-session budgets
+	// (SubscribeRestricted) do the fine-grained enforcement. Keeping the gate
+	// at ~1 MB still kills the unbounded big-int DoS amplification at the
+	// wire boundary; above ~1 MB the CPU/memory DoS surface re-opens.
+	MaxPayload = FrostMaxSessionPayload + TSSFramePreflightBytes
 	// TSSFramePreflightBytes bounds how much of a framed TSS message is read
 	// before its type, session subscription, and authenticated peer are
 	// authorized. WrappedMessage places message_type/message_id before payload.
@@ -56,27 +65,31 @@ func NewStreamMgr() *StreamMgr {
 }
 
 func (sm *StreamMgr) ReleaseStream(msgID string) {
-	sm.streamLocker.RLock()
-	usedStreams, okStream := sm.unusedStreams[msgID]
-	unknownStreams, okUnknown := sm.unusedStreams[StreamUnknown]
-	sm.streamLocker.RUnlock()
-	streams := append(usedStreams, unknownStreams...) // nolint:gocritic
-	if okStream || okUnknown {
-		for _, el := range streams {
-			err := el.Reset()
-			if err != nil {
-				sm.logger.Error().Err(err).Msg("fail to reset the stream,skip it")
-			}
-		}
-		sm.streamLocker.Lock()
-		delete(sm.unusedStreams, msgID)
+	if sm == nil {
+		return
+	}
+
+	// Detach under the write lock so concurrent AddStream calls either belong
+	// to this release or remain tracked for the next one. Network resets happen
+	// after unlocking because they may block on libp2p.
+	sm.streamLocker.Lock()
+	streams := sm.unusedStreams[msgID]
+	delete(sm.unusedStreams, msgID)
+	if msgID != StreamUnknown {
+		streams = append(streams, sm.unusedStreams[StreamUnknown]...)
 		delete(sm.unusedStreams, StreamUnknown)
-		sm.streamLocker.Unlock()
+	}
+	sm.streamLocker.Unlock()
+
+	for _, stream := range streams {
+		if err := stream.Reset(); err != nil {
+			sm.logger.Error().Err(err).Msg("fail to reset the stream,skip it")
+		}
 	}
 }
 
 func (sm *StreamMgr) AddStream(msgID string, stream network.Stream) {
-	if stream == nil {
+	if sm == nil || stream == nil {
 		return
 	}
 	sm.streamLocker.Lock()

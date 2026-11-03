@@ -1,6 +1,9 @@
 package observer
 
 import (
+	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,20 +41,22 @@ func TestNewAttestationState(t *testing.T) {
 	assert.True(t, state.lastAttestationsSent.IsZero())
 }
 
-// TestAttestationStatePoolResetsSpentRefsRetryState verifies pooled observation
-// state cannot carry an XMR retry schedule into an unrelated transaction.
-func TestAttestationStatePoolResetsSpentRefsRetryState(t *testing.T) {
+// TestAttestationStatePoolResetsState verifies pooled observation state cannot
+// carry retry or delivery state into an unrelated transaction.
+func TestAttestationStatePoolResetsState(t *testing.T) {
 	pool := NewAttestationStatePool[*attestableObservedTx]()
 	first := pool.NewAttestationState(&attestableObservedTx{ObservedTx: &common.ObservedTx{}})
 	first.spentRefsApplied = true
 	first.spentRefsNextRetryAt = time.Now().Add(time.Hour)
 	first.spentRefsRetryDelay = time.Minute
+	first.deliveryDone = make(chan struct{})
 	pool.PutAttestationState(first)
 
 	second := pool.NewAttestationState(&attestableObservedTx{ObservedTx: &common.ObservedTx{}})
 	assert.False(t, second.spentRefsApplied)
 	assert.True(t, second.spentRefsNextRetryAt.IsZero())
 	assert.Zero(t, second.spentRefsRetryDelay)
+	assert.Nil(t, second.deliveryDone)
 }
 
 // TestAddAttestation tests adding attestations to the state
@@ -579,6 +584,134 @@ func TestMarkAttestationsSent(t *testing.T) {
 	for _, att := range state.attestations {
 		assert.True(t, att.sent)
 	}
+}
+
+func TestMarkAttestationsSentSubsetLeavesNewEvidenceUnsent(t *testing.T) {
+	first := &common.Attestation{PubKey: []byte("pubkey1"), Signature: []byte("sig1")}
+	second := &common.Attestation{PubKey: []byte("pubkey2"), Signature: []byte("sig2")}
+	state := AttestationState[*attestableObservedTx]{
+		attestations: []attestationSentState{
+			{attestation: first},
+			{attestation: second},
+		},
+	}
+
+	state.MarkAttestationsSentSubset([]*common.Attestation{first}, true)
+
+	assert.True(t, state.attestations[0].sent)
+	assert.False(t, state.attestations[1].sent)
+	assert.False(t, state.quorumAttestationsSent.IsZero())
+}
+
+func TestConcurrentDeliveriesCoalesceEvidence(t *testing.T) {
+	const (
+		quorumVotes    = 67
+		totalVotes     = 100
+		lateDeliveries = totalVotes - quorumVotes
+	)
+	state := &AttestationState[*common.NetworkFee]{
+		Item: &common.NetworkFee{Chain: common.BTCChain},
+	}
+	for i := range quorumVotes {
+		state.attestations = append(state.attestations, attestationSentState{attestation: &common.Attestation{
+			PubKey:    []byte(fmt.Sprintf("pubkey-%03d", i)),
+			Signature: []byte(fmt.Sprintf("signature-%03d", i)),
+		}})
+	}
+	states := map[int]*AttestationState[*common.NetworkFee]{1: state}
+	var statesMu sync.Mutex
+
+	firstDeliveryStarted := make(chan struct{})
+	allowFirstDelivery := make(chan struct{})
+	var deliveryMu sync.Mutex
+	deliveryCount := 0
+	delivered := make(map[string]int, totalVotes)
+	deliver := func(_ *common.NetworkFee, attestations []*common.Attestation) bool {
+		deliveryMu.Lock()
+		deliveryCount++
+		call := deliveryCount
+		for _, attestation := range attestations {
+			delivered[string(attestation.Signature)]++
+		}
+		deliveryMu.Unlock()
+		if call == 1 {
+			close(firstDeliveryStarted)
+			<-allowFirstDelivery
+		}
+		return true
+	}
+
+	var deliveries sync.WaitGroup
+	deliveries.Add(1)
+	go func() {
+		defer deliveries.Done()
+		deliverAttestationState(context.Background(), &statesMu, states, 1, true, deliver)
+	}()
+	<-firstDeliveryStarted
+
+	state.mu.Lock()
+	for i := quorumVotes; i < totalVotes; i++ {
+		state.attestations = append(state.attestations, attestationSentState{attestation: &common.Attestation{
+			PubKey:    []byte(fmt.Sprintf("pubkey-%03d", i)),
+			Signature: []byte(fmt.Sprintf("signature-%03d", i)),
+		}})
+	}
+	state.mu.Unlock()
+
+	for range lateDeliveries {
+		deliveries.Add(1)
+		go func() {
+			defer deliveries.Done()
+			deliverAttestationState(context.Background(), &statesMu, states, 1, true, deliver)
+		}()
+	}
+	close(allowFirstDelivery)
+	deliveries.Wait()
+
+	assert.Equal(t, 2, deliveryCount)
+	assert.Len(t, delivered, totalVotes)
+	for signature, count := range delivered {
+		assert.Equal(t, 1, count, "duplicate delivery for %s", signature)
+	}
+}
+
+func TestQuorumDeliveryStampsAfterSerializedNonQuorumDelivery(t *testing.T) {
+	state := &AttestationState[*common.NetworkFee]{
+		Item: &common.NetworkFee{Chain: common.BTCChain},
+		attestations: []attestationSentState{{attestation: &common.Attestation{
+			PubKey: []byte("pubkey"), Signature: []byte("signature"),
+		}}},
+	}
+	states := map[int]*AttestationState[*common.NetworkFee]{1: state}
+	var statesMu sync.Mutex
+	firstDeliveryStarted := make(chan struct{})
+	allowFirstDelivery := make(chan struct{})
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		deliverAttestationState(context.Background(), &statesMu, states, 1, false, func(*common.NetworkFee, []*common.Attestation) bool {
+			close(firstDeliveryStarted)
+			<-allowFirstDelivery
+			return true
+		})
+	}()
+	<-firstDeliveryStarted
+
+	quorumDone := make(chan struct{})
+	go func() {
+		defer close(quorumDone)
+		deliverAttestationState(context.Background(), &statesMu, states, 1, true, func(*common.NetworkFee, []*common.Attestation) bool {
+			t.Error("already-delivered evidence must not be sent again")
+			return true
+		})
+	}()
+	close(allowFirstDelivery)
+	<-firstDone
+	<-quorumDone
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.False(t, state.quorumAttestationsSent.IsZero())
 }
 
 // TestVerifySignature tests the signature verification function

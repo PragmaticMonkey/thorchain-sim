@@ -104,19 +104,8 @@ func quoteParseRefundAddress(ctx cosmos.Context, mgr *Mgrs, addrString string, s
 	if err != nil {
 		return common.NoAddress, err
 	}
-	if !addr.IsChain(sourceChain) {
-		return common.NoAddress, fmt.Errorf("refund address %s is not valid for source chain %s", addr, sourceChain)
-	}
-	// Use the shared network check; Chain.IsValidAddress does not recognize all
-	// accepted legacy UTXO encodings.
-	if !addr.IsCurrentNetwork(sourceChain) {
-		return common.NoAddress, fmt.Errorf("refund address %s is not valid for %s on the current network", addr, sourceChain)
-	}
-	if sourceChain.RequiresExplicitRefundAddress() && !sourceChain.IsValidAddress(addr) {
-		return common.NoAddress, fmt.Errorf("refund address %s is not valid for %s on the current network", addr, sourceChain)
-	}
-	if sourceChain.Equals(common.XMRChain) && !common.IsSupportedXMRAddress(addr.String()) {
-		return common.NoAddress, fmt.Errorf("refund address %s uses an unsupported XMR address form", addr)
+	if err = sourceChain.ValidateRefundAddress(addr); err != nil {
+		return common.NoAddress, err
 	}
 
 	return addr, nil
@@ -770,6 +759,9 @@ func (qs queryServer) queryQuoteLimit(ctx cosmos.Context, req *types.QueryQuoteL
 	if len(memoString) > maxMemoLength {
 		return nil, fmt.Errorf("generated memo too long for source chain")
 	}
+	if _, memoErr := ParseMemoWithTHORNames(ctx, qs.mgr.Keeper(), memoString); memoErr != nil {
+		return nil, fmt.Errorf("generated memo is invalid: %w", memoErr)
+	}
 
 	// calculate expected output for limit order
 	res, err := quoteCalculateLimitExpectedOutput(ctx, qs.mgr, toAsset, targetOut)
@@ -1208,6 +1200,13 @@ func (qs queryServer) queryQuoteSwap(ctx cosmos.Context, req *types.QueryQuoteSw
 		return nil, memoErr
 	}
 
+	// Validate the returned bytes after auto-quantity and tolerance rewrites.
+	// Price-only quotes do not return a memo and retain their simulation behavior.
+	if sendMemo {
+		if _, memoErr := ParseMemoWithTHORNames(ctx, qs.mgr.Keeper(), memoString); memoErr != nil {
+			return nil, fmt.Errorf("generated memo is invalid: %w", memoErr)
+		}
+	}
 	maxQ := int64(maxSwapQuantity)
 	res.MaxStreamingQuantity = maxQ
 	var streamSwapBlocks int64

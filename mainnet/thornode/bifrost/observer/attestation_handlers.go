@@ -2,6 +2,8 @@ package observer
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -10,6 +12,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"gitlab.com/thorchain/thornode/v3/bifrost/p2p"
+	tctypes "gitlab.com/thorchain/thornode/v3/bifrost/thorclient/types"
 	"gitlab.com/thorchain/thornode/v3/common"
 )
 
@@ -34,6 +37,20 @@ func (s *AttestationGossip) attestObservedTx(ctx context.Context, obsTx *common.
 		return fmt.Errorf("fail to marshal tx sign payload: %w", err)
 	}
 
+	var validation *tctypes.ObservationValidation
+	if s.requiresObservationValidation(*obsTx, inbound) {
+		if s.observationValidator == nil || s.observationGeneration == nil {
+			return fmt.Errorf("canonical observation verifier is unavailable")
+		}
+		proof, validationErr := s.observationValidator(ctx, *obsTx, nil)
+		if validationErr != nil {
+			return validationErr
+		}
+		if !validObservationProof(*obsTx, proof) || proof.Generation != s.observationGeneration(obsTx.Tx.Chain) {
+			return fmt.Errorf("canonical observation evidence changed before signing: %w", tctypes.ErrObservedTxOrphaned)
+		}
+		validation = &proof
+	}
 	signature, err := s.privKey.Sign(signBz)
 	if err != nil {
 		return fmt.Errorf("fail to sign tx sign payload: %w", err)
@@ -68,13 +85,78 @@ func (s *AttestationGossip) attestObservedTx(ctx context.Context, obsTx *common.
 		return s.certificateObserver.storage.savePendingXMRCertificate(canonical)
 	}
 
+	if validation == nil && !inbound && obsTx.Tx.Chain.Equals(common.XMRChain) {
+		outboundRecord, admissionErr := s.localOutboundOccurrence(*obsTx)
+		if admissionErr != nil {
+			return admissionErr
+		}
+		validation = outboundRecord
+	}
+	if validation != nil {
+		s.observationValidationMu.Lock()
+		if validation.Generation != s.observationGeneration(obsTx.Tx.Chain) {
+			s.observationValidationMu.Unlock()
+			return fmt.Errorf("canonical observation generation changed before publication: %w", tctypes.ErrObservedTxOrphaned)
+		}
+		if s.observationValidations == nil {
+			s.observationValidations = make(map[[sha256.Size]byte]tctypes.ObservationValidation)
+		}
+		s.observationValidations[sha256.Sum256(signBz)] = *validation
+		s.observationValidationMu.Unlock()
+	}
 	// Handle the attestation locally first
 	s.logger.Debug().Msg("handling attestation locally")
 	// Keep local delivery independent of bucket compatibility. Enqueue validates
 	// the outgoing payload and rechecks durable XMR admission after local handling.
-	s.handleObservedTxAttestationInternal(ctx, msg, true)
+	s.handleObservedTxAttestationInternal(ctx, msg, true, true)
 
 	return nil
+}
+
+// This is admission provenance, not a canonical proof or a new outbound
+// confirmation policy. Only the local signing path can produce the record.
+func (s *AttestationGossip) localOutboundOccurrence(tx common.ObservedTx) (*tctypes.ObservationValidation, error) {
+	if s.observationGeneration == nil || tx.XmrMinedHeight <= 0 {
+		return nil, nil
+	}
+	if retained := s.localAdmissionRecord(tx, false); retained != nil {
+		return retained, nil
+	}
+	s.xmrErrataBarrier.RLock()
+	defer s.xmrErrataBarrier.RUnlock()
+	generation := s.observationGeneration(tx.Tx.Chain)
+	s.mu.Lock()
+	storage := s.observerStorage
+	s.mu.Unlock()
+	occurrence, err := storage.localMinedObservation(tx)
+	if err != nil || occurrence == nil {
+		return nil, err
+	}
+	return &tctypes.ObservationValidation{Occurrence: *occurrence, Generation: generation}, nil
+}
+
+// The payload hash includes direction. A retained outbound occurrence can never
+// authorize an inbound payload, and peer imports cannot manufacture this record.
+func (s *AttestationGossip) localAdmissionRecord(tx common.ObservedTx, inbound bool) *tctypes.ObservationValidation {
+	if s.observationGeneration == nil {
+		return nil
+	}
+	payload, err := tx.GetSignablePayloadWithInbound(inbound)
+	if err != nil {
+		return nil
+	}
+	s.observationValidationMu.Lock()
+	record, found := s.observationValidations[sha256.Sum256(payload)]
+	s.observationValidationMu.Unlock()
+	if !found || record.Generation != s.observationGeneration(tx.Tx.Chain) ||
+		!record.Occurrence.Chain.Equals(tx.Tx.Chain) || !record.Occurrence.TxID.Equals(tx.Tx.ID) ||
+		(tx.Tx.Chain.UsesHeightScopedErrata() && record.Occurrence.Height != tx.XmrMinedHeight) || record.Occurrence.Height <= 0 || record.Occurrence.BlockHash == "" {
+		return nil
+	}
+	if inbound && (!tx.IsFinal() || !validObservationProof(tx, record)) {
+		return nil
+	}
+	return &record
 }
 
 func closeStream(logger zerolog.Logger, stream network.Stream) {
@@ -119,7 +201,7 @@ func (s *AttestationGossip) AttestNetworkFee(ctx context.Context, networkFee com
 
 	// Handle the attestation locally first
 	s.logger.Debug().Msg("handling attestation locally")
-	s.handleNetworkFeeAttestation(ctx, msg)
+	s.handleActiveNetworkFeeAttestation(ctx, msg)
 
 	s.batcher.AddNetworkFee(msg)
 
@@ -152,7 +234,7 @@ func (s *AttestationGossip) AttestSolvency(ctx context.Context, solvency common.
 
 	// Handle the attestation locally first
 	s.logger.Debug().Msg("handling attestation locally")
-	s.handleSolvencyAttestation(ctx, msg)
+	s.handleActiveSolvencyAttestation(ctx, msg)
 
 	s.batcher.AddSolvency(msg)
 
@@ -215,10 +297,14 @@ func (s *AttestationGossip) AttestErrata(ctx context.Context, errata common.Erra
 // https://gitlab.com/thorchain/thornode/-/merge_requests/5065.
 // Economic XMR activity may predate that change. Deployment must also handle
 // existing observations and voters without mined-height metadata.
-func (s *AttestationGossip) removeObservedTxsForErrata(errata common.ErrataTx, orphanHeight int64) {
+func (s *AttestationGossip) removeObservedTxsForErrata(errata common.ErrataTx, orphanHeight int64, localOnly ...bool) {
 	s.mu.Lock()
 	for k, state := range s.observedTxs {
 		if !k.Chain.Equals(errata.Chain) || !k.ID.Equals(errata.Id) {
+			continue
+		}
+
+		if len(localOnly) > 0 && localOnly[0] && k.Chain.Equals(common.XMRChain) && !k.Inbound && k.AllowFutureObservation && state != nil && state.Item != nil && state.Item.ObservedTx != nil && state.Item.ObservedTx.XmrMinedHeight == 0 {
 			continue
 		}
 		if errata.Chain.Equals(common.XMRChain) && orphanHeight > 0 &&
@@ -236,7 +322,7 @@ func (s *AttestationGossip) removeObservedTxsForErrata(errata common.ErrataTx, o
 	}
 	s.mu.Unlock()
 	if s.batcher != nil {
-		s.batcher.removeObservedTxsForErrata(errata, orphanHeight)
+		s.batcher.removeObservedTxsForErrata(errata, orphanHeight, localOnly...)
 	}
 }
 
@@ -266,7 +352,7 @@ func (s *AttestationGossip) AttestPriceFeed(ctx context.Context, priceFeed commo
 
 	// Handle the attestation locally first
 	s.logger.Debug().Msg("handling attestation locally")
-	s.handlePriceFeedAttestation(ctx, msg)
+	s.handleActivePriceFeedAttestation(ctx, msg)
 
 	s.batcher.AddPriceFeed(msg)
 	s.batcher.sendBatches(ctx, true)
@@ -416,7 +502,7 @@ func (s *AttestationGossip) handleStreamBatchedAttestations(stream network.Strea
 			logger.Error().Msgf("tx is nil at index %d", i)
 			continue
 		}
-		s.handleObservedTxAttestation(context.Background(), *tx)
+		s.handleActiveObservedTxAttestation(context.Background(), *tx)
 	}
 
 	for i, nf := range batch.AttestNetworkFees {
@@ -428,7 +514,7 @@ func (s *AttestationGossip) handleStreamBatchedAttestations(stream network.Strea
 			logger.Error().Msgf("network fee is nil at index %d", i)
 			continue
 		}
-		s.handleNetworkFeeAttestation(context.Background(), *nf)
+		s.handleActiveNetworkFeeAttestation(context.Background(), *nf)
 	}
 
 	for i, solvency := range batch.AttestSolvencies {
@@ -440,7 +526,7 @@ func (s *AttestationGossip) handleStreamBatchedAttestations(stream network.Strea
 			logger.Error().Msgf("solvency is nil at index %d", i)
 			continue
 		}
-		s.handleSolvencyAttestation(context.Background(), *solvency)
+		s.handleActiveSolvencyAttestation(context.Background(), *solvency)
 	}
 
 	for i, errata := range batch.AttestErrataTxs {
@@ -452,7 +538,7 @@ func (s *AttestationGossip) handleStreamBatchedAttestations(stream network.Strea
 			logger.Error().Msgf("errata is nil at index %d", i)
 			continue
 		}
-		s.handleErrataAttestation(context.Background(), *errata)
+		s.handleActiveErrataAttestation(context.Background(), *errata)
 	}
 
 	for i, priceFeed := range batch.AttestPriceFeeds {
@@ -464,6 +550,137 @@ func (s *AttestationGossip) handleStreamBatchedAttestations(stream network.Strea
 			logger.Error().Msgf("price feed is nil at index %d", i)
 			continue
 		}
-		s.handlePriceFeedAttestation(context.Background(), *priceFeed)
+		s.handleActivePriceFeedAttestation(context.Background(), *priceFeed)
 	}
+}
+
+func (s *AttestationGossip) requiresObservationValidation(tx common.ObservedTx, inbound bool) bool {
+	if !inbound || !tx.IsFinal() {
+		return false
+	}
+	if s.observationValidationRequired == nil {
+		return tx.Tx.Chain.Equals(common.XMRChain)
+	}
+	return s.observationValidationRequired(tx.Tx.Chain)
+}
+
+func validObservationProof(tx common.ObservedTx, proof tctypes.ObservationValidation) bool {
+	return proof.Occurrence.Chain.Equals(tx.Tx.Chain) && proof.Occurrence.TxID.Equals(tx.Tx.ID) &&
+		proof.Occurrence.Height > 0 && (!tx.Tx.Chain.UsesHeightScopedErrata() || proof.Occurrence.Height == tx.XmrMinedHeight) && proof.Occurrence.BlockHash != "" && proof.TipHash != ""
+}
+
+// allowCanonicalSubmission is the common gate for peer votes, state transfer,
+// locally completed quorums and delayed retries. Peer signatures never create
+// the local validation record, even when they contain this node's public key.
+type canonicalSubmission struct {
+	key            [sha256.Size]byte
+	local, current tctypes.ObservationValidation
+	required       bool
+}
+
+func (s *AttestationGossip) canonicalReadinessBudget(chain common.Chain) time.Duration {
+	if s.observationReadinessBudget != nil {
+		if budget := s.observationReadinessBudget(chain); budget > 0 {
+			return budget
+		}
+	}
+	return 2 * time.Second
+}
+
+func (s *AttestationGossip) prepareCanonicalSubmission(ctx context.Context, tx common.ObservedTx, inbound bool) (canonicalSubmission, error) {
+	prepared := canonicalSubmission{required: s.requiresObservationValidation(tx, inbound)}
+	if !prepared.required {
+		return prepared, nil
+	}
+	if s.observationValidator == nil || s.observationGeneration == nil {
+		return prepared, fmt.Errorf("canonical verifier unavailable")
+	}
+	payload, err := tx.GetSignablePayloadWithInbound(inbound)
+	if err != nil {
+		return prepared, err
+	}
+	prepared.key = sha256.Sum256(payload)
+	s.observationValidationMu.Lock()
+	local, found := s.observationValidations[prepared.key]
+	s.observationValidationMu.Unlock()
+	if !found {
+		return prepared, fmt.Errorf("no local canonical validation")
+	}
+	prepared.local = local
+	started := time.Now()
+	checkCtx, cancel := context.WithTimeout(ctx, s.canonicalReadinessBudget(tx.Tx.Chain))
+	defer cancel()
+	current, err := s.observationValidator(checkCtx, tx, &local)
+	superseded := local.Generation != s.observationGeneration(tx.Tx.Chain)
+	if err == nil && (!validObservationProof(tx, current) || current.Occurrence != local.Occurrence || current.Generation != local.Generation || superseded) {
+		superseded = true
+		err = fmt.Errorf("canonical evidence superseded")
+	}
+	if err != nil {
+		// A timeout says nothing about the occurrence. Preserve its local
+		// provenance so a committed bucket can retry without a deck item.
+		// This is not permission to send: every attempt still needs fresh proof.
+		if superseded || errors.Is(err, tctypes.ErrObservedTxOrphaned) {
+			s.observationValidationMu.Lock()
+			if existing, ok := s.observationValidations[prepared.key]; ok && existing == local {
+				delete(s.observationValidations, prepared.key)
+			}
+			s.observationValidationMu.Unlock()
+		}
+		return prepared, err
+	}
+	// Capability implementations supply their actual cache/evidence deadlines.
+	// Older generic validators remain bounded by the start of this fresh check.
+	if current.CheckedAt.IsZero() {
+		current.CheckedAt = started
+	}
+	if current.TipCheckedAt.IsZero() {
+		current.TipCheckedAt = time.Now()
+	}
+	if current.ExpiresAt.IsZero() {
+		current.ExpiresAt = current.CheckedAt.Add(2 * time.Second)
+	}
+	prepared.current = current
+	return prepared, nil
+}
+
+func (s *AttestationGossip) canonicalSubmissionStillEligible(tx common.ObservedTx, prepared canonicalSubmission) bool {
+	if !prepared.required {
+		return true
+	}
+	if !time.Now().Before(prepared.current.ExpiresAt) || prepared.current.Generation != s.observationGeneration(tx.Tx.Chain) {
+		s.logger.Debug().Str("txid", tx.Tx.ID.String()).Msg("hold observation: evidence expired or generation changed")
+		return false
+	}
+	s.observationValidationMu.Lock()
+	local, found := s.observationValidations[prepared.key]
+	s.observationValidationMu.Unlock()
+	return found && local == prepared.local
+}
+
+// Kept for focused callers; production also checks admission and bucket identity
+// under the cleanup barrier after the unlocked daemon proof.
+func (s *AttestationGossip) allowCanonicalSubmission(ctx context.Context, tx common.ObservedTx, inbound bool) bool {
+	prepared, err := s.prepareCanonicalSubmission(ctx, tx, inbound)
+	return err == nil && s.canonicalSubmissionStillEligible(tx, prepared)
+}
+
+func (s *AttestationGossip) invalidateObservationValidations(chain common.Chain) {
+	s.observationValidationMu.Lock()
+	defer s.observationValidationMu.Unlock()
+	for key, proof := range s.observationValidations {
+		if proof.Occurrence.Chain.Equals(chain) {
+			delete(s.observationValidations, key)
+		}
+	}
+}
+
+func (s *AttestationGossip) forgetObservationValidation(tx common.ObservedTx, inbound bool) {
+	payload, err := tx.GetSignablePayloadWithInbound(inbound)
+	if err != nil {
+		return
+	}
+	s.observationValidationMu.Lock()
+	delete(s.observationValidations, sha256.Sum256(payload))
+	s.observationValidationMu.Unlock()
 }

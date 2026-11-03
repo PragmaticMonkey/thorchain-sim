@@ -45,6 +45,41 @@ func newParser(ctx cosmos.Context, keeper keeper.Keeper, version semver.Version,
 	}, nil
 }
 
+// ExtractExplicitRefundAddress reads only the raw refund token in a recognized
+// inbound address field. It never makes a rejected memo executable. The caller
+// uses this for chains requiring an explicit refund address (currently XMR) and
+// must apply that chain's ValidateRefundAddress policy before using the result.
+func ExtractExplicitRefundAddress(version semver.Version, memo string) (common.Address, error) {
+	base, _, _ := strings.Cut(memo, "|")
+	parts := strings.SplitN(base, ":", 4)
+	if len(parts) < 3 || strings.TrimSpace(parts[1]) == "" {
+		return common.NoAddress, fmt.Errorf("missing explicit refund field")
+	}
+	memoType, err := StringToTxType(parts[0])
+	if err != nil {
+		return common.NoAddress, err
+	}
+	switch memoType {
+	case TxSwap, TxLimitSwap:
+		// Both swap forms always support DESTADDR/REFUNDADDR. Continue to
+		// the shared field extraction below; this case does not fall through.
+	case TxAdd:
+		// ADD supports PAIRADDR/ASSETADDR only on chains requiring an
+		// explicit refund address (currently XMR), matching normal parsing.
+		asset, assetErr := common.NewAssetWithShortCodes(version, parts[1])
+		if assetErr != nil || !asset.GetLayer1Asset().GetChain().RequiresExplicitRefundAddress() {
+			return common.NoAddress, fmt.Errorf("ADD memo has no explicit refund layout")
+		}
+	default:
+		return common.NoAddress, fmt.Errorf("memo type has no explicit refund layout")
+	}
+	destination, refund, found := strings.Cut(parts[2], "/")
+	if !found || strings.TrimSpace(destination) == "" || refund == "" || strings.Contains(refund, "/") {
+		return common.NoAddress, fmt.Errorf("invalid explicit refund field")
+	}
+	return common.NewAddress(refund)
+}
+
 func (p *parser) getType() TxType {
 	return p.txType
 }

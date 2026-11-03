@@ -231,7 +231,7 @@ func TestSendAttestationsToThornode(t *testing.T) {
 	}
 
 	// Create a new attestation state
-	state := ag.observedTxsPool.NewAttestationState(&attestableObservedTx{ObservedTx: obsTx})
+	state := ag.observedTxsPool.NewAttestationState(&attestableObservedTx{ObservedTx: obsTx, inbound: true})
 
 	// Add two attestations
 	state.attestations = []attestationSentState{
@@ -258,8 +258,12 @@ func TestSendAttestationsToThornode(t *testing.T) {
 		return &ebifrost.SendQuorumTxResult{}, nil
 	}
 
+	key, err := observedTxKey(*obsTx, true, false)
+	require.NoError(t, err)
+	ag.observedTxs[key] = state
+
 	// Send attestations to Thornode
-	ag.sendObservedTxAttestationsToThornode(context.Background(), *obsTx, state, true, false, true)
+	ag.deliverObservedTxAttestations(context.Background(), key, true)
 
 	// Verify the tx was sent with the correct data
 	require.NotNil(t, sentTx)
@@ -318,16 +322,8 @@ func TestHandleObservedTxAttestationSeparatesFutureObservation(t *testing.T) {
 		},
 	})
 
-	futureKey := txKey{
-		Chain:                  obsTx.Tx.Chain,
-		ID:                     obsTx.Tx.ID,
-		UniqueHash:             obsTx.Tx.Hash(obsTx.BlockHeight),
-		AllowFutureObservation: true,
-		Finalized:              obsTx.IsFinal(),
-		Inbound:                false,
-	}
-	normalKey := futureKey
-	normalKey.AllowFutureObservation = false
+	futureKey := mustObservedTxKey(t, obsTx, false, true)
+	normalKey := mustObservedTxKey(t, obsTx, false, false)
 
 	ag.mu.Lock()
 	defer ag.mu.Unlock()
@@ -621,13 +617,7 @@ func TestRefactoredHandlersIntegration(t *testing.T) {
 		defer ag.mu.Unlock()
 
 		// Check observed tx state
-		k := txKey{
-			Chain:      tx.Tx.Chain,
-			ID:         tx.Tx.ID,
-			UniqueHash: tx.Tx.Hash(0),
-			Finalized:  tx.IsFinal(),
-			Inbound:    true,
-		}
+		k := mustObservedTxKey(t, tx, true, false)
 		txState, exists := ag.observedTxs[k]
 		assert.True(t, exists, "TX should exist in observed txs map")
 		if exists {
@@ -716,7 +706,7 @@ func TestXMRNonSignerDoesNotBlindCoAttest(t *testing.T) {
 
 	time.Sleep(200 * time.Millisecond)
 
-	k := observedTxKey(obsTx, false, false)
+	k := mustObservedTxKey(t, obsTx, false, false)
 
 	ag.mu.Lock()
 	state, exists := ag.observedTxs[k]
@@ -777,7 +767,7 @@ func TestXMRBlindCoAttestationSkipsNonXMR(t *testing.T) {
 	ag.handleObservedTxAttestation(context.Background(), peerAttestation)
 	time.Sleep(200 * time.Millisecond)
 
-	k := observedTxKey(obsTx, false, false)
+	k := mustObservedTxKey(t, obsTx, false, false)
 
 	ag.mu.Lock()
 	state, exists := ag.observedTxs[k]
@@ -840,7 +830,7 @@ func TestXMRBlindCoAttestationIdempotent(t *testing.T) {
 	ag.handleObservedTxAttestation(context.Background(), peerAttestation)
 	time.Sleep(200 * time.Millisecond)
 
-	k := observedTxKey(obsTx, false, false)
+	k := mustObservedTxKey(t, obsTx, false, false)
 
 	ag.mu.Lock()
 	state, exists := ag.observedTxs[k]
@@ -914,13 +904,13 @@ func TestXMRObservedTxAttestationsWithDifferentSpentRefsUseDifferentBuckets(t *t
 	ag.mu.Lock()
 	defer ag.mu.Unlock()
 
-	keyA := observedTxKey(obsTxA, false, false)
-	keyB := observedTxKey(obsTxB, false, false)
+	keyA := mustObservedTxKey(t, obsTxA, false, false)
+	keyB := mustObservedTxKey(t, obsTxB, false, false)
 	stateA, okA := ag.observedTxs[keyA]
 	stateB, okB := ag.observedTxs[keyB]
 	require.True(t, okA, "first spent-ref set should retain its own bucket")
 	require.True(t, okB, "second spent-ref set should retain its own bucket")
-	assert.NotEqual(t, keyA.UniqueHash, keyB.UniqueHash)
+	assert.NotEqual(t, keyA.PayloadHash, keyB.PayloadHash)
 	assert.Equal(t, 1, stateA.AttestationCount())
 	assert.Equal(t, 1, stateB.AttestationCount())
 }

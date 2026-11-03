@@ -3,6 +3,7 @@ package keeperv1
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -88,6 +89,31 @@ func (k KVStore) HasAdvSwapQueueItem(ctx cosmos.Context, txID common.TxID, index
 	record := MsgSwap{}
 	ok, _ := k.getMsgSwap(ctx, k.GetKey(prefixAdvSwapQueueItem, formatSwapQueueItemKey(txID, index)), &record)
 	return ok
+}
+
+// GetAdvSwapQueueItemIndices returns the indices of every adv swap queue item
+// of the given tx, in ascending order. Indices need not be contiguous.
+func (k KVStore) GetAdvSwapQueueItemIndices(ctx cosmos.Context, txID common.TxID) ([]int, error) {
+	prefix := k.GetKey(prefixAdvSwapQueueItem, txID.String()+"-")
+	store := runtime.KVStoreAdapter(k.storeService.OpenKVStore(ctx))
+	iter := cosmos.KVStorePrefixIterator(store, prefix)
+	defer iter.Close()
+	var indices []int
+	for ; iter.Valid(); iter.Next() {
+		// An indexed tx id ("<hash>-<n>") shares this prefix with its base
+		// hash, so a suffix that is not a bare index belongs to another tx.
+		suffix := string(iter.Key()[len(prefix):])
+		if strings.Contains(suffix, "-") {
+			continue
+		}
+		index, err := strconv.Atoi(suffix)
+		if err != nil {
+			continue
+		}
+		indices = append(indices, index)
+	}
+	sort.Ints(indices)
+	return indices, nil
 }
 
 // RemoveAdvSwapQueueItem - removes a adv swap queue item from the kv store

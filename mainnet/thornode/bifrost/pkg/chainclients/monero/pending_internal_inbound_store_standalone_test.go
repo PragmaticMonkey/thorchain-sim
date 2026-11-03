@@ -234,3 +234,100 @@ func TestAuthenticatedInternalInboundReplayRejectsConflictAndBoundsOutbox(t *tes
 		t.Fatal("expected bounded replay outbox to reject overflow")
 	}
 }
+
+func TestAuthenticatedInternalInboundReplayClaimOrderPrefersSourceVotesAndUntriedRecords(t *testing.T) {
+	db, err := leveldb.Open(storage.NewMemStorage(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	store := newAuthenticatedInternalInboundReplayStore(db)
+	now := time.Unix(1_000_000, 0)
+	store.now = func() time.Time { return now }
+	older := standaloneReplayRecord(t, "order-older", 100)
+	newer := standaloneReplayRecord(t, "order-newer", 200)
+	for _, record := range []authenticatedInternalInboundReplay{older, newer} {
+		if err = store.Enqueue(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A failing head moves behind a record that has not been tried yet.
+	claims, err := store.Claim(1)
+	if err != nil || len(claims) != 1 || claims[0].Record.TxID != older.TxID {
+		t.Fatalf("expected oldest untried record first, claims=%v err=%v", claims, err)
+	}
+	now = now.Add(time.Second)
+	if err = store.Release(claims[0]); err != nil {
+		t.Fatal(err)
+	}
+	claims, err = store.Claim(1)
+	if err != nil || len(claims) != 1 || claims[0].Record.TxID != newer.TxID {
+		t.Fatalf("a released record must not keep the head, claims=%v err=%v", claims, err)
+	}
+	if err = store.Release(claims[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	// A later pre-consensus import of an enrolled record raises its priority.
+	upgraded := newer
+	upgraded.SourceVote = true
+	if err = store.Enqueue(upgraded); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	claims, err = store.Claim(1)
+	if err != nil || len(claims) != 1 || claims[0].Record.TxID != newer.TxID || !claims[0].Record.SourceVote {
+		t.Fatalf("expected the source-vote record first, claims=%v err=%v", claims, err)
+	}
+	if err = store.Acknowledge(claims[0]); err != nil {
+		t.Fatal(err)
+	}
+	if !store.RecentlyDelivered(newer.TxID) {
+		t.Fatal("expected acknowledged replay to be recorded as delivered")
+	}
+	now = now.Add(authenticatedInternalInboundDeliveredTTL)
+	if store.RecentlyDelivered(newer.TxID) {
+		t.Fatal("expected delivered marker to expire")
+	}
+}
+
+func TestAuthenticatedInternalInboundReplayFailingSourceVoteDoesNotStarveCommittedReplay(t *testing.T) {
+	db, err := leveldb.Open(storage.NewMemStorage(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	store := newAuthenticatedInternalInboundReplayStore(db)
+	now := time.Unix(1_000_000, 0)
+	store.now = func() time.Time { return now }
+	failing := standaloneReplayRecord(t, "starve-source-vote", 200)
+	failing.SourceVote = true
+	committed := standaloneReplayRecord(t, "starve-committed", 100)
+	for _, record := range []authenticatedInternalInboundReplay{failing, committed} {
+		if err = store.Enqueue(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The source vote is claimed first, but each release must hand the next
+	// claim to the other ready record instead of the same failing one.
+	claimed := map[string]int{}
+	for cycle := 0; cycle < 8; cycle++ {
+		claims, claimErr := store.Claim(1)
+		if claimErr != nil || len(claims) != 1 {
+			t.Fatalf("cycle %d: claims=%v err=%v", cycle, claims, claimErr)
+		}
+		if cycle == 0 && claims[0].Record.TxID != failing.TxID {
+			t.Fatalf("expected the untried source vote first, got %s", claims[0].Record.TxID)
+		}
+		claimed[claims[0].Record.TxID]++
+		now = now.Add(time.Second)
+		if err = store.Release(claims[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if claimed[failing.TxID] != 4 || claimed[committed.TxID] != 4 {
+		t.Fatalf("expected the two records to alternate, claimed=%v", claimed)
+	}
+}

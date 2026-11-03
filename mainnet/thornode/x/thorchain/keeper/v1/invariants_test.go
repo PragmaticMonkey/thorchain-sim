@@ -154,6 +154,45 @@ func (s *InvariantsSuite) TestVaultDeficitInvariantAggregatesDuplicates(c *C) {
 	c.Assert(msg[0], Equals, fmt.Sprintf("vault_deficit: vault %s has both coins and deficit for ETH.ETH: coins=10 deficit=1", vault.PubKey))
 }
 
+// TestPoolsInvariantSaversPool verifies savers (synthetic) pools are checked,
+// so a saver record overwritten instead of accumulated is detectable: the units
+// stay counted in the pool while no liquidity provider owns them.
+func (s *InvariantsSuite) TestPoolsInvariantSaversPool(c *C) {
+	ctx, k := setupKeeperForTest(c)
+
+	asset := common.BTCAsset.GetSyntheticAsset()
+	pool := NewPool()
+	pool.Asset = asset
+	pool.BalanceAsset = cosmos.NewUint(100)
+	pool.LPUnits = cosmos.NewUint(200)
+	c.Assert(k.SetPool(ctx, pool), IsNil)
+
+	saver := types.LiquidityProvider{
+		Asset:             asset,
+		RuneAddress:       common.NoAddress,
+		AssetAddress:      GetRandomBTCAddress(),
+		Units:             cosmos.NewUint(200),
+		PendingRune:       cosmos.ZeroUint(),
+		PendingAsset:      cosmos.ZeroUint(),
+		RuneDepositValue:  cosmos.ZeroUint(),
+		AssetDepositValue: cosmos.ZeroUint(),
+		LastAddHeight:     1,
+	}
+	k.SetLiquidityProvider(ctx, saver)
+
+	msg, broken := PoolsInvariant(k)(ctx)
+	c.Assert(broken, Equals, false, Commentf("%v", msg))
+
+	// orphan half the units, as an overwritten saver record would
+	saver.Units = cosmos.NewUint(100)
+	k.SetLiquidityProvider(ctx, saver)
+
+	msg, broken = PoolsInvariant(k)(ctx)
+	c.Assert(broken, Equals, true)
+	c.Assert(msg, HasLen, 1)
+	c.Assert(msg[0], Equals, fmt.Sprintf("%s oversolvent: 100 units", asset))
+}
+
 func (s *InvariantsSuite) TestBondInvariant(c *C) {
 	ctx, k := setupKeeperForTest(c)
 

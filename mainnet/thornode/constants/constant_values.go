@@ -145,6 +145,7 @@ const (
 	MultipleAffiliatesMaxCount
 	BondSlashBan
 	BankSendEnabled
+	WasmDeployEnabled
 	RUNEPoolHaltDeposit
 	RUNEPoolHaltWithdraw
 	MinRuneForTCYStakeDistribution

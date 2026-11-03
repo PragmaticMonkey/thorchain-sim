@@ -222,9 +222,51 @@ func (s *SpentOutputRefsFlowSuite) TestSaveXMRSpentOutputRefsWithQuorumRequiresM
 	c.Assert(stored, HasLen, 0)
 }
 
-// This preserves late ref catch-up when the consensus outbound was formed from
-// observations that did not yet carry refs.
+// This preserves ref catch-up when multiple XMR candidates reach outbound
+// consensus through the empty-ref wildcard. The majority ref set must be saved
+// regardless of which candidate appears first in voter order.
 func (s *SpentOutputRefsFlowSuite) TestSaveXMRSpentOutputRefsWithQuorumMatchesConsensusWithoutRefs(c *C) {
+	for _, tc := range []struct {
+		name              string
+		refCandidateFirst bool
+		selectedRefCount  int
+	}{
+		{name: "empty refs first", selectedRefCount: 0},
+		{name: "majority refs first", refCandidateFirst: true, selectedRefCount: 1},
+	} {
+		ctx, mgr := setupManagerForTest(c)
+		nas := xmrSpentRefsActiveNodes()
+		vaultPubKey := GetRandomPubKey()
+		txID := GetRandomTxHash()
+		refs := []common.OutputRef{
+			{TxHash: "aaaa", OutputIndex: 0, KeyImage: "ki_aaaa", SpendTxHash: txID.String()},
+		}
+
+		withoutRefs := xmrSpentRefsObservedTx(txID, vaultPubKey, nil, nas[3])
+		withRefs := xmrSpentRefsObservedTx(txID, vaultPubKey, refs, nas[0], nas[1], nas[2])
+		txs := []common.ObservedTx{withoutRefs, withRefs}
+		if tc.refCandidateFirst {
+			txs[0], txs[1] = txs[1], txs[0]
+		}
+
+		voter := NewObservedTxVoter(txID, txs)
+		voter.ExactMemoConsensus = true
+		voter.Height = 10
+		c.Assert(voter.GetTx(nas).SpentOutputRefs, HasLen, tc.selectedRefCount, Commentf("%s", tc.name))
+
+		saveXMRSpentOutputRefsWithQuorum(ctx, mgr, voter, withRefs, nas)
+
+		stored, err := mgr.Keeper().GetXMRSpentOutputRefs(ctx, vaultPubKey)
+		c.Assert(err, IsNil, Commentf("%s", tc.name))
+		c.Assert(stored, HasLen, len(refs), Commentf("%s", tc.name))
+		c.Assert(common.SpentOutputRefsEqual(stored, refs), Equals, true, Commentf("%s", tc.name))
+	}
+}
+
+// This preserves late ref catch-up when the consensus outbound was formed from
+// observations that did not yet carry refs: the ref set must reach its own
+// supermajority before it is persisted.
+func (s *SpentOutputRefsFlowSuite) TestSaveXMRSpentOutputRefsWithQuorumLateRefCatchUp(c *C) {
 	ctx, mgr := setupManagerForTest(c)
 	nas := xmrSpentRefsActiveNodes()
 	vaultPubKey := GetRandomPubKey()
@@ -387,6 +429,30 @@ func (s *SpentOutputRefsFlowSuite) TestHandleObservedTxOutQuorumSavesLateXMRSpen
 
 	stored, getErr := mgr.Keeper().GetXMRSpentOutputRefs(ctx, vaultPubKey)
 	c.Assert(getErr, IsNil)
+	c.Assert(stored, HasLen, len(refs))
+	c.Assert(common.SpentOutputRefsEqual(stored, refs), Equals, true)
+}
+
+func (s *SpentOutputRefsFlowSuite) TestLegacyVoterUsesLegacyMemoForXMRSpentRefs(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	nas := xmrSpentRefsActiveNodes()
+	vaultPubKey := GetRandomPubKey()
+	txID := GetRandomTxHash()
+	refs := []common.OutputRef{
+		{TxHash: "aaaa", OutputIndex: 0, KeyImage: "ki_aaaa", SpendTxHash: txID.String()},
+	}
+
+	consensus := xmrSpentRefsObservedTx(txID, vaultPubKey, nil, nas[0], nas[1], nas[2])
+	consensus.Tx.Memo = "OUT:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	withRefs := xmrSpentRefsObservedTx(txID, vaultPubKey, refs, nas[0], nas[1], nas[2])
+	withRefs.Tx.Memo = "out:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	voter := NewObservedTxVoter(txID, []common.ObservedTx{consensus, withRefs})
+	voter.Height = 10
+	c.Assert(voter.ExactMemoConsensus, Equals, false)
+
+	saveXMRSpentOutputRefsWithQuorum(ctx, mgr, voter, withRefs, nas)
+	stored, err := mgr.Keeper().GetXMRSpentOutputRefs(ctx, vaultPubKey)
+	c.Assert(err, IsNil)
 	c.Assert(stored, HasLen, len(refs))
 	c.Assert(common.SpentOutputRefsEqual(stored, refs), Equals, true)
 }

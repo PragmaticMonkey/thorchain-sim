@@ -151,7 +151,6 @@ func TestSendAttestationStateSingleBatch(t *testing.T) {
 			Chain:                  tx.Chain,
 			ID:                     tx.ID,
 			AllowFutureObservation: false,
-			Finalized:              false,
 		}
 
 		ag.mu.Lock()
@@ -308,7 +307,6 @@ func TestSendAttestationStateMultipleBatches(t *testing.T) {
 			Chain:                  tx.Chain,
 			ID:                     tx.ID,
 			AllowFutureObservation: false,
-			Finalized:              false,
 		}
 
 		ag.mu.Lock()
@@ -751,7 +749,6 @@ func TestSendReceiveBatchedAttestationState(t *testing.T) {
 			Chain:                  tx.Chain,
 			ID:                     tx.ID,
 			AllowFutureObservation: false,
-			Finalized:              false,
 		}
 
 		agSender.mu.Lock()

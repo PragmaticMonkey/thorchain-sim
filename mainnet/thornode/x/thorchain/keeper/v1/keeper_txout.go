@@ -109,3 +109,17 @@ func (k KVStore) GetTOIsValue(ctx cosmos.Context, tois ...TxOutItem) (cosmos.Uin
 
 	return runeValue, cloutValue
 }
+
+// GetParkedOutboundHeight returns the furthest height an outbound has been
+// parked at, or zero if none has.
+func (k KVStore) GetParkedOutboundHeight(ctx cosmos.Context) (int64, error) {
+	height := int64(0)
+	_, err := k.getInt64(ctx, k.GetKey(prefixParkedOutboundHeight, ""), &height)
+	return height, err
+}
+
+// SetParkedOutboundHeight records the furthest height an outbound has been
+// parked at.
+func (k KVStore) SetParkedOutboundHeight(ctx cosmos.Context, height int64) {
+	k.setInt64(ctx, k.GetKey(prefixParkedOutboundHeight, ""), height)
+}

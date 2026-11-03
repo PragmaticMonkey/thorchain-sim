@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -320,6 +321,19 @@ func (t *TssServer) KeySign(req keysign.Request) (keysign.Response, error) {
 	// we generate the signature ourselves
 	go func() {
 		defer wg.Done()
+		// a panic during ceremony setup must fail this keysign, not kill the
+		// whole daemon; peer-message panics are recovered separately in doTssJob
+		defer func() {
+			if r := recover(); r != nil {
+				t.logger.Error().Interface("panic", r).Bytes("stack", debug.Stack()).Msg("panic while generating signature")
+				sigChan <- "signature generated"
+				generatedSig = keysign.Response{
+					Status: common.Fail,
+					Blame:  blame.NewBlame(blame.InternalError, []blame.Node{}),
+				}
+				errGen = fmt.Errorf("panic while generating signature: %v", r)
+			}
+		}()
 		generatedSig, errGen = t.generateSignature(msgID, msgsToSign, req, threshold, keysignParticipants, localStateItem, blameMgr, keysignInstance, sigChan)
 	}()
 	wg.Wait()

@@ -8,8 +8,11 @@
           "@type": "/cosmos.auth.v1beta1.BaseAccount",
           "account_number": "6",
           "address": "tthor1zf3gsk7edzwl9syyefvfhle37cjtql35h6k85m",
-          "pub_key": null,
-          "sequence": "0"
+          "pub_key": {
+            "@type": "/cosmos.crypto.secp256k1.PubKey",
+            "key": "AmF4AUTWZEUSBtgqiR5n2Lgic/Yrr1mWupMo5TAubNRO"
+          },
+          "sequence": "3"
         },
         {
           "@type": "/cosmos.auth.v1beta1.ModuleAccount",
@@ -123,7 +126,7 @@
           "address": "tthor1zf3gsk7edzwl9syyefvfhle37cjtql35h6k85m",
           "coins": [
             {
-              "amount": "5000000000000",
+              "amount": "5000000008879",
               "denom": "rune"
             }
           ]
@@ -132,7 +135,7 @@
           "address": "tthor1g98cy3n9mmjrpn0sxmn63lztelera37nrytwp2",
           "coins": [
             {
-              "amount": "200001065450",
+              "amount": "200004261800",
               "denom": "rune"
             }
           ]
@@ -141,7 +144,7 @@
           "address": "tthor1dheycdevq39qlkxs2a6wuuzyn4aqxhve3hhmlw",
           "coins": [
             {
-              "amount": "34999998890156",
+              "amount": "35000001560624",
               "denom": "rune"
             }
           ]
@@ -168,7 +171,7 @@
           "address": "tthor17gw75axcnr8747pkanye45pnrwk7p9c3uhzgff",
           "coins": [
             {
-              "amount": "5000000044394",
+              "amount": "4999994168697",
               "denom": "rune"
             }
           ]
@@ -210,7 +213,7 @@
           "node_operator_fee": "500",
           "providers": [
             {
-              "bond": "5000000000000",
+              "bond": "4999994168697",
               "bond_address": "tthor1zf3gsk7edzwl9syyefvfhle37cjtql35h6k85m"
             }
           ]
@@ -244,12 +247,21 @@
           "units": "100000000000"
         }
       ],
-      "mimirs": [],
+      "mimirs": [
+        {
+          "key": "ENABLEADVSWAPQUEUE",
+          "value": "1"
+        },
+        {
+          "key": "MULTIPLEAFFILIATESMAXCOUNT",
+          "value": "1"
+        }
+      ],
       "network": {
         "LPIncomeSplit": "9600",
         "NodeIncomeSplit": "400",
-        "bond_reward_rune": "44394",
-        "total_bond_units": "1"
+        "bond_reward_rune": "0",
+        "total_bond_units": "0"
       },
       "network_fees": [
         {
@@ -263,11 +275,17 @@
           "transaction_size": "5000"
         }
       ],
-      "nodeMimirs": [],
+      "nodeMimirs": [
+        {
+          "key": "MULTIPLEAFFILIATESMAXCOUNT",
+          "signer": "tthor1zf3gsk7edzwl9syyefvfhle37cjtql35h6k85m",
+          "value": "1"
+        }
+      ],
       "node_accounts": [
         {
           "active_block_height": "1",
-          "bond": "5000000000000",
+          "bond": "4999994168697",
           "bond_address": "tthor1zf3gsk7edzwl9syyefvfhle37cjtql35h6k85m",
           "ip_address": "1.1.1.1",
           "node_address": "tthor1zf3gsk7edzwl9syyefvfhle37cjtql35h6k85m",
@@ -288,7 +306,7 @@
           "LP_units": "100000000000",
           "asset": "BTC.BTC",
           "balance_asset": "100000000",
-          "balance_rune": "100000532725",
+          "balance_rune": "100002130900",
           "decimals": "8",
           "pending_inbound_asset": "0",
           "pending_inbound_rune": "0",
@@ -299,7 +317,7 @@
           "LP_units": "100000000000",
           "asset": "XMR.XMR",
           "balance_asset": "1000000000000",
-          "balance_rune": "100000532725",
+          "balance_rune": "100002130900",
           "decimals": "12",
           "pending_inbound_asset": "0",
           "pending_inbound_rune": "0",
@@ -328,6 +346,7 @@
       "tx_outs": null,
       "vaults": [
         {
+          "block_height": "2",
           "chains": [
             "THOR",
             "XMR"
@@ -351,6 +370,7 @@
           "type": "AsgardVault"
         },
         {
+          "block_height": "2",
           "chains": [
             "THOR",
             "BTC"
@@ -421,5 +441,5 @@
       }
     }
   },
-  "initial_height": 2
+  "initial_height": 5
 }

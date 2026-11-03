@@ -90,14 +90,8 @@ func newTestSidecarClient(t *testing.T) *sidecar.Client {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/monero/vaults/register":
-			var req sidecar.RegisterVaultReq
-			if decodeErr := json.NewDecoder(r.Body).Decode(&req); decodeErr != nil {
-				http.Error(w, decodeErr.Error(), http.StatusBadRequest)
-				return
-			}
 			_ = json.NewEncoder(w).Encode(sidecar.RegisterVaultResp{
 				Registered:         true,
-				EffectiveBirthday:  uint64(req.VaultCreationHeight),
 				ExpectedNextHeight: uint64Ptr(0),
 			})
 		case "/v1/monero/chain/height":
@@ -303,7 +297,6 @@ func TestClientKeygenRegistersObservedMoneroHeightAsBirthday(t *testing.T) {
 			registerReqCh <- req
 			_ = json.NewEncoder(w).Encode(sidecar.RegisterVaultResp{
 				Registered:         true,
-				EffectiveBirthday:  777,
 				ExpectedNextHeight: uint64Ptr(777),
 			})
 		case "/v1/monero/chain/height":
@@ -383,7 +376,6 @@ func TestClientKeygenAlignsFirstVaultRegistrationWithLiveBlockScanner(t *testing
 			registerReqCh <- req
 			_ = json.NewEncoder(w).Encode(sidecar.RegisterVaultResp{
 				Registered:         true,
-				EffectiveBirthday:  uint64(req.VaultCreationHeight),
 				ExpectedNextHeight: uint64Ptr(uint64(signerNextHeight)),
 			})
 		case "/v1/monero/chain/height":
@@ -536,5 +528,21 @@ func TestClientKeygenAllowsMonovaultRequestWithoutPreseededEddsaKey(t *testing.T
 	}
 	if !strings.HasPrefix(tssServer.lastReq.VaultPubKey, "tthorpub1") {
 		t.Fatalf("unexpected monovault key label: %s", tssServer.lastReq.VaultPubKey)
+	}
+}
+
+// Diagnostic blame cannot populate the local admission evidence channel.
+func TestClientKeygenPreservesOnlyExplicitAdmissionAbsence(t *testing.T) {
+	for _, absent := range [][]string{nil, {"member-b"}} {
+		tssServer := &mockFrostKeygenTSS{resp: tssp.FrostKeygenResponse{
+			Status: tsscommon.Fail, AbsentMembers: absent,
+		}}
+		client := &Client{chain: common.XMRChain, sidecar: newTestSidecarClient(t), tssServer: tssServer}
+		result, err := client.Keygen(chainclienttypes.CustomKeygenRequest{
+			Members: []string{"member-a", "member-b"}, BlockHeight: 101,
+		})
+		if err == nil || strings.Join(result.AbsentMembers, ",") != strings.Join(absent, ",") {
+			t.Fatalf("admission absence lost or invented: %+v err=%v", result, err)
+		}
 	}
 }

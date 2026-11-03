@@ -18,7 +18,7 @@ func TestXMRMinedHeightRequiresIndependentQuorum(t *testing.T) {
 	valid.XmrMinedHeight = 100
 	voter := NewObservedTxVoter(zero.Tx.ID, nil)
 	for i := 0; i < 63; i++ {
-		require.True(t, voter.Add(zero, accounts[i].NodeAddress))
+		require.Equal(t, ObservedTxVoteAdded, voter.Add(zero, accounts[i].NodeAddress))
 	}
 	for i := 0; i < 64; i++ {
 		// Reconstruct on every arrival to cover persisted variant identity.
@@ -28,8 +28,8 @@ func TestXMRMinedHeightRequiresIndependentQuorum(t *testing.T) {
 		require.NoError(t, reloaded.Unmarshal(encoded))
 		voter = reloaded
 		signer := accounts[(i+63)%len(accounts)].NodeAddress
-		require.True(t, voter.Add(valid, signer))
-		require.False(t, voter.Add(valid, signer))
+		require.Equal(t, ObservedTxVoteAdded, voter.Add(valid, signer))
+		require.Equal(t, ObservedTxVoteDuplicate, voter.Add(valid, signer))
 		require.Equal(t, i == 63, voter.HasFinalised(accounts))
 	}
 	voter.Tx = *voter.GetTx(accounts)

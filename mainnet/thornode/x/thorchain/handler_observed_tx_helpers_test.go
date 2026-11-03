@@ -1,6 +1,7 @@
 package thorchain
 
 import (
+	"math"
 	"strings"
 
 	. "gopkg.in/check.v1"
@@ -1165,6 +1166,7 @@ func (s *HandlerObservedTxHelpersSuite) TestGasCorrectionOnReorg(c *C) {
 	}
 
 	// Voter should be finalized with G1
+	c.Assert(voter.ExactMemoConsensus, Equals, true)
 	c.Assert(voter.FinalisedHeight, Equals, int64(100))
 	c.Assert(voter.Tx.Tx.Gas.Equals(originalGas), Equals, true)
 
@@ -1896,15 +1898,25 @@ func (s *HandlerObservedTxHelpersSuite) TestCountMatchingSigners(c *C) {
 
 	obsTx3 := common.NewObservedTx(reorgTx, 101, vaultPubKey, 101)
 	obsTx3.Signers = []string{nas[2].NodeAddress.String(), nas[0].NodeAddress.String()}
+	caseVariantTx := reorgTx
+	caseVariantTx.Memo = "out:XYZ"
+	caseVariant := common.NewObservedTx(caseVariantTx, 100, vaultPubKey, 100)
+	caseVariant.Signers = []string{nas[1].NodeAddress.String()}
 
-	voter := NewObservedTxVoter(txID, []common.ObservedTx{obsTx1, obsTx2, obsTx3})
+	voter := NewObservedTxVoter(txID, []common.ObservedTx{obsTx1, obsTx2, obsTx3, caseVariant})
 
-	// Count signers matching gas2
+	// Legacy matching combines the case variant; exact matching does not.
 	count := countMatchingSigners(voter, obsTx2, nas)
-	c.Assert(count, Equals, 2, Commentf("duplicate signer across matching observations should only count once"))
+	c.Assert(count, Equals, 3, Commentf("duplicate signer across matching observations should only count once"))
+	voter.ExactMemoConsensus = true
+	count = countMatchingSigners(voter, obsTx2, nas)
+	c.Assert(count, Equals, 2)
+	count = countMatchingSigners(voter, caseVariant, nas)
+	c.Assert(count, Equals, 1)
 
 	// Count signers matching gas1
 	testTx := common.NewObservedTx(baseTx, 100, vaultPubKey, 100)
+	voter.ExactMemoConsensus = false
 	count = countMatchingSigners(voter, testTx, nas)
 	c.Assert(count, Equals, 2)
 }
@@ -2399,4 +2411,501 @@ func (s *HandlerObservedTxHelpersSuite) TestXMRSpentOutputRefsStoreAccumulation(
 	refs, err = mgr.Keeper().GetXMRSpentOutputRefs(ctx, vaultPubKey)
 	c.Assert(err, IsNil)
 	c.Assert(len(refs), Equals, 3, Commentf("duplicate ref should be deduped"))
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestConsensusBlockHeight(c *C) {
+	nas := NodeAccounts{
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+	}
+
+	txID := GetRandomTxHash()
+	vaultPubKey := GetRandomPubKey()
+	baseTx := common.Tx{
+		ID:          txID,
+		Chain:       common.ETHChain,
+		FromAddress: GetRandomETHAddress(),
+		ToAddress:   GetRandomETHAddress(),
+		Coins:       common.NewCoins(common.NewCoin(common.ETHAsset, cosmos.NewUint(305570))),
+		Gas:         common.Gas{common.NewCoin(common.ETHAsset, cosmos.NewUint(22131))},
+		Memo:        "SWAP:ETH.ETH",
+	}
+
+	obs := func(height int64, signers ...int) common.ObservedTx {
+		o := common.NewObservedTx(baseTx, height, vaultPubKey, height)
+		for _, i := range signers {
+			o.Signers = append(o.Signers, nas[i].NodeAddress.String())
+		}
+		return o
+	}
+
+	// A Byzantine max-height observation, deliberately first in Txs to prove
+	// the result does not depend on submission order.
+	poisoned := obs(math.MaxInt64, 3)
+	honest := obs(100, 0, 1, 2)
+
+	voter := NewObservedTxVoter(txID, []common.ObservedTx{poisoned, honest})
+	c.Assert(consensusBlockHeight(voter, poisoned, nas), Equals, int64(100))
+	c.Assert(consensusBlockHeight(voter, honest, nas), Equals, int64(100))
+
+	// Honest nodes disagreeing on the height must still yield a usable value
+	// within their range - the watermark must never stall (see MR !16 review).
+	voter = NewObservedTxVoter(txID, []common.ObservedTx{
+		obs(100, 0), obs(101, 1), obs(102, 2), poisoned,
+	})
+	h := consensusBlockHeight(voter, honest, nas)
+	c.Assert(h >= 100 && h <= 102, Equals, true, Commentf("median %d outside honest range", h))
+
+	// A single Byzantine low height cannot drag the result below the honest
+	// range either, so it cannot suppress the watermark.
+	voter = NewObservedTxVoter(txID, []common.ObservedTx{
+		obs(1, 3), obs(100, 0), obs(100, 1), obs(100, 2),
+	})
+	c.Assert(consensusBlockHeight(voter, honest, nas), Equals, int64(100))
+
+	// Non-final observations are never mixed with final ones: the confirmation
+	// leg a tx belongs to decides which heights count. Here the non-final leg
+	// sits at 50 while the final leg sits at 100, and neither leaks into the
+	// other's median.
+	unfinalised := common.NewObservedTx(baseTx, 50, vaultPubKey, 105)
+	unfinalised.Signers = []string{
+		nas[0].NodeAddress.String(),
+		nas[1].NodeAddress.String(),
+		nas[2].NodeAddress.String(),
+	}
+	voter = NewObservedTxVoter(txID, []common.ObservedTx{unfinalised, honest, poisoned})
+	c.Assert(consensusBlockHeight(voter, honest, nas), Equals, int64(100))
+	c.Assert(consensusBlockHeight(voter, unfinalised, nas), Equals, int64(50))
+
+	// No matching observation at all.
+	voter = NewObservedTxVoter(txID, []common.ObservedTx{})
+	c.Assert(consensusBlockHeight(voter, honest, nas), Equals, int64(0))
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestPrepareObservedTxVoterActivation(c *C) {
+	legacyObservation := GetRandomObservedTx()
+	selectedTx := GetRandomObservedTx()
+
+	tests := []struct {
+		name  string
+		voter ObservedTxVoter
+		exact bool
+	}{
+		{
+			name:  "new empty voter after upgrade",
+			voter: NewObservedTxVoter(GetRandomTxHash(), nil),
+			exact: true,
+		},
+		{
+			name: "empty observation placeholder with lifecycle metadata",
+			voter: ObservedTxVoter{
+				TxID:    GetRandomTxHash(),
+				Height:  10,
+				Actions: []TxOutItem{{Memo: "OUT:placeholder"}},
+			},
+			exact: true,
+		},
+		{
+			name:  "legacy observations are grandfathered",
+			voter: NewObservedTxVoter(legacyObservation.Tx.ID, []common.ObservedTx{legacyObservation}),
+			exact: false,
+		},
+		{
+			name: "legacy selected state is grandfathered",
+			voter: ObservedTxVoter{
+				TxID: selectedTx.Tx.ID,
+				Tx:   selectedTx,
+			},
+			exact: false,
+		},
+	}
+
+	for _, test := range tests {
+		voter := test.voter
+		prepareObservedTxVoter(&voter)
+		c.Assert(voter.ExactMemoConsensus, Equals, test.exact, Commentf(test.name))
+	}
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestStoredEmptyPlaceholderActivatesOnFirstObservation(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+
+	tx := GetRandomObservedTx()
+	placeholder := NewObservedTxVoter(tx.Tx.ID, nil)
+	mgr.Keeper().SetObservedTxInVoter(ctx, placeholder)
+	stored, err := mgr.Keeper().GetObservedTxInVoter(ctx, tx.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Assert(stored.Txs, HasLen, 0)
+
+	nodes := NodeAccounts{
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+	}
+	stored, _ = processTxInAttestation(ctx, mgr, stored, nodes, tx, nodes[0].NodeAddress, false)
+	c.Assert(stored.ExactMemoConsensus, Equals, true)
+	c.Assert(stored.Txs, HasLen, 1)
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestLegacyObservedMemoVoterStaysLegacyAfterActivation(c *C) {
+	type processor func(cosmos.Context, Manager, ObservedTxVoter, NodeAccounts, ObservedTx, cosmos.AccAddress, bool) (ObservedTxVoter, bool)
+	paths := []struct {
+		name    string
+		process processor
+	}{
+		{name: "inbound", process: processTxInAttestation},
+		{name: "outbound", process: processTxOutAttestation},
+	}
+
+	for _, path := range paths {
+		ctx, mgr := setupManagerForTest(c)
+		nodes := NodeAccounts{
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+		}
+
+		original := GetRandomObservedTx()
+		original.BlockHeight = 10
+		original.FinaliseHeight = 10
+		original.Tx.Memo = "SWAP:BTC.BTC:1BoatSLRHtKNngkdXEeobR76b53LETtpyT"
+		original.Signers = []string{nodes[0].NodeAddress.String(), nodes[1].NodeAddress.String()}
+		mutant := original
+		mutant.Signers = nil
+		mutant.Tx.Memo = "SWAP:BTC.BTC:1boatSLRHtKNngkdXEeobR76b53LETtpyT"
+		voter := NewObservedTxVoter(original.Tx.ID, []common.ObservedTx{original})
+
+		voter, reached := path.process(ctx, mgr, voter, nodes, mutant, nodes[2].NodeAddress, false)
+		c.Assert(voter.ExactMemoConsensus, Equals, false, Commentf(path.name))
+		c.Assert(voter.Txs, HasLen, 1, Commentf(path.name))
+		c.Assert(reached, Equals, true, Commentf("%s must retain its legacy case-folded bucket", path.name))
+	}
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestExactMemoEquivocationRetainsObserveSlashPoint(c *C) {
+	type processor func(cosmos.Context, Manager, ObservedTxVoter, NodeAccounts, ObservedTx, cosmos.AccAddress, bool) (ObservedTxVoter, bool)
+	paths := []struct {
+		name    string
+		process processor
+	}{
+		{name: "inbound", process: processTxInAttestation},
+		{name: "outbound", process: processTxOutAttestation},
+	}
+
+	for _, path := range paths {
+		ctx, mgr := setupManagerForTest(c)
+		nodes := NodeAccounts{
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+		}
+
+		tx := GetRandomObservedTx()
+		tx.Tx.Memo = "SWAP:BTC.BTC:1BoatSLRHtKNngkdXEeobR76b53LETtpyT"
+		mutant := tx
+		mutant.BlockHeight++
+		mutant.FinaliseHeight++
+		mutant.Tx.Memo = "SWAP:BTC.BTC:1boatSLRHtKNngkdXEeobR76b53LETtpyT"
+		voter := NewObservedTxVoter(tx.Tx.ID, nil)
+		signer := nodes[0].NodeAddress
+
+		voter, _ = path.process(ctx, mgr, voter, nodes, tx, signer, false)
+		pointsAfterFirst, err := mgr.Keeper().GetNodeAccountSlashPoints(ctx, signer)
+		c.Assert(err, IsNil)
+		voter, _ = path.process(ctx, mgr, voter, nodes, tx, signer, false)
+		pointsAfterDuplicate, err := mgr.Keeper().GetNodeAccountSlashPoints(ctx, signer)
+		c.Assert(err, IsNil)
+		c.Assert(pointsAfterDuplicate, Equals, pointsAfterFirst, Commentf("%s benign duplicate", path.name))
+
+		voter, _ = path.process(ctx, mgr, voter, nodes, mutant, signer, false)
+		pointsAfterEquivocation, err := mgr.Keeper().GetNodeAccountSlashPoints(ctx, signer)
+		c.Assert(err, IsNil)
+		observePoints := mgr.GetConstants().GetInt64Value(constants.ObserveSlashPoints)
+		c.Assert(pointsAfterEquivocation, Equals, pointsAfterDuplicate+observePoints, Commentf(path.name))
+		c.Assert(voter.Txs, HasLen, 1, Commentf("%s equivocation must not grow voter state", path.name))
+	}
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestExactMemoNonFinalLateSignerRefund(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	ctx = ctx.WithBlockHeight(100)
+	nodes, vaultPubKey := observeSlashSetup(c, ctx, mgr)
+	tx := observeSlashOutboundTx(GetRandomTxHash(), vaultPubKey, 21000, 100)
+	tx.FinaliseHeight = 200
+	voter := NewObservedTxVoter(tx.Tx.ID, nil)
+
+	for i := 0; i < 3; i++ {
+		voter, _ = processTxOutAttestation(ctx, mgr, voter, nodes, tx, nodes[i].NodeAddress, false)
+	}
+	c.Assert(voter.ExactMemoConsensus, Equals, true)
+	c.Assert(voter.Height, Equals, int64(100))
+	c.Assert(voter.FinalisedHeight, Equals, int64(0))
+
+	late := nodes[3].NodeAddress
+	ctx = ctx.WithBlockHeight(101)
+	voter, _ = processTxOutAttestation(ctx, mgr, voter, nodes, tx, late, false)
+	points, err := mgr.Keeper().GetNodeAccountSlashPoints(ctx, late)
+	c.Assert(err, IsNil)
+	c.Assert(points, Equals, int64(0))
+	c.Assert(voter.Tx.HasSigned(late), Equals, true)
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestExactObservedMemoConsensusAttestationPaths(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+
+	nodes := make(NodeAccounts, 4)
+	for i := range nodes {
+		nodes[i] = GetRandomValidatorNode(NodeActive)
+	}
+
+	type processor func(cosmos.Context, Manager, ObservedTxVoter, NodeAccounts, ObservedTx, cosmos.AccAddress, bool) (ObservedTxVoter, bool)
+	paths := []struct {
+		name     string
+		process  processor
+		outbound bool
+	}{
+		{name: "inbound", process: processTxInAttestation},
+		{name: "outbound", process: processTxOutAttestation, outbound: true},
+	}
+
+	for _, path := range paths {
+		tx := GetRandomObservedTx()
+		originalMemo := "OUT:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+		tx.Tx.Memo = originalMemo
+		mutant := tx
+		mutant.Tx.Memo = "out:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		voter := NewObservedTxVoter(tx.Tx.ID, nil)
+
+		for i := 0; i < 2; i++ {
+			var reached bool
+			voter, reached = path.process(ctx, mgr, voter, nodes, tx, nodes[i].NodeAddress, false)
+			c.Assert(reached, Equals, false, Commentf("%s vote %d", path.name, i))
+		}
+		var reached bool
+		voter, reached = path.process(ctx, mgr, voter, nodes, mutant, nodes[2].NodeAddress, false)
+		c.Assert(reached, Equals, false,
+			Commentf("%s must not merge the third case-mutant vote", path.name))
+		c.Assert(voter.Tx.IsEmpty(), Equals, true, Commentf(path.name))
+
+		if path.outbound {
+			inhash := common.TxID("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+			links := mgr.Keeper().GetObservedLink(ctx, inhash)
+			c.Assert(links, HasLen, 1, Commentf("each accepted outbound observation must write its link"))
+			c.Assert(links[0].Equals(tx.Tx.ID), Equals, true)
+		}
+
+		voter, reached = path.process(ctx, mgr, voter, nodes, tx, nodes[3].NodeAddress, false)
+		c.Assert(reached, Equals, true, Commentf(path.name))
+		c.Assert(voter.Tx.Tx.Memo, Equals, originalMemo, Commentf(path.name))
+		if path.outbound {
+			inhash := common.TxID("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+			links := mgr.Keeper().GetObservedLink(ctx, inhash)
+			c.Assert(links, HasLen, 1)
+			c.Assert(links[0].Equals(tx.Tx.ID), Equals, true)
+		}
+	}
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestExactObservedMemoQuorumExecutionUsesSelectedTx(c *C) {
+	ctx, _ := setupManagerForTest(c)
+	selected := GetRandomObservedTx()
+	selected.Tx.Memo = "SWAP:BTC.BTC:1BoatSLRHtKNngkdXEeobR76b53LETtpyT"
+	incoming := selected
+	incoming.Tx.Memo = "SWAP:BTC.BTC:1boatSLRHtKNngkdXEeobR76b53LETtpyT"
+	voter := NewObservedTxVoter(selected.Tx.ID, nil)
+	voter.Tx = selected
+	voter.ExactMemoConsensus = true
+
+	executed, ok := observedTxForQuorumExecution(ctx, voter, incoming)
+	c.Assert(ok, Equals, true)
+	c.Assert(executed.Tx.Memo, Equals, selected.Tx.Memo)
+	voter.ExactMemoConsensus = false
+	legacy, ok := observedTxForQuorumExecution(ctx, voter, incoming)
+	c.Assert(ok, Equals, true)
+	c.Assert(legacy.Tx.Memo, Equals, incoming.Tx.Memo)
+
+	missingVoter := NewObservedTxVoter(incoming.Tx.ID, nil)
+	missingVoter.ExactMemoConsensus = true
+	missingSelection, ok := observedTxForQuorumExecution(ctx, missingVoter, incoming)
+	c.Assert(ok, Equals, false)
+	c.Assert(missingSelection.IsEmpty(), Equals, true)
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestExactObservedMemoMissingSelectionDoesNotRollback(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	nodes := NodeAccounts{
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+	}
+	tx := GetRandomObservedTx()
+	tx.Tx.Memo = "DONATE:" + tx.Tx.Coins[0].Asset.String()
+	tx.Signers = []string{
+		nodes[0].NodeAddress.String(),
+		nodes[1].NodeAddress.String(),
+		nodes[2].NodeAddress.String(),
+	}
+	voter := NewObservedTxVoter(tx.Tx.ID, []common.ObservedTx{tx})
+	voter.ExactMemoConsensus = true
+	vault := GetRandomVault()
+	vault.PubKey = tx.ObservedPubKey
+	c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
+
+	called := false
+	handler := func(cosmos.Context, cosmos.Msg) (*cosmos.Result, error) {
+		called = true
+		return &cosmos.Result{}, nil
+	}
+	c.Assert(handleObservedTxInQuorum(ctx, mgr, nodes[0].NodeAddress, nodes, handler, tx, voter, nil, true), IsNil)
+	c.Assert(called, Equals, false)
+
+	outTx := tx
+	outTx.Tx.Memo = "OUT:" + GetRandomTxHash().String()
+	voter = NewObservedTxVoter(outTx.Tx.ID, []common.ObservedTx{outTx})
+	voter.ExactMemoConsensus = true
+	c.Assert(handleObservedTxOutQuorum(ctx, mgr, nodes[0].NodeAddress, nodes, handler, outTx, voter, nil, true), IsNil)
+	c.Assert(called, Equals, false)
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestObservedTxInQuorumUsesPersistedMemoMode(c *C) {
+	for _, exactMemo := range []bool{false, true} {
+		ctx, mgr := setupManagerForTest(c)
+		nodes := NodeAccounts{
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+		}
+		selected := GetRandomObservedTx()
+		selected.BlockHeight = 10
+		selected.FinaliseHeight = 10
+		selected.Tx.Memo = "SWAP:BTC.BTC:1BoatSLRHtKNngkdXEeobR76b53LETtpyT"
+		selected.Signers = []string{
+			nodes[0].NodeAddress.String(),
+			nodes[1].NodeAddress.String(),
+			nodes[2].NodeAddress.String(),
+		}
+		incoming := selected
+		incoming.Tx.Memo = "SWAP:BTC.BTC:1boatSLRHtKNngkdXEeobR76b53LETtpyT"
+		voter := NewObservedTxVoter(selected.Tx.ID, []common.ObservedTx{selected})
+		voter.Tx = selected
+		voter.ExactMemoConsensus = exactMemo
+
+		vault := GetRandomVault()
+		vault.PubKey = selected.ObservedPubKey
+		c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
+		mgr.Keeper().SetMimir(ctx, compromisedVaultMimirKeyPrefix+vault.PubKey.String(), 1)
+		c.Assert(handleObservedTxInQuorum(ctx, mgr, nodes[0].NodeAddress, nodes, nil, incoming, voter, nil, true), IsNil)
+
+		stored, err := mgr.Keeper().GetObservedTxInVoter(ctx, voter.TxID)
+		c.Assert(err, IsNil)
+		wantMemo := incoming.Tx.Memo
+		if exactMemo {
+			wantMemo = selected.Tx.Memo
+		}
+		c.Assert(stored.Tx.Tx.Memo, Equals, wantMemo, Commentf("exact=%t", exactMemo))
+	}
+}
+
+func (s *HandlerObservedTxHelpersSuite) TestObservedMemoModeControlsLastChainHeight(c *C) {
+	for _, exact := range []bool{false, true} {
+		for _, final := range []bool{false, true} {
+			for _, compromised := range []bool{false, true} {
+				ctx, mgr := setupManagerForTest(c)
+				ctx = ctx.WithBlockHeight(200)
+				nodes := NodeAccounts{
+					GetRandomValidatorNode(NodeActive), GetRandomValidatorNode(NodeActive),
+					GetRandomValidatorNode(NodeActive), GetRandomValidatorNode(NodeActive),
+				}
+				vault := NewVault(1, ActiveVault, AsgardVault, GetRandomPubKey(), []string{common.ETHChain.String()}, nil)
+				c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
+				if compromised {
+					mgr.Keeper().SetMimir(ctx, compromisedVaultMimirKeyPrefix+vault.PubKey.String(), 1)
+				}
+				base := common.Tx{
+					ID: GetRandomTxHash(), Chain: common.ETHChain,
+					FromAddress: GetRandomETHAddress(), ToAddress: GetRandomETHAddress(),
+					Coins: common.NewCoins(common.NewCoin(common.ETHAsset, cosmos.NewUint(100000))),
+					Gas:   common.Gas{common.NewCoin(common.ETHAsset, cosmos.NewUint(1000))},
+					Memo:  "DONATE:ETH.ETH",
+				}
+				voter := NewObservedTxVoter(base.ID, nil)
+				handler := func(cosmos.Context, cosmos.Msg) (*cosmos.Result, error) {
+					return &cosmos.Result{}, nil
+				}
+				// The variant lowers the legacy median to 100. The exact bucket
+				// contains only 100, 101, 102, and must set the watermark to 101.
+				for i, height := range []int64{1, 100, 101, 102} {
+					tx := common.NewObservedTx(base, height, vault.PubKey, height)
+					if !final {
+						tx.FinaliseHeight = 110
+					}
+					if i == 0 {
+						tx.Tx.Memo = "donate:eth.eth"
+					}
+					var reached bool
+					voter, reached = processTxInAttestation(ctx, mgr, voter, nodes, tx, nodes[i].NodeAddress, false)
+					if i == 0 && !exact {
+						voter.ExactMemoConsensus = false // grandfather the first stored observation
+						mgr.Keeper().SetObservedTxInVoter(ctx, voter)
+					}
+					c.Assert(handleObservedTxInQuorum(ctx, mgr, nodes[i].NodeAddress, nodes, handler, tx, voter, nil, reached), IsNil)
+					var err error
+					voter, err = mgr.Keeper().GetObservedTxInVoter(ctx, base.ID)
+					c.Assert(err, IsNil)
+				}
+				want := int64(100)
+				if exact {
+					want = 101
+				}
+				height, err := mgr.Keeper().GetLastChainHeight(ctx, common.ETHChain)
+				c.Assert(err, IsNil)
+				c.Check(height, Equals, want, Commentf("exact=%t final=%t compromised=%t", exact, final, compromised))
+			}
+		}
+	}
+}
+
+// Every observation links an outbound to the inbound its memo names, but only
+// one that reaches consensus joins the consensus links readers always scan.
+func (s *HandlerObservedTxHelpersSuite) TestTxOutConsensusRecordsConsensusLink(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	ctx = ctx.WithBlockHeight(100)
+	nas := NodeAccounts{
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+	}
+	vault := GetRandomVault()
+	vault.AddFunds(common.Coins{common.NewCoin(common.ETHAsset, cosmos.NewUint(100*common.One))})
+	c.Assert(mgr.Keeper().SetVault(ctx, vault), IsNil)
+
+	inHash := GetRandomTxHash()
+	outTx := common.Tx{
+		ID:          GetRandomTxHash(),
+		Chain:       common.ETHChain,
+		FromAddress: GetRandomETHAddress(),
+		ToAddress:   GetRandomETHAddress(),
+		Coins:       common.NewCoins(common.NewCoin(common.ETHAsset, cosmos.NewUint(305570))),
+		Gas:         common.Gas{common.NewCoin(common.ETHAsset, cosmos.NewUint(22131))},
+		Memo:        "OUT:" + inHash.String(),
+	}
+	obsTx := common.NewObservedTx(outTx, 100, vault.PubKey, 100)
+	voter := NewObservedTxVoter(outTx.ID, []common.ObservedTx{})
+
+	voter, _ = processTxOutAttestation(ctx, mgr, voter, nas, obsTx, nas[0].NodeAddress, false)
+	c.Check(mgr.Keeper().GetObservedLink(ctx, inHash), DeepEquals, []common.TxID{outTx.ID})
+	c.Check(mgr.Keeper().GetObservedConsensusLink(ctx, inHash), HasLen, 0)
+
+	for _, na := range nas[1:] {
+		voter, _ = processTxOutAttestation(ctx, mgr, voter, nas, obsTx, na.NodeAddress, false)
+	}
+	c.Check(mgr.Keeper().GetObservedConsensusLink(ctx, inHash), DeepEquals, []common.TxID{outTx.ID})
 }

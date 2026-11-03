@@ -564,6 +564,18 @@ func (vm *ValidatorMgr) EndBlock(ctx cosmos.Context, mgr Manager) []abci.Validat
 
 	validators := make([]abci.ValidatorUpdate, 0, len(newNodes)+len(removedNodes))
 	for _, na := range newNodes {
+		// Validate the consensus key before marking the node active. newNodes comes
+		// from active vault membership rather than NodeReady, so it can contain a node
+		// that never passed NodeAccountPreflightCheck. Activating first and failing to
+		// decode after would leave the node active in THORChain state but absent from
+		// the CometBFT validator set.
+		var pk cryptotypes.PubKey
+		pk, err = cosmos.GetEd25519ConsPubKey(na.ValidatorConsPubKey)
+		if err != nil {
+			ctx.Logger().Error("fail to parse consensus public key, not activating node", "node address", na.NodeAddress.String(), "key", na.ValidatorConsPubKey, "error", err)
+			continue
+		}
+
 		ctx.EventManager().EmitEvent(
 			cosmos.NewEvent("UpdateNodeAccountStatus",
 				cosmos.NewAttribute("Address", na.NodeAddress.String()),
@@ -586,12 +598,6 @@ func (vm *ValidatorMgr) EndBlock(ctx cosmos.Context, mgr Manager) []abci.Validat
 		vm.k.ResetNodeAccountSlashPoints(ctx, na.NodeAddress)
 		if err = vm.k.SetNodeAccount(ctx, na); err != nil {
 			ctx.Logger().Error("fail to save node account", "error", err)
-		}
-		var pk cryptotypes.PubKey
-		pk, err = cosmos.GetPubKeyFromBech32(cosmos.Bech32PubKeyTypeConsPub, na.ValidatorConsPubKey)
-		if err != nil {
-			ctx.Logger().Error("fail to parse consensus public key", "key", na.ValidatorConsPubKey, "error", err)
-			continue
 		}
 		validators = append(validators, abci.Ed25519ValidatorUpdate(pk.Bytes(), 100))
 	}
@@ -728,8 +734,10 @@ func (vm *ValidatorMgr) getChangedNodes(ctx cosmos.Context, activeNodes NodeAcco
 			ctx.Logger().Error("fail to get node account", "error", err)
 			continue
 		}
-		// Disabled account can't go back , it should not be include in the newActive
-		if na.Status != NodeActive && na.Status != NodeDisabled {
+		// A delayed keygen result can activate a vault containing a banned Ready
+		// node, including after a failed keygen resets it to Standby. Vault
+		// membership must not override the persisted forced-leave decision.
+		if na.Status != NodeActive && na.Status != NodeDisabled && !na.ForcedToLeave {
 			newActive = append(newActive, na)
 		}
 	}
@@ -1322,7 +1330,10 @@ func (vm *ValidatorMgr) setupValidatorNodes(ctx cosmos.Context, height int64) er
 		// when THORNode first start , THORNode only care about these two status
 		switch na.Status {
 		case NodeReady:
-			readyNodes = append(readyNodes, na)
+			// Genesis nomination must honor the same ban as churn promotion.
+			if !na.ForcedToLeave {
+				readyNodes = append(readyNodes, na)
+			}
 		case NodeActive:
 			activeCandidateNodes = append(activeCandidateNodes, na)
 		}
@@ -1721,6 +1732,12 @@ func (vm *ValidatorMgr) NodeAccountPreflightCheck(ctx cosmos.Context, na NodeAcc
 	// Check that the node account has an pubkey set
 	if na.PubKeySet.IsEmpty() {
 		return NodeWhiteListed, fmt.Errorf("node account has not registered their pubkey set")
+	}
+
+	// Check the consensus pubkey is ed25519 before the node can be churned in; any other key
+	// type would be rejected by CometBFT as a validator update and halt the churn block.
+	if _, err := cosmos.GetEd25519ConsPubKey(na.ValidatorConsPubKey); err != nil {
+		return NodeStandby, fmt.Errorf("node account has invalid validator consensus pubkey: %w", err)
 	}
 
 	// ensure we have enough rune

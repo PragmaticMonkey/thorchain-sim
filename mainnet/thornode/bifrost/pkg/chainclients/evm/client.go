@@ -1249,9 +1249,15 @@ func (c *EVMClient) SignTx(tx stypes.TxOutItem, height int64) ([]byte, []byte, *
 		),
 		gas,
 		tx.VaultPubKey,
-		"",
-		"",
-		nil,
+		// Carry the scheduled aggregator metadata. The router call above packs
+		// exactly these values, so the scanner reads them back off the
+		// transferOutAndCall log and the two observations agree; leaving them
+		// empty here makes this observation a separate consensus candidate from
+		// every scanner observation, costing the broadcasting node its
+		// gas-agnostic observe credit on aggregator outbounds.
+		tx.Aggregator,
+		tx.AggregatorTargetAsset,
+		tx.AggregatorTargetLimit,
 	)
 
 	return rawTx, nonceBytes, txIn, nil

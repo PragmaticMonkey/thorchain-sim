@@ -149,6 +149,31 @@ Design choices:
 - Canonical hash handshake in `scanner/sync` prevents scanning against mismatched history.
 - Reorg rollback metadata is persisted sidecar-side, while chain-level errata orchestration remains in Bifrost.
 
+### Local observation recovery
+
+Bifrost keeps the original mined block association for pending XMR observations.
+After a local final observation commits, its locally established evidence stays
+available for late votes until the last matching gossip bucket expires. Peer and
+state-transfer signatures cannot create that evidence. Final inbound submissions
+still check the current canonical chain. Network errata and permanent reversals
+continue to block delivery.
+
+Local orphan history is bounded to 64 occurrences per transaction and 64 saved
+finalise heights per occurrence. If another entry would exceed either limit,
+Bifrost durably holds that transaction at every location with
+`history_exhausted: true`. It retains the existing history and continues cleaning
+up other transactions in the block. Canonical rescanning does not release this
+hold; operator recovery needs a reviewed disposition of the transaction's old
+votes and accounting.
+
+Committed XMR callbacks have a durable retry journal. An invalid JSON receipt,
+a receipt that disagrees with its original item or mined height, or a receipt
+whose key no longer matches its payload makes Bifrost refuse startup before any
+chain client starts. The receipt stays on disk. Do not delete it to force startup:
+inspect the reported error and recover through a verified database backup or a
+reviewed repair procedure that preserves pending callback work. Automatic receipt
+quarantine and resumption are not implemented.
+
 ## Why This Boundary
 
 1. Security and blast radius
@@ -178,10 +203,6 @@ Design choices:
   - clean sidecar data directory required for cutover upgrade.
 - `XMR_FROST_CHAIN_NETWORK` must be explicit (`mocknet`, `chainnet`, `stagenet`, or `mainnet`).
 - Sidecar protected routes require configured auth (`XMR_FROST_AUTH_BEARER` or basic auth vars).
-  Generate an independent random bearer for each validator deployment, give the same value to its
-  Bifrost and signer, and never reuse a node mnemonic or keystore password. The bundled private
-  chainnet and stagenet Compose clusters require an explicit deployment bearer and fail if it is
-  unset or empty.
 - In mainnet mode, sidecar daemon endpoint hardening is stricter (TLS/auth requirements).
 - In mainnet mode, `XMR_FROST_STORE_SECRET` must be strong (32-byte hex/base64 equivalent).
 - `XMR_FROST_MAX_SIGN_SCAN_LAG_BLOCKS` controls fail-closed signing when scan state is stale (default `3`).

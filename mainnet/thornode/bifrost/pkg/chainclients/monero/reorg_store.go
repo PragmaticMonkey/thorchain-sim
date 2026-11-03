@@ -104,14 +104,16 @@ type scannerObservationReceiptClaim struct {
 }
 
 type scannerRelocationWatch struct {
-	TxID           string `json:"tx_id"`
-	OriginalHeight int64  `json:"original_height"`
-	InPool         bool   `json:"in_pool,omitempty"`
-	HoldAbsent     bool   `json:"hold_absent,omitempty"`
-	VaultOrigin    bool   `json:"vault_origin,omitempty"`
-	LocationHeight int64  `json:"location_height"`
-	BlockHash      string `json:"block_hash"`
-	PreviousHash   string `json:"previous_hash"`
+	OriginalBlockHash  string `json:"original_block_hash,omitempty"`
+	LocallyInvalidated bool   `json:"locally_invalidated,omitempty"`
+	TxID               string `json:"tx_id"`
+	OriginalHeight     int64  `json:"original_height"`
+	InPool             bool   `json:"in_pool,omitempty"`
+	HoldAbsent         bool   `json:"hold_absent,omitempty"`
+	VaultOrigin        bool   `json:"vault_origin,omitempty"`
+	LocationHeight     int64  `json:"location_height"`
+	BlockHash          string `json:"block_hash"`
+	PreviousHash       string `json:"previous_hash"`
 }
 
 func (w scannerRelocationWatch) valid() bool {
@@ -1089,4 +1091,260 @@ func reorgBlockMetaKey(height int64) string {
 
 func scannerObservationReceiptKey(height int64) string {
 	return fmt.Sprintf("%s%020d", scannerObservationReceiptPrefix, height)
+}
+
+const (
+	observationRescanKey           = "xmr-observation-rescan-v1"
+	observationRescanGenerationKey = "xmr-observation-rescan-generation-v1"
+	deferredObservationRescanKey   = "xmr-observation-rescan-deferred-v1"
+)
+
+type observationRescanPoint struct {
+	Height       int64  `json:"height"`
+	OriginalHash string `json:"original_hash"`
+}
+
+type observationRescan struct {
+	Later        []observationRescanPoint `json:"later,omitempty"`
+	Height       int64                    `json:"height"`
+	OriginalHash string                   `json:"original_hash"`
+	Generation   uint64                   `json:"generation"`
+}
+
+func (s *ReorgStore) observationRescanLocked() (*observationRescan, error) {
+	data, err := s.db.Get([]byte(observationRescanKey), nil)
+	if errors.Is(err, leveldb.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var request observationRescan
+	if err = json.Unmarshal(data, &request); err != nil {
+		return nil, err
+	}
+	if request.Height <= 0 || request.Generation == 0 {
+		return nil, errors.New("invalid XMR observation rescan request")
+	}
+	if len(request.Later) > 63 {
+		return nil, errors.New("invalid XMR observation rescan queue size")
+	}
+	previous := request.Height
+	for _, point := range request.Later {
+		if point.Height <= previous {
+			return nil, errors.New("invalid XMR observation rescan queue order")
+		}
+		previous = point.Height
+	}
+	return &request, nil
+}
+
+func (s *ReorgStore) ObservationRescan() (*observationRescan, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.observationRescanLocked()
+}
+
+// Keep at most 64 distinct heights. Rewinding the earliest covers later work,
+// while deferring it must retain those later requests. Generation comparison
+// prevents old completion from deleting a changed queue.
+func sameObservationRescan(a, b observationRescan) bool {
+	return a.Height == b.Height && a.OriginalHash == b.OriginalHash && a.Generation == b.Generation && slices.Equal(a.Later, b.Later)
+}
+
+func (s *ReorgStore) RequestObservationRescan(height int64, hash string) error {
+	if height <= 0 {
+		return errors.New("invalid XMR observation rescan height")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, err := s.observationRescanLocked()
+	if err != nil {
+		return err
+	}
+	points := []observationRescanPoint{}
+	if old != nil {
+		points = append(points, observationRescanPoint{old.Height, old.OriginalHash})
+		points = append(points, old.Later...)
+	}
+	found := false
+	for i := range points {
+		if points[i].Height == height {
+			if strings.EqualFold(points[i].OriginalHash, hash) {
+				return nil
+			}
+			points[i].OriginalHash = hash
+			found = true
+			break
+		}
+	}
+	if !found {
+		if len(points) >= 64 {
+			return errors.New("XMR pending rescan limit reached")
+		}
+		points = append(points, observationRescanPoint{height, hash})
+	}
+	slices.SortFunc(points, func(a, b observationRescanPoint) int {
+		if a.Height < b.Height {
+			return -1
+		}
+		if a.Height > b.Height {
+			return 1
+		}
+		return 0
+	})
+	minimum := uint64(0)
+	if old != nil {
+		minimum = old.Generation
+	}
+	data, err := s.observationRescanGenerationLocked(minimum)
+	if err != nil {
+		return err
+	}
+	var generation uint64
+	if err = json.Unmarshal(data, &generation); err != nil {
+		return err
+	}
+	if generation == ^uint64(0) {
+		return errors.New("XMR observation rescan generation exhausted")
+	}
+	generation++
+	request := observationRescan{Height: points[0].Height, OriginalHash: points[0].OriginalHash, Generation: generation, Later: slices.Clone(points[1:])}
+	data, err = json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	generationData, err := json.Marshal(generation)
+	if err != nil {
+		return err
+	}
+	batch := new(leveldb.Batch)
+	batch.Put([]byte(observationRescanKey), data)
+	batch.Put([]byte(observationRescanGenerationKey), generationData)
+	return s.db.Write(batch, syncScannerWrite)
+}
+
+func (s *ReorgStore) CompleteObservationRescan(expected observationRescan) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, err := s.observationRescanLocked()
+	if err != nil || current == nil {
+		return err
+	}
+	if !sameObservationRescan(*current, expected) {
+		return nil
+	}
+	batch := new(leveldb.Batch)
+	generationData, err := s.observationRescanGenerationLocked(current.Generation)
+	if err != nil {
+		return err
+	}
+	batch.Put([]byte(observationRescanGenerationKey), generationData)
+	batch.Delete([]byte(observationRescanKey))
+	return s.db.Write(batch, syncScannerWrite)
+}
+
+// The earliest deferred request is an operator recovery floor. Individual
+// occurrences remain recorded by Observer; this bounded record cannot approve
+// a vote or lift a tombstone.
+type deferredObservationRescan struct {
+	Request observationRescan `json:"request"`
+	Reason  string            `json:"reason"`
+}
+
+func (s *ReorgStore) deferredObservationRescanLocked() (*deferredObservationRescan, error) {
+	data, err := s.db.Get([]byte(deferredObservationRescanKey), nil)
+	if errors.Is(err, leveldb.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var deferred deferredObservationRescan
+	if err = json.Unmarshal(data, &deferred); err != nil {
+		return nil, err
+	}
+	if deferred.Request.Height <= 0 || deferred.Request.Generation == 0 || strings.TrimSpace(deferred.Reason) == "" {
+		return nil, errors.New("invalid deferred XMR observation rescan")
+	}
+	return &deferred, nil
+}
+
+func (s *ReorgStore) DeferredObservationRescan() (*deferredObservationRescan, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deferredObservationRescanLocked()
+}
+
+func (s *ReorgStore) DeferObservationRescan(expected observationRescan, reason string) error {
+	if strings.TrimSpace(reason) == "" || len(reason) > 256 {
+		return errors.New("invalid deferred XMR observation rescan reason")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, err := s.observationRescanLocked()
+	if err != nil || current == nil {
+		return err
+	}
+	if !sameObservationRescan(*current, expected) {
+		return nil
+	}
+	deferred, err := s.deferredObservationRescanLocked()
+	if err != nil {
+		return err
+	}
+	if deferred == nil || expected.Height < deferred.Request.Height {
+		floor := expected
+		floor.Later = nil
+		deferred = &deferredObservationRescan{Request: floor, Reason: reason}
+	}
+	data, err := json.Marshal(deferred)
+	if err != nil {
+		return err
+	}
+	batch := new(leveldb.Batch)
+	generationData, err := s.observationRescanGenerationLocked(expected.Generation)
+	if err != nil {
+		return err
+	}
+	batch.Put([]byte(observationRescanGenerationKey), generationData)
+	batch.Put([]byte(deferredObservationRescanKey), data)
+	if len(expected.Later) == 0 {
+		batch.Delete([]byte(observationRescanKey))
+	} else {
+		var generation uint64
+		if err = json.Unmarshal(generationData, &generation); err != nil {
+			return err
+		}
+		if generation == ^uint64(0) {
+			return errors.New("XMR observation rescan generation exhausted")
+		}
+		generation++
+		next := observationRescan{Height: expected.Later[0].Height, OriginalHash: expected.Later[0].OriginalHash, Generation: generation, Later: slices.Clone(expected.Later[1:])}
+		nextData, encodeErr := json.Marshal(next)
+		if encodeErr != nil {
+			return encodeErr
+		}
+		generationData, encodeErr = json.Marshal(generation)
+		if encodeErr != nil {
+			return encodeErr
+		}
+		batch.Put([]byte(observationRescanGenerationKey), generationData)
+		batch.Put([]byte(observationRescanKey), nextData)
+	}
+	return s.db.Write(batch, syncScannerWrite)
+}
+
+func (s *ReorgStore) observationRescanGenerationLocked(minimumGeneration uint64) ([]byte, error) {
+	data, err := s.db.Get([]byte(observationRescanGenerationKey), nil)
+	if err != nil && !errors.Is(err, leveldb.ErrNotFound) {
+		return nil, err
+	}
+	var generation uint64
+	if err == nil {
+		if err = json.Unmarshal(data, &generation); err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(max(minimumGeneration, generation))
 }

@@ -19,6 +19,8 @@ import (
 	cryptocodec "github.com/cosmos/cosmos-sdk/crypto/codec"
 	"github.com/cosmos/cosmos-sdk/crypto/hd"
 	ckeys "github.com/cosmos/cosmos-sdk/crypto/keyring"
+	sdked25519 "github.com/cosmos/cosmos-sdk/crypto/keys/ed25519"
+	cryptotypes "github.com/cosmos/cosmos-sdk/crypto/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/types/bech32/legacybech32" // nolint SA1019 deprecated
 	se "github.com/cosmos/cosmos-sdk/types/errors"
@@ -107,6 +109,21 @@ type (
 type Handler func(ctx Context, msg Msg) (*Result, error)
 
 var _ sdk.Address = AccAddress{}
+
+// GetEd25519ConsPubKey decodes a bech32 validator consensus pubkey and requires it to be
+// ed25519. Anything else (secp256k1 is also registered in the legacy amino codec) is rejected:
+// CometBFT wants exactly 32 key bytes in abci.Ed25519ValidatorUpdate and aborts the whole block
+// for every validator if a longer key reaches it.
+func GetEd25519ConsPubKey(key string) (cryptotypes.PubKey, error) {
+	pk, err := GetPubKeyFromBech32(Bech32PubKeyTypeConsPub, key)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := pk.(*sdked25519.PubKey); !ok {
+		return nil, fmt.Errorf("validator consensus pubkey must be ed25519, got %s", pk.Type())
+	}
+	return pk, nil
+}
 
 func ErrUnknownRequest(msg string) error {
 	return se.ErrUnknownRequest.Wrap(msg)

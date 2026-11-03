@@ -1,6 +1,8 @@
 package types
 
 import (
+	"strings"
+
 	. "gopkg.in/check.v1"
 
 	"gitlab.com/thorchain/thornode/v3/common"
@@ -655,18 +657,18 @@ func (TypeObservedTxSuite) TestNewGetConsensusTx(c *C) {
 
 	obTx3 := common.NewObservedTx(tx1, 2, observePoolAddr, 2)
 
-	c.Assert(voter.Add(obTx1, acc1), Equals, true)
-	c.Assert(voter.Add(obTx2, acc2), Equals, true)
-	c.Assert(voter.Add(obTx2, acc3), Equals, true)
-	c.Assert(voter.Add(obTx2, acc4), Equals, true)
+	c.Assert(voter.Add(obTx1, acc1), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx2, acc2), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx2, acc3), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx2, acc4), Equals, ObservedTxVoteAdded)
 	c.Assert(voter.HasFinalised(trusts4), Equals, false)
 	c.Assert(voter.HasConsensus(trusts4), Equals, true)
 	tx := voter.GetTx(trusts4)
 
 	c.Assert(tx.Tx.EqualsEx(tx1), Equals, true)
-	c.Assert(voter.Add(obTx3, acc2), Equals, true)
-	c.Assert(voter.Add(obTx3, acc3), Equals, true)
-	c.Assert(voter.Add(obTx3, acc4), Equals, true)
+	c.Assert(voter.Add(obTx3, acc2), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx3, acc3), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx3, acc4), Equals, ObservedTxVoteAdded)
 
 	c.Assert(voter.HasFinalised(trusts4), Equals, true)
 	txGood := voter.GetTx(trusts4)
@@ -729,10 +731,10 @@ func (TypeObservedTxSuite) TestGetConsensusTxDoesNotMixObservedVaults(c *C) {
 	obTx1 := common.NewObservedTx(tx, 1, observePoolAddr1, 2)
 	obTx2 := common.NewObservedTx(tx, 1, observePoolAddr2, 2)
 
-	c.Assert(voter.Add(obTx1, acc1), Equals, true)
-	c.Assert(voter.Add(obTx1, acc2), Equals, true)
-	c.Assert(voter.Add(obTx2, acc3), Equals, true)
-	c.Assert(voter.Add(obTx2, acc4), Equals, true)
+	c.Assert(voter.Add(obTx1, acc1), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx1, acc2), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx2, acc3), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx2, acc4), Equals, ObservedTxVoteAdded)
 
 	c.Assert(voter.HasConsensus(trusts4), Equals, false)
 	c.Assert(voter.GetTx(trusts4).IsEmpty(), Equals, true)
@@ -766,10 +768,10 @@ func (TypeObservedTxSuite) TestGetConsensusTxDoesNotMixXMRSpentRefs(c *C) {
 		{TxHash: "dddd", OutputIndex: 1, KeyImage: "ki_dddd", SpendTxHash: txID.String()},
 	}
 
-	c.Assert(voter.Add(obTxA, nas[0].NodeAddress), Equals, true)
-	c.Assert(voter.Add(obTxA, nas[1].NodeAddress), Equals, true)
-	c.Assert(voter.Add(obTxB, nas[2].NodeAddress), Equals, true)
-	c.Assert(voter.Add(obTxB, nas[3].NodeAddress), Equals, true)
+	c.Assert(voter.Add(obTxA, nas[0].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTxA, nas[1].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTxB, nas[2].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTxB, nas[3].NodeAddress), Equals, ObservedTxVoteAdded)
 
 	c.Assert(voter.Txs, HasLen, 2)
 	c.Assert(voter.HasConsensus(nas), Equals, false)
@@ -804,9 +806,9 @@ func (TypeObservedTxSuite) TestVoterMergesEquivalentXMRSpentRefsRegardlessOfOrde
 		{TxHash: "aaaa", OutputIndex: 0, KeyImage: "ki_aaaa", SpendTxHash: txID.String()},
 	}
 
-	c.Assert(voter.Add(obTxA, nas[0].NodeAddress), Equals, true)
-	c.Assert(voter.Add(obTxB, nas[1].NodeAddress), Equals, true)
-	c.Assert(voter.Add(obTxA, nas[2].NodeAddress), Equals, true)
+	c.Assert(voter.Add(obTxA, nas[0].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTxB, nas[1].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTxA, nas[2].NodeAddress), Equals, ObservedTxVoteAdded)
 
 	c.Assert(voter.Txs, HasLen, 1)
 	c.Assert(voter.HasConsensus(nas), Equals, true)
@@ -831,7 +833,7 @@ func (TypeObservedTxSuite) TestShouldRefundRedundantObservationXMRSpentRefJoker(
 	// The first observation has no spent-output refs, so it is a consensus
 	// wildcard (the "joker") for any later ref list.
 	joker := common.NewObservedTx(tx, 1, observedPubKey, 1)
-	c.Assert(voter.Add(joker, signer), Equals, true)
+	c.Assert(voter.Add(joker, signer), Equals, ObservedTxVoteAdded)
 
 	variantA := common.NewObservedTx(tx, 1, observedPubKey, 1)
 	variantA.SpentOutputRefs = []common.OutputRef{
@@ -840,7 +842,7 @@ func (TypeObservedTxSuite) TestShouldRefundRedundantObservationXMRSpentRefJoker(
 	// The optional-ref transition remains in the same cap class, but it does not
 	// receive an immediate refund; consensus/flex accounting credits it normally.
 	assertRefund(&voter, variantA, false)
-	c.Assert(voter.Add(variantA, signer), Equals, true)
+	c.Assert(voter.Add(variantA, signer), Equals, ObservedTxVoteAdded)
 
 	variantB := common.NewObservedTx(tx, 1, observedPubKey, 1)
 	variantB.SpentOutputRefs = []common.OutputRef{
@@ -864,12 +866,62 @@ func (TypeObservedTxSuite) TestShouldRefundRedundantObservationXMRSpentRefJoker(
 	// the next variant eligible for an immediate refund, because a late matching
 	// observation can also receive the flex-window refund.
 	conflictingOnly := NewObservedTxVoter(txID, nil)
-	c.Assert(conflictingOnly.Add(variantA, signer), Equals, true)
+	c.Assert(conflictingOnly.Add(variantA, signer), Equals, ObservedTxVoteAdded)
 	assertRefund(&conflictingOnly, variantB, false)
 
 	// A normal gas-only variant with the same canonical refs remains eligible for
 	// the intended one-time redundant-observation refund.
 	assertRefund(&conflictingOnly, sameRefsDifferentGas, true)
+}
+
+// TestShouldRefundRedundantObservationRejectsZeroHeightBridgingConflictingConcrete
+// covers a conflicting concrete observation arriving BEFORE the zero-height one:
+// the signer first observes a concrete XMR mined height that conflicts with the
+// selected consensus height, then observes a zero-height variant. Because the
+// incoming-tx guard only inspects the incoming height, the zero-height variant
+// escapes it, and without the existing-side guard it would be granted both the
+// redundant refund and the late-observer refund.
+func (TypeObservedTxSuite) TestShouldRefundRedundantObservationRejectsZeroHeightBridgingConflictingConcrete(c *C) {
+	txID := GetRandomTxHash()
+	tx := GetRandomTx()
+	tx.ID = txID
+	tx.Chain = common.XMRChain
+	tx.Memo = "OUT:xmr-zero-bridge"
+
+	signer := GetRandomBech32Addr()
+	observedPubKey := GetRandomPubKey()
+	refs := []common.OutputRef{
+		{TxHash: "aaaa", OutputIndex: 0, KeyImage: "ki_aaaa", SpendTxHash: txID.String()},
+	}
+
+	// Build a final observation at a concrete mined height with the shared refs.
+	finalAt := func(minedHeight int64) common.ObservedTx {
+		o := common.NewObservedTx(tx, 110, observedPubKey, 110) // final: BlockHeight == FinaliseHeight
+		o.XmrMinedHeight = minedHeight
+		o.SpentOutputRefs = refs
+		return o
+	}
+
+	assertRefund := func(voter *ObservedTxVoter, observation common.ObservedTx, want bool) {
+		c.Assert(voter.ShouldRefundRedundantInboundObservation(observation, signer), Equals, want, Commentf("inbound"))
+		c.Assert(voter.ShouldRefundRedundantOutboundObservation(observation, signer), Equals, want, Commentf("outbound"))
+	}
+
+	zeroHeight := finalAt(0)
+
+	// Conflict case: consensus mined 100, the signer already filed a conflicting
+	// concrete 99, and now files the zero-height variant. No refund.
+	conflict := NewObservedTxVoter(txID, nil)
+	conflict.Tx = finalAt(100) // selected consensus mined height
+	c.Assert(conflict.Add(finalAt(99), signer), Equals, ObservedTxVoteAdded)
+	assertRefund(&conflict, zeroHeight, false)
+
+	// Control: the signer's prior concrete observation matches the consensus mined
+	// height, so the honest zero-height re-observation is still refunded once.
+	honest := NewObservedTxVoter(txID, nil)
+	honest.Tx = finalAt(100)
+	c.Assert(honest.Add(finalAt(100), signer), Equals, ObservedTxVoteAdded)
+	assertRefund(&honest, zeroHeight, true)
 }
 
 func (TypeObservedTxSuite) TestGetConsensusSignersStayScopedToObservedVault(c *C) {
@@ -927,10 +979,10 @@ func (TypeObservedTxSuite) TestGetConsensusSignersStayScopedToObservedVault(c *C
 	obTx1 := common.NewObservedTx(tx, 1, observePoolAddr1, 2)
 	obTx2 := common.NewObservedTx(tx, 1, observePoolAddr2, 2)
 
-	c.Assert(voter.Add(obTx1, acc1), Equals, true)
-	c.Assert(voter.Add(obTx1, acc2), Equals, true)
-	c.Assert(voter.Add(obTx1, acc3), Equals, true)
-	c.Assert(voter.Add(obTx2, acc4), Equals, true)
+	c.Assert(voter.Add(obTx1, acc1), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx1, acc2), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx1, acc3), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obTx2, acc4), Equals, ObservedTxVoteAdded)
 
 	txGood := voter.GetTx(trusts4)
 	c.Assert(txGood.IsEmpty(), Equals, false)
@@ -987,10 +1039,10 @@ func (TypeObservedTxSuite) TestGetObserveSignersCreditsDifferentGasObserver(c *C
 	voter := NewObservedTxVoter(txID, nil)
 	// 3-of-4 observe the gas-used version (reaches consensus); acc4 is the lone
 	// signer's gas-limit "instant" observation.
-	c.Assert(voter.Add(obGasUsed, acc1), Equals, true)
-	c.Assert(voter.Add(obGasUsed, acc2), Equals, true)
-	c.Assert(voter.Add(obGasUsed, acc3), Equals, true)
-	c.Assert(voter.Add(obGasLimit, acc4), Equals, true)
+	c.Assert(voter.Add(obGasUsed, acc1), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obGasUsed, acc2), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obGasUsed, acc3), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(obGasLimit, acc4), Equals, ObservedTxVoteAdded)
 
 	txGood := voter.GetTx(trusts4)
 	c.Assert(txGood.IsEmpty(), Equals, false)
@@ -1047,4 +1099,239 @@ func (s TypeObservedTxSuite) TestRecordObserveSignersNoAliasing(c *C) {
 	// clone-on-write this rewrites the consensus signer accB to accC.
 	voter.Txs[0].Signers = append(voter.Txs[0].Signers, accC.String())
 	c.Assert(voter.Tx.Signers[1], Equals, accB.String())
+}
+
+// TestGetConsensusTxDoesNotInheritQuorumForForgedAggregator covers the case where a
+// single Byzantine validator front-runs the honest observers with an otherwise
+// identical outbound observation carrying forged aggregator metadata. Add buckets it
+// separately (full Equals), so if the consensus tally used a weaker relation the
+// forged entry - first in insertion order - would inherit the honest supermajority
+// and be dispatched to CommonOutboundTxHandler, which authorizes against exactly
+// these fields and would slash the honest vault for an unmatched outbound.
+func (TypeObservedTxSuite) TestGetConsensusTxDoesNotInheritQuorumForForgedAggregator(c *C) {
+	nas := NodeAccounts{
+		GetRandomValidatorNode(NodeStatus_Active),
+		GetRandomValidatorNode(NodeStatus_Active),
+		GetRandomValidatorNode(NodeStatus_Active),
+		GetRandomValidatorNode(NodeStatus_Active),
+	}
+
+	txID := GetRandomTxHash()
+	tx := GetRandomTx()
+	tx.ID = txID
+	tx.Chain = common.ETHChain
+	tx.Memo = "OUT:" + GetRandomTxHash().String()
+
+	observePoolAddr := GetRandomPubKey()
+	honestLimit := cosmos.NewUint(12345)
+	forgedLimit := cosmos.NewUint(999)
+
+	honest := common.NewObservedTx(tx, 1, observePoolAddr, 1)
+	honest.Aggregator = "0x69800327b38A4CeF30367Dec3f64c2f2386f3848"
+	honest.AggregatorTarget = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"
+	honest.AggregatorTargetLimit = &honestLimit
+
+	forged := common.NewObservedTx(tx, 1, observePoolAddr, 1)
+	forged.Aggregator = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	forged.AggregatorTarget = "0xcafebabecafebabecafebabecafebabecafebabe"
+	forged.AggregatorTargetLimit = &forgedLimit
+
+	voter := NewObservedTxVoter(txID, nil)
+
+	// The attacker observes first, so their entry is at index 0 of voter.Txs.
+	c.Assert(voter.Add(forged, nas[0].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(honest, nas[1].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(honest, nas[2].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(honest, nas[3].NodeAddress), Equals, ObservedTxVoteAdded)
+
+	c.Assert(voter.Txs, HasLen, 2)
+	c.Assert(voter.HasConsensus(nas), Equals, true)
+
+	consensusTx := voter.GetTx(nas)
+	c.Assert(consensusTx.Aggregator, Equals, honest.Aggregator)
+	c.Assert(consensusTx.AggregatorTarget, Equals, honest.AggregatorTarget)
+	c.Assert(consensusTx.AggregatorTargetLimit.Equal(honestLimit), Equals, true)
+
+	// The lone forged observation must never carry the honest signers with it.
+	c.Assert(voter.GetConsensusSigners(), HasLen, 0) // voter.Tx not yet set
+	voter.Tx = *consensusTx
+	signers := voter.GetConsensusSigners()
+	c.Assert(signers, HasLen, 3)
+	for _, signer := range signers {
+		c.Assert(signer.Equals(nas[0].NodeAddress), Equals, false)
+	}
+}
+
+// TestGetConsensusTxIgnoresAggregatorCase confirms the tightened comparison does not
+// split honest quorum over checksum-vs-lowercase aggregator addresses.
+func (TypeObservedTxSuite) TestGetConsensusTxIgnoresAggregatorCase(c *C) {
+	nas := NodeAccounts{
+		GetRandomValidatorNode(NodeStatus_Active),
+		GetRandomValidatorNode(NodeStatus_Active),
+		GetRandomValidatorNode(NodeStatus_Active),
+		GetRandomValidatorNode(NodeStatus_Active),
+	}
+
+	txID := GetRandomTxHash()
+	tx := GetRandomTx()
+	tx.ID = txID
+	tx.Chain = common.ETHChain
+	tx.Memo = "OUT:" + GetRandomTxHash().String()
+
+	observePoolAddr := GetRandomPubKey()
+	limit := cosmos.NewUint(12345)
+
+	checksummed := common.NewObservedTx(tx, 1, observePoolAddr, 1)
+	checksummed.Aggregator = "0x69800327b38A4CeF30367Dec3f64c2f2386f3848"
+	checksummed.AggregatorTarget = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"
+	checksummed.AggregatorTargetLimit = &limit
+
+	lowered := common.NewObservedTx(tx, 1, observePoolAddr, 1)
+	lowered.Aggregator = strings.ToLower(checksummed.Aggregator)
+	lowered.AggregatorTarget = strings.ToLower(checksummed.AggregatorTarget)
+	lowered.AggregatorTargetLimit = &limit
+
+	voter := NewObservedTxVoter(txID, nil)
+	c.Assert(voter.Add(checksummed, nas[0].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(lowered, nas[1].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(checksummed, nas[2].NodeAddress), Equals, ObservedTxVoteAdded)
+
+	c.Assert(voter.Txs, HasLen, 1)
+	c.Assert(voter.HasConsensus(nas), Equals, true)
+}
+
+func exactMemoConsensusNodes(count int) NodeAccounts {
+	nodes := make(NodeAccounts, count)
+	for i := range nodes {
+		nodes[i] = GetRandomValidatorNode(NodeStatus_Active)
+	}
+	return nodes
+}
+
+func exactMemoObservation(tx common.Tx, memo string) common.ObservedTx {
+	tx.Memo = memo
+	return common.NewObservedTx(tx, 10, GetRandomPubKey(), 10)
+}
+
+func (TypeObservedTxSuite) TestExactMemoConsensusSeparatesAddressCaseMutations(c *C) {
+	tests := []struct {
+		memo    string
+		mutant  string
+		comment string
+	}{
+		{
+			memo:    "SWAP:BTC.BTC:1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+			mutant:  "SWAP:BTC.BTC:1boatSLRHtKNngkdXEeobR76b53LETtpyT",
+			comment: "base58-shaped address",
+		},
+		{
+			memo:    "SWAP:BTC.BTC:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+			mutant:  "SWAP:BTC.BTC:BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
+			comment: "bech32-shaped address",
+		},
+	}
+
+	for _, test := range tests {
+		nodes := exactMemoConsensusNodes(4)
+		tx := GetRandomTx()
+		original := exactMemoObservation(tx, test.memo)
+		mutant := original
+		mutant.Tx.Memo = test.mutant
+		c.Assert(original.Equals(mutant), Equals, true, Commentf("legacy comparison should reproduce %s collision", test.comment))
+
+		voter := NewObservedTxVoter(tx.ID, nil)
+		voter.ExactMemoConsensus = true
+		c.Assert(voter.Add(original, nodes[0].NodeAddress), Equals, ObservedTxVoteAdded)
+		c.Assert(voter.Add(original, nodes[1].NodeAddress), Equals, ObservedTxVoteAdded)
+		c.Assert(voter.Add(mutant, nodes[2].NodeAddress), Equals, ObservedTxVoteAdded)
+		c.Assert(voter.HasFinalised(nodes), Equals, false, Commentf(test.comment))
+		c.Assert(voter.Add(original, nodes[3].NodeAddress), Equals, ObservedTxVoteAdded)
+		c.Assert(voter.HasFinalised(nodes), Equals, true, Commentf(test.comment))
+		c.Assert(voter.GetTx(nodes).Tx.Memo, Equals, test.memo, Commentf(test.comment))
+	}
+}
+
+func (TypeObservedTxSuite) TestExactMemoConsensusNonFinalTier(c *C) {
+	nodes := exactMemoConsensusNodes(4)
+	tx := GetRandomTx()
+	original := exactMemoObservation(tx, "SWAP:BTC.BTC:1BoatSLRHtKNngkdXEeobR76b53LETtpyT")
+	original.FinaliseHeight = original.BlockHeight + 10
+	mutant := original
+	mutant.Tx.Memo = "SWAP:BTC.BTC:1boatSLRHtKNngkdXEeobR76b53LETtpyT"
+	voter := NewObservedTxVoter(tx.ID, nil)
+	voter.ExactMemoConsensus = true
+
+	c.Assert(voter.Add(original, nodes[0].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(original, nodes[1].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(mutant, nodes[2].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.HasConsensus(nodes), Equals, false)
+	c.Assert(voter.Add(original, nodes[3].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.HasConsensus(nodes), Equals, true)
+	c.Assert(voter.GetTx(nodes).IsFinal(), Equals, false)
+}
+
+func (TypeObservedTxSuite) TestExactMemoConsensusNinetyFiveValidatorThreshold(c *C) {
+	nodes := exactMemoConsensusNodes(95)
+	tx := GetRandomTx()
+	original := exactMemoObservation(tx, "SWAP:BTC.BTC:1BoatSLRHtKNngkdXEeobR76b53LETtpyT")
+	mutant := original
+	mutant.Tx.Memo = "SWAP:BTC.BTC:1boatSLRHtKNngkdXEeobR76b53LETtpyT"
+
+	voter := NewObservedTxVoter(tx.ID, nil)
+	voter.ExactMemoConsensus = true
+	for i := 0; i < 63; i++ {
+		c.Assert(voter.Add(original, nodes[i].NodeAddress), Equals, ObservedTxVoteAdded)
+	}
+	c.Assert(voter.Add(mutant, nodes[63].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.HasFinalised(nodes), Equals, false,
+		Commentf("63 exact votes plus one case-mutant vote must not form a 64-of-95 quorum"))
+	c.Assert(voter.Add(original, nodes[64].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(original, nodes[64].NodeAddress), Equals, ObservedTxVoteDuplicate,
+		Commentf("an exact replay must not count twice"))
+	c.Assert(voter.HasFinalised(nodes), Equals, true)
+	c.Assert(voter.GetTx(nodes).Tx.Memo, Equals, original.Tx.Memo)
+}
+
+func (TypeObservedTxSuite) TestExactMemoConsensusPersistsAcrossRestart(c *C) {
+	nodes := exactMemoConsensusNodes(4)
+	tx := GetRandomTx()
+	original := exactMemoObservation(tx, "SWAP:BTC.BTC:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+	mutant := original
+	mutant.Tx.Memo = "SWAP:BTC.BTC:BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4"
+
+	voter := NewObservedTxVoter(tx.ID, nil)
+	voter.ExactMemoConsensus = true
+	for i := 0; i < 2; i++ {
+		c.Assert(voter.Add(original, nodes[i].NodeAddress), Equals, ObservedTxVoteAdded)
+	}
+	c.Assert(voter.Add(mutant, nodes[2].NodeAddress), Equals, ObservedTxVoteAdded)
+
+	bz, err := voter.Marshal()
+	c.Assert(err, IsNil)
+	var restored ObservedTxVoter
+	c.Assert(restored.Unmarshal(bz), IsNil)
+	c.Assert(restored.ExactMemoConsensus, Equals, true)
+	c.Assert(restored.Txs, HasLen, 2)
+	c.Assert(restored.HasFinalised(nodes), Equals, false)
+	c.Assert(restored.Add(original, nodes[3].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(restored.HasFinalised(nodes), Equals, true)
+	c.Assert(restored.GetTx(nodes).Tx.Memo, Equals, original.Tx.Memo)
+}
+
+func (TypeObservedTxSuite) TestExactMemoEquivocationIgnoresGasHeightAndRefs(c *C) {
+	nodes := exactMemoConsensusNodes(1)
+	tx := GetRandomTx()
+	original := exactMemoObservation(tx, "SWAP:BTC.BTC:1BoatSLRHtKNngkdXEeobR76b53LETtpyT")
+	mutant := original
+	mutant.Tx.Memo = "SWAP:BTC.BTC:1boatSLRHtKNngkdXEeobR76b53LETtpyT"
+	mutant.BlockHeight++
+	mutant.FinaliseHeight++
+	mutant.Tx.Gas = common.Gas{common.NewCoin(common.ETHAsset, cosmos.NewUint(2))}
+	mutant.SpentOutputRefs = []common.OutputRef{{TxHash: "other", OutputIndex: 1}}
+
+	voter := NewObservedTxVoter(tx.ID, nil)
+	voter.ExactMemoConsensus = true
+	c.Assert(voter.Add(original, nodes[0].NodeAddress), Equals, ObservedTxVoteAdded)
+	c.Assert(voter.Add(mutant, nodes[0].NodeAddress), Equals, ObservedTxVoteMemoEquivocation)
+	c.Assert(voter.Add(mutant, GetRandomBech32Addr()), Equals, ObservedTxVoteAdded)
 }

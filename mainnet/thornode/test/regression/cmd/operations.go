@@ -23,6 +23,7 @@ import (
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
 	"github.com/cosmos/cosmos-sdk/client/tx"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	authz "github.com/cosmos/cosmos-sdk/x/authz"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 	"github.com/hashicorp/go-multierror"
 	"github.com/mitchellh/mapstructure"
@@ -152,6 +153,12 @@ func NewOperation(opMap map[string]any) (Operation, error) {
 		op = &OpTxUpdateAdmin{}
 	case "tx-clear-admin":
 		op = &OpTxClearAdmin{}
+
+	// x/authz
+	case "tx-authz-grant":
+		op = &OpTxAuthzGrant{}
+	case "tx-authz-exec-store-code":
+		op = &OpTxAuthzExecStoreCode{}
 
 	default:
 		return nil, fmt.Errorf("unknown operation type: %s", t)
@@ -1245,6 +1252,56 @@ func (op *OpTxMigrateContract) Execute(out io.Writer, _ string, _, routine int, 
 	return sendMsg(out, routine, &op.MsgMigrateContract, sdk.MustAccAddressFromBech32(op.Sender), "", op.Sequence, op.Gas, op, op.Fees, logs)
 }
 
+// ------------------------------ OpTxAuthzGrant ------------------------------
+
+type OpTxAuthzGrant struct {
+	OpBase   `yaml:",inline"`
+	Granter  string `json:"granter"`
+	Grantee  string `json:"grantee"`
+	MsgType  string `json:"msg_type"`
+	Sequence *int64 `json:"sequence"`
+	Gas      *int64 `json:"gas"`
+}
+
+func (op *OpTxAuthzGrant) Execute(out io.Writer, _ string, _, routine int, _ *os.Process, logs chan string) error {
+	granter := sdk.MustAccAddressFromBech32(op.Granter)
+	msg, err := authz.NewMsgGrant(
+		granter,
+		sdk.MustAccAddressFromBech32(op.Grantee),
+		authz.NewGenericAuthorization(op.MsgType),
+		nil,
+	)
+	if err != nil {
+		return err
+	}
+	return sendMsg(out, routine, msg, granter, "", op.Sequence, op.Gas, op, "", logs)
+}
+
+// ------------------------------ OpTxAuthzExecStoreCode ------------------------------
+
+// OpTxAuthzExecStoreCode sends MsgStoreCode wrapped in an authz MsgExec, to cover
+// the indirect dispatch path through the msg service router.
+type OpTxAuthzExecStoreCode struct {
+	OpBase   `yaml:",inline"`
+	Grantee  string `json:"grantee"`
+	Sender   string `json:"sender"`
+	WasmFile string `json:"wasm_file"`
+	Sequence *int64 `json:"sequence"`
+	Gas      *int64 `json:"gas"`
+	Fees     string `json:"fees"`
+}
+
+func (op *OpTxAuthzExecStoreCode) Execute(out io.Writer, _ string, _, routine int, _ *os.Process, logs chan string) error {
+	wasm, err := loadWasmFixture(op.WasmFile)
+	if err != nil {
+		return err
+	}
+	inner := &wasmtypes.MsgStoreCode{Sender: op.Sender, WASMByteCode: wasm}
+	grantee := sdk.MustAccAddressFromBech32(op.Grantee)
+	msg := authz.NewMsgExec(grantee, []sdk.Msg{inner})
+	return sendMsg(out, routine, &msg, grantee, "", op.Sequence, op.Gas, op, op.Fees, logs)
+}
+
 // ------------------------------ OpTxStoreCode ------------------------------
 
 type OpTxStoreCode struct {
@@ -1256,21 +1313,25 @@ type OpTxStoreCode struct {
 	Fees                   string `json:"fees"`
 }
 
+// loadWasmFixture reads a wasm fixture and returns it gzipped, as x/wasm expects.
+func loadWasmFixture(file string) ([]byte, error) {
+	wasm, err := os.ReadFile(filepath.Join("../fixtures/wasm", file))
+	if err != nil {
+		return nil, err
+	}
+	if ioutils.IsWasm(wasm) {
+		return ioutils.GzipIt(wasm)
+	}
+	if !ioutils.IsGzip(wasm) {
+		return nil, fmt.Errorf("invalid input file. Use wasm binary or gzip")
+	}
+	return wasm, nil
+}
+
 func (op *OpTxStoreCode) Execute(out io.Writer, path string, _, routine int, _ *os.Process, logs chan string) error {
-	wasmPath := filepath.Join("../fixtures/wasm", op.WasmFile)
-	wasm, err := os.ReadFile(wasmPath)
+	wasm, err := loadWasmFixture(op.WasmFile)
 	if err != nil {
 		return err
-	}
-
-	// gzip the wasm file
-	if ioutils.IsWasm(wasm) {
-		wasm, err = ioutils.GzipIt(wasm)
-		if err != nil {
-			return err
-		}
-	} else if !ioutils.IsGzip(wasm) {
-		return fmt.Errorf("invalid input file. Use wasm binary or gzip")
 	}
 
 	op.MsgStoreCode.WASMByteCode = wasm

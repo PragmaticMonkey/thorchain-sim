@@ -577,16 +577,22 @@ func (s *AttestationGossip) historicalXMRSpentRefAttestations(payloadHash [sha25
 // correspond to an exact XMR spent-ref payload accepted by the sidecar. Such
 // imports are always outbound, and AllowFutureObservation is the only unsigned
 // txKey dimension, so its two boolean values exhaust the candidates. The full
-// payload hash check is still required because txKey intentionally omits signed
-// fields such as the memo.
+// payload hash check remains a defense-in-depth binding before exposing state.
 // visit runs with the state lock held and must not acquire s.mu.
 func (s *AttestationGossip) visitObservedXMRPayloadStates(
 	obsTx common.ObservedTx,
 	payloadHash [sha256.Size]byte,
 	visit func(*AttestationState[*attestableObservedTx]),
 ) {
+	// The key is invariant across the sweep except for AllowFutureObservation,
+	// so derive it once rather than re-marshalling obsTx on each iteration.
+	baseKey, err := observedTxKey(obsTx, false, false)
+	if err != nil {
+		return
+	}
 	for _, allowFutureObservation := range [...]bool{false, true} {
-		k := observedTxKey(obsTx, false, allowFutureObservation)
+		k := baseKey
+		k.AllowFutureObservation = allowFutureObservation
 		s.mu.Lock()
 		state, ok := s.observedTxs[k]
 		if ok {
@@ -603,8 +609,7 @@ func (s *AttestationGossip) visitObservedXMRPayloadStates(
 		// payload marshal and hash to run without holding the hot global mutex.
 		if state.Item != nil {
 			payload, err := state.Item.GetSignablePayload()
-			// txKey is deliberately lossy, so only expose a state's signatures or
-			// latch after binding it to the certificate's exact signed bytes.
+			// Recheck the exact payload before exposing signatures or a latch.
 			if err == nil && sha256.Sum256(payload) == payloadHash {
 				visit(state)
 			}
@@ -953,7 +958,7 @@ func (s *AttestationGossip) reconcilePendingObservedXMRSpentRefs(ctx context.Con
 		if ctx.Err() != nil {
 			return
 		}
-		s.handleObservedTxAttestation(ctx, tx)
+		s.handleActiveObservedTxAttestation(ctx, tx)
 	}
 }
 

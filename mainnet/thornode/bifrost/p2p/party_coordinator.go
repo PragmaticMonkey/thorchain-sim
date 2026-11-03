@@ -387,21 +387,25 @@ func (pc *PartyCoordinator) joinPartyMember(msgID string, peerGroup *peerStatus,
 	}
 
 	onlineNodes := peerGroup.getLeaderResponse().PeerIDs
-	// we trust the returned nodes returned by the leader, if tss fail, the leader
-	// also will get blamed.
 	pIDs, err := pc.getPeerIDs(onlineNodes)
 	if err != nil {
 		pc.logger.Error().Err(err).Msg("fail to parse peer ids")
 		return nil, err
 	}
 
-	if len(pIDs) < peerGroup.threshold {
-		return pIDs, errors.New("not enough peers")
-	}
-
 	pc.logger.Trace().Msgf("leader response message type=%s", peerGroup.getLeaderResponse().Type.String())
 	if peerGroup.getLeaderResponse().Type == messages.JoinPartyLeaderComm_Success {
+		// the returned list becomes the party handed to tss-lib, so it must be
+		// validated against the locally known membership rather than trusted
+		if err := validateLeaderPartyList(pIDs, peerGroup); err != nil {
+			pc.logger.Error().Err(err).Msg("leader returned an invalid party list")
+			return nil, err
+		}
 		return pIDs, nil
+	}
+
+	if len(pIDs) < peerGroup.threshold {
+		return pIDs, errors.New("not enough peers")
 	}
 
 	if stopped {
@@ -410,6 +414,42 @@ func (pc *PartyCoordinator) joinPartyMember(msgID string, peerGroup *peerStatus,
 		pc.logger.Trace().Msg("join party timedout")
 	}
 	return pIDs, ErrJoinPartyTimeout
+}
+
+// validateLeaderPartyList checks a success response from the join-party leader
+// before it is used to form a tss party: every peer must be one of the locally
+// known candidates for this ceremony, no peer may appear twice, the leader must
+// be part of the party it formed, and the party must be at least threshold+1 —
+// the same rules joinPartyLeader applies when forming the list, and the same
+// validation the FROST path already performs on its leader response.
+func validateLeaderPartyList(pIDs []peer.ID, peerGroup *peerStatus) error {
+	if len(pIDs) < peerGroup.threshold+1 {
+		return fmt.Errorf("leader returned %d peers, need at least %d", len(pIDs), peerGroup.threshold+1)
+	}
+	allPeers := peerGroup.getAllPeers()
+	eligible := make(map[peer.ID]struct{}, len(allPeers))
+	for _, el := range allPeers {
+		eligible[el] = struct{}{}
+	}
+	leader := peerGroup.getLeader()
+	seen := make(map[peer.ID]struct{}, len(pIDs))
+	leaderPresent := false
+	for _, el := range pIDs {
+		if _, ok := eligible[el]; !ok {
+			return fmt.Errorf("leader returned ineligible peer %s", el)
+		}
+		if _, ok := seen[el]; ok {
+			return fmt.Errorf("leader returned duplicate peer %s", el)
+		}
+		seen[el] = struct{}{}
+		if el == leader {
+			leaderPresent = true
+		}
+	}
+	if !leaderPresent {
+		return errors.New("leader is not in the party list it returned")
+	}
+	return nil
 }
 
 func (pc *PartyCoordinator) joinPartyLeader(msgID string, peerGroup *peerStatus, sigChan chan string) ([]peer.ID, error) {

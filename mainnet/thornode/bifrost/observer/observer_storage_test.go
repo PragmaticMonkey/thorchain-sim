@@ -574,3 +574,99 @@ func TestPendingXMRCertificateFinalPromotionAndCompletionCAS(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, records[0].Payload, "stale completion or replay must not erase/downgrade the final phase")
 }
+
+func TestOriginalBlockHashSurvivesCopyAndPersistence(t *testing.T) {
+	storage, tempDir := setupTestDB(t)
+	defer cleanupTestDB(t, storage, tempDir)
+	txIn := createTestTxIn(common.XMRChain, 100)
+	require.NoError(t, json.Unmarshal([]byte(`{"block_hash":"original-A"}`), txIn.TxArray[0]))
+	txIn.TxArray[0] = txIn.TxArray[0].Copy()
+	require.NoError(t, storage.AddOrUpdateTx(txIn))
+	restored, err := storage.GetOnDeckTxs()
+	require.NoError(t, err)
+	require.Len(t, restored, 1)
+	data, err := json.Marshal(restored[0].TxArray[0])
+	require.NoError(t, err)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(data, &fields))
+	require.Equal(t, "original-A", fields["block_hash"])
+}
+
+func TestStartupLegacyMarkerRejectsInvalidHistory(t *testing.T) {
+	for _, record := range []orphanOccurrence{
+		{LegacyRebuild: true, Height: 100, BlockHash: "a-real-block", FinaliseHeights: []int64{110}},
+		{LegacyRebuild: true, Height: 100},
+		{LegacyRebuild: true, Height: 100, FinaliseHeights: []int64{110}, UnknownPayloadHistory: true},
+	} {
+		tombstone := errataTombstone{Chain: common.XMRChain, TxID: "legacy-invalid", Generation: 1, LocalOnly: true, OrphanOccurrences: []orphanOccurrence{record}}
+		require.ErrorContains(t, validateErrataTombstone(tombstone), "invalid startup legacy occurrence")
+	}
+}
+
+func TestOrphanHistoryLimitIsolatesTheAffectedTransaction(t *testing.T) {
+	for _, chain := range []common.Chain{common.XMRChain, common.BTCChain, common.ETHChain} {
+		for _, kind := range []string{"occurrences", "payloads"} {
+			t.Run(chain.String()+"/"+kind, func(t *testing.T) {
+				o, store := newErrataOrderingObserver(t)
+				capped := errataTestDeckItem(t, chain, 1400)
+				capped.BlockHeight = 200
+				capped.BlockHash = "NEW"
+				sibling := errataTestDeckItem(t, chain, 1401)
+				sibling.BlockHeight = 200
+				sibling.BlockHash = "NEW"
+				deck := errataOrderingTxIn(chain, 200, 10, capped, sibling)
+				key := TxInKey(deck)
+				o.onDeck[key] = deck
+				require.NoError(t, store.AddOrUpdateTx(deck))
+				tombstone := errataTombstone{LocalOnly: true, Chain: chain, TxID: common.TxID(capped.Tx), Generation: 1}
+				if kind == "occurrences" {
+					for i := 0; i < 64; i++ {
+						tombstone.OrphanOccurrences = append(tombstone.OrphanOccurrences, orphanOccurrence{Height: int64(100 + i), BlockHash: fmt.Sprintf("old-%d", i), FinaliseHeights: []int64{int64(110 + i)}})
+					}
+				} else {
+					old := orphanOccurrence{Height: 200, BlockHash: "NEW"}
+					for i := 0; i < 64; i++ {
+						old.FinaliseHeights = append(old.FinaliseHeights, int64(300+i))
+					}
+					tombstone.OrphanOccurrences = []orphanOccurrence{old}
+				}
+				require.NoError(t, validateErrataTombstone(tombstone))
+				raw, err := json.Marshal(tombstone)
+				require.NoError(t, err)
+				require.NoError(t, store.db.Put([]byte(errataTombstoneKey(chain, capped.Tx)), raw, nil))
+				block := types.ErrataBlock{Height: 200, BlockHash: "NEW", LocalOnly: true, Reobserve: true, Txs: []types.ErrataTx{{Chain: chain, TxID: common.TxID(capped.Tx)}, {Chain: chain, TxID: common.TxID(sibling.Tx)}}}
+				store.beforeErrataWrite = func() error { return errors.New("cap cleanup fsync failed") }
+				require.ErrorContains(t, o.filterLegacyErrataTx(block), "cap cleanup fsync failed")
+				require.Len(t, o.onDeck[key].TxArray, 2)
+				unchanged, readErr := store.db.Get([]byte(errataTombstoneKey(chain, capped.Tx)), nil)
+				require.NoError(t, readErr)
+				require.Equal(t, raw, unchanged, "failed cleanup must not advance the durable hold")
+				store.beforeErrataWrite = nil
+				require.NoError(t, o.filterLegacyErrataTx(block), "one exhausted history must not block its sibling's cleanup")
+				require.Empty(t, o.onDeck)
+				saved, err := store.getErrataTombstone(chain, capped.Tx)
+				require.NoError(t, err)
+				require.LessOrEqual(t, len(saved.OrphanOccurrences), 64)
+				replacement := capped.Copy()
+				replacement.BlockHeight = 300
+				replacement.BlockHash = "REPLACEMENT"
+				require.True(t, saved.blocksTxInItem(&types.TxIn{Chain: chain}, replacement), "exhausted history must hold this tx at all locations")
+				ordinary, err := store.getErrataTombstone(chain, sibling.Tx)
+				require.NoError(t, err)
+				require.NotNil(t, ordinary)
+				pending, err := store.PendingLocalReobservations()
+				require.NoError(t, err)
+				require.Len(t, pending, 1)
+				require.Equal(t, common.TxID(sibling.Tx), pending[0].TxID)
+				// The hold survives restart and duplicate cleanup, without expanding history.
+				reopened := &Observer{logger: o.logger, storage: store, lock: &sync.Mutex{}, onDeck: make(map[txInKey]*types.TxIn)}
+				require.NoError(t, reopened.restoreDeck())
+				require.Empty(t, reopened.onDeck)
+				require.NoError(t, o.filterLegacyErrataTx(block))
+				saved, err = store.getErrataTombstone(chain, capped.Tx)
+				require.NoError(t, err)
+				require.True(t, saved.blocksTxInItem(&types.TxIn{Chain: chain}, replacement))
+			})
+		}
+	}
+}

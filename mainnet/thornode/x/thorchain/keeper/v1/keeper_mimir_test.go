@@ -161,6 +161,15 @@ func (s *KeeperMimirSuite) TestIsOperationalMimirOverSolvencyToTreasuryBps(c *C)
 	c.Check(k.IsOperationalMimir("OverSolvencyToTreasuryFoo-BTC-BTC"), Equals, false)
 }
 
+func (s *KeeperMimirSuite) TestHaltKeygenFailureReportingIsOperationalMimir(c *C) {
+	_, k := setupKeeperForTest(c)
+
+	key := constants.MimirKeyHaltKeygenFailureReporting
+	c.Check(k.IsOperationalMimir(key), Equals, true)
+	c.Check(k.IsOperationalMimir(strings.ToUpper(key)), Equals, true)
+	c.Check(k.IsOperationalMimir(strings.ToLower(key)), Equals, true)
+}
+
 func (s *KeeperMimirSuite) TestDisableTSSSignerFilteringIsOperationalMimir(c *C) {
 	_, k := setupKeeperForTest(c)
 

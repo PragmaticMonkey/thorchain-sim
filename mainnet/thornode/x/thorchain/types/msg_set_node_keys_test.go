@@ -1,6 +1,7 @@
 package types
 
 import (
+	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	. "gopkg.in/check.v1"
 
 	"gitlab.com/thorchain/thornode/v3/common"
@@ -31,4 +32,11 @@ func (MsgSetNodeKeysSuite) TestMsgSetNodeKeys(c *C) {
 
 	emptyPubKeySet := NewMsgSetNodeKeys(common.PubKeySet{}, consensPubKey, acc1)
 	c.Assert(emptyPubKeySet.ValidateBasic(), NotNil)
+
+	// a consensus-HRP bech32 string carrying a secp256k1 payload decodes fine, but its 33 bytes
+	// would be rejected by CometBFT as a validator update and halt the churn block
+	secpConsPubKey, err := cosmos.Bech32ifyPubKey(cosmos.Bech32PubKeyTypeConsPub, secp256k1.GenPrivKey().PubKey())
+	c.Assert(err, IsNil)
+	nonEd25519 := NewMsgSetNodeKeys(pubKeys, secpConsPubKey, acc1)
+	c.Assert(nonEd25519.ValidateBasic(), NotNil)
 }

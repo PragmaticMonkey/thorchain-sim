@@ -18,6 +18,7 @@ import (
 
 	"gitlab.com/thorchain/thornode/v3/bifrost/pkg/chainclients/monero/sidecar"
 	"gitlab.com/thorchain/thornode/v3/bifrost/thorclient"
+	stypes "gitlab.com/thorchain/thornode/v3/bifrost/thorclient/types"
 	"gitlab.com/thorchain/thornode/v3/common"
 	"gitlab.com/thorchain/thornode/v3/common/cosmos"
 	"gitlab.com/thorchain/thornode/v3/config"
@@ -162,6 +163,7 @@ func TestCommittedPayoutReconcilesAfterScanAndRestartWithoutSourceVote(t *testin
 				}, server.URL)
 				require.NoError(t, signerErr)
 				scanner := NewScanner(testLogger(), signer, &scannerMemoBridge{}, common.XMRChain, common.EmptyPubKey, 72)
+				acknowledgeLocalInvalidations(t, scanner)
 				scanner.SetManualVaultAddress(source, voter.Tx.Tx.FromAddress.String())
 				scanner.SetReorgStore(reorgStore)
 				scanner.setCurrentHeight(int64(last))
@@ -472,6 +474,7 @@ func TestCatchupSpentOutputRefsRecoversMigrationFromEmptySidecarRecord(t *testin
 	require.Len(t, items, 1)
 	require.Len(t, claims, 1)
 	assert.True(t, items[0].ObservedVaultPubKey.Equals(destinationVault))
+	require.Equal(t, blockHash, items[0].BlockHash, "migration destination replay retains the canonical occurrence")
 	assert.Equal(t, voter.Tx.Tx.FromAddress.String(), items[0].Sender)
 	if items[0].OnObservedTxStored != nil {
 		items[0].OnObservedTxStored()
@@ -710,4 +713,18 @@ func newXMRCatchupReplayScanner(
 	scanner.SetAuthenticatedInternalInboundReplayStore(replayStore)
 	scanner.SetReorgStore(reorgStore)
 	return scanner, replayStore, reorgStore
+}
+
+func TestMigrationReplayProducersCarryOriginalHash(t *testing.T) {
+	source, destination, txID, voter, _ := testXMRCatchupMigration(t, "reorg-replay-hash")
+	scanner, _, _ := newXMRCatchupReplayScanner(t, nil, source, destination)
+	hash := testXMRHash("reorg-migration-original-block")
+	record := authenticatedInternalInboundReplay{TxID: txID, SourceVaultPubKey: source.String(), DestinationVaultPubKey: destination.String(), SourceAddress: voter.Tx.Tx.FromAddress.String(), ToAddress: voter.Tx.Tx.ToAddress.String(), Memo: voter.Tx.Tx.Memo, BlockHeight: 100, BlockHash: hash}
+	proof := sidecar.Transfer{TxID: txID, Address: record.ToAddress, VaultPubKey: source.String(), Amount: moneroAtomicToThorchain, Height: 100, Note: record.Memo}
+	sourceItem, destinationItem, err := scanner.authenticatedMigrationItemsFromProof(proof, record)
+	require.NoError(t, err)
+	for _, item := range []*stypes.TxInItem{sourceItem, destinationItem} {
+		require.Equal(t, int64(100), item.BlockHeight)
+		require.Equal(t, hash, item.BlockHash)
+	}
 }

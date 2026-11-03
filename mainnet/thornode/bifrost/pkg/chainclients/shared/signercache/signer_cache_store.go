@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -38,8 +40,9 @@ const signedExpiryBytes = 8
 
 // CacheStore manage the key value store used to store what tx out items have been signed before
 type CacheStore struct {
-	logger zerolog.Logger
-	db     *leveldb.DB
+	logger             zerolog.Logger
+	db                 *leveldb.DB
+	observedOutboundMu sync.Mutex
 }
 
 // NewCacheStore create a new instance of CacheStore
@@ -212,4 +215,54 @@ func (s *CacheStore) GetLatestRecordedTx(vaultKey string) (string, error) {
 // Close underlying db
 func (s *CacheStore) Close() error {
 	return s.db.Close()
+}
+
+// observedOutboundPrefix keys the vault-sent outbound transactions this node has
+// observed, per inbound hash.
+const observedOutboundPrefix = "observed-outbound-v1-"
+
+// maxObservedOutboundsPerInbound bounds one inbound's entry. Only transactions
+// this node's own observer attributed to a vault are recorded, so honest usage
+// stays far below it.
+const maxObservedOutboundsPerInbound = 32
+
+func (s *CacheStore) getObservedOutboundKey(inHash string) string {
+	return fmt.Sprintf("%s%s", observedOutboundPrefix, strings.ToUpper(inHash))
+}
+
+// AddObservedOutbound records that transactionHash was observed paying an
+// outbound for inHash.
+func (s *CacheStore) AddObservedOutbound(inHash, transactionHash string) error {
+	s.observedOutboundMu.Lock()
+	defer s.observedOutboundMu.Unlock()
+	hashes, err := s.GetObservedOutbounds(inHash)
+	if err != nil {
+		return err
+	}
+	for _, h := range hashes {
+		if strings.EqualFold(h, transactionHash) {
+			return nil
+		}
+	}
+	if len(hashes) >= maxObservedOutboundsPerInbound {
+		hashes = hashes[1:]
+	}
+	hashes = append(hashes, transactionHash)
+	return s.db.Put([]byte(s.getObservedOutboundKey(inHash)), []byte(strings.Join(hashes, "\n")), nil)
+}
+
+// GetObservedOutbounds returns the transactions recorded for inHash, oldest
+// first.
+func (s *CacheStore) GetObservedOutbounds(inHash string) ([]string, error) {
+	value, err := s.db.Get([]byte(s.getObservedOutboundKey(inHash)), nil)
+	if errors.Is(err, leveldb.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("fail to get observed outbounds: %w", err)
+	}
+	if len(value) == 0 {
+		return nil, nil
+	}
+	return strings.Split(string(value), "\n"), nil
 }

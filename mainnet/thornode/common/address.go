@@ -1,6 +1,7 @@
 package common
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -285,12 +286,14 @@ func (addr Address) IsChain(chain Chain) bool {
 		prefix, _, _ := bech32.Decode(addr.String())
 		return prefix == "thor" || prefix == "tthor" || prefix == "sthor" || prefix == "cthor"
 	case BTCChain:
-		prefix, _, err := bech32.Decode(addr.String())
-		if err == nil && (prefix == "bc" || prefix == "tb") {
-			return true
+		// A bech32/bech32m string is a BTC address only under a BTC HRP. The
+		// btcutil decoders below accept any registered segwit HRP regardless of
+		// the params they are given, so they must not see one.
+		if hrp, ok := segwitHRP(addr.String()); ok {
+			return hrp == "bc" || hrp == "tb" || hrp == "bcrt"
 		}
 		// Check mainnet other formats
-		_, err = btcutil.DecodeAddress(addr.String(), &chaincfg.MainNetParams)
+		_, err := btcutil.DecodeAddress(addr.String(), &chaincfg.MainNetParams)
 		if err == nil {
 			return true
 		}
@@ -301,13 +304,13 @@ func (addr Address) IsChain(chain Chain) bool {
 		}
 		return false
 	case LTCChain:
-		// Check bech32 (segwit v0) and bech32m (taproot) addresses
-		prefix, _, _, err := bech32.DecodeGeneric(addr.String())
-		if err == nil && (prefix == "ltc" || prefix == "tltc" || prefix == "rltc") {
-			return true
+		// Check bech32 (segwit v0) and bech32m (taproot) addresses: only LTC HRPs
+		// (see BTCChain above for why the decoders below must not see others).
+		if hrp, ok := segwitHRP(addr.String()); ok {
+			return hrp == "ltc" || hrp == "tltc" || hrp == "rltc"
 		}
 		// Check mainnet other formats
-		_, err = ltcutil.DecodeAddress(addr.String(), &ltcchaincfg.MainNetParams)
+		_, err := ltcutil.DecodeAddress(addr.String(), &ltcchaincfg.MainNetParams)
 		if err == nil {
 			return true
 		}
@@ -419,11 +422,15 @@ func (addr Address) GetNetwork(chain Chain) ChainNetwork {
 			return ChainNet
 		}
 	case BTCChain:
-		prefix, _, _ := bech32.Decode(addr.String())
-		switch prefix {
-		case "bc":
+		prefix, isSegwit := segwitHRP(addr.String())
+		switch {
+		case prefix == "bc":
 			return mainNetPredicate()
-		case "bcrt", "tb":
+		case prefix == "bcrt" || prefix == "tb":
+			return MockNet
+		case isSegwit:
+			// Any other segwit HRP (e.g. simnet "sb") is never this network's
+			// mainnet, whatever btcutil would decode it as.
 			return MockNet
 		default:
 			_, err := btcutil.DecodeAddress(addr.String(), &chaincfg.MainNetParams)
@@ -441,11 +448,14 @@ func (addr Address) GetNetwork(chain Chain) ChainNetwork {
 		}
 	case LTCChain:
 		// DecodeGeneric handles both bech32 (segwit v0) and bech32m (taproot)
-		prefix, _, _, _ := bech32.DecodeGeneric(addr.String())
-		switch prefix {
-		case "ltc":
+		prefix, isSegwit := segwitHRP(addr.String())
+		switch {
+		case prefix == "ltc":
 			return mainNetPredicate()
-		case "rltc", "tltc":
+		case prefix == "rltc" || prefix == "tltc":
+			return MockNet
+		case isSegwit:
+			// Any other segwit HRP (e.g. simnet "sltc") is never mainnet.
 			return MockNet
 		default:
 			_, err := ltcutil.DecodeAddress(addr.String(), &ltcchaincfg.MainNetParams)
@@ -550,6 +560,36 @@ func (addr Address) AccAddress() (cosmos.AccAddress, error) {
 
 func (addr Address) Equals(addr2 Address) bool {
 	return strings.EqualFold(addr.String(), addr2.String())
+}
+
+// segwitHRP returns the lower-cased human-readable part of a bech32 or bech32m
+// string, and whether the string decodes as one.
+func segwitHRP(addr string) (string, bool) {
+	hrp, _, _, err := bech32.DecodeGeneric(addr)
+	if err != nil {
+		return "", false
+	}
+	return strings.ToLower(hrp), true
+}
+
+// SameOutboundDestination reports whether an observed outbound destination is the
+// scheduled one. For BTC and LTC it compares the segwit witness version and
+// program, so the same output script matches whatever HRP either side is spelled
+// with (the chain daemon reports its canonical spelling). Everything else falls
+// back to AddressEquals.
+func SameOutboundDestination(chain Chain, scheduled, observed Address) bool {
+	if AddressEquals(chain, scheduled, observed) {
+		return true
+	}
+	if !chain.Equals(BTCChain) && !chain.Equals(LTCChain) {
+		return false
+	}
+	_, a, _, errA := bech32.DecodeGeneric(scheduled.String())
+	_, b, _, errB := bech32.DecodeGeneric(observed.String())
+	if errA != nil || errB != nil || len(a) == 0 {
+		return false
+	}
+	return bytes.Equal(a, b)
 }
 
 // AddressEquals compares addresses using the identity rules of their chain.

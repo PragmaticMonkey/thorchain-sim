@@ -1,0 +1,100 @@
+{{ template "default-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: WasmPermissionless
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+# authz is unwired, so a grant never lands
+type: tx-authz-grant
+granter: {{ addr_thor_dog }}
+grantee: {{ addr_thor_fox }}
+msg_type: /cosmwasm.wasm.v1.MsgStoreCode
+gas: 200000
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .txs|length == 0
+---
+type: tx-mimir
+key: WasmDeployEnabled
+value: 0
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+# MsgStoreCode wrapped in an authz MsgExec is rejected with the switch off
+type: tx-authz-exec-store-code
+grantee: {{ addr_thor_fox }}
+sender: {{ addr_thor_dog }}
+wasm_file: "simple.wasm"
+gas: 2000000
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .txs|length == 0
+---
+type: check
+endpoint: http://localhost:1317/cosmwasm/wasm/v1/code
+asserts:
+  - .code_infos|length == 0
+---
+type: tx-mimir
+key: WasmDeployEnabled
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+# and with the switch on, so the authz path stays closed independently of it
+type: tx-authz-exec-store-code
+grantee: {{ addr_thor_fox }}
+sender: {{ addr_thor_dog }}
+wasm_file: "simple.wasm"
+gas: 2000000
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - .txs|length == 0
+---
+type: check
+endpoint: http://localhost:1317/cosmwasm/wasm/v1/code
+asserts:
+  - .code_infos|length == 0
+---
+# a direct MsgStoreCode from the same sender succeeds, so the rejections above
+# are the unwired authz module and not the deploy switch
+type: tx-store-code
+sender: {{ addr_thor_dog }}
+wasm_file: "simple.wasm"
+gas: 2000000
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/cosmwasm/wasm/v1/code
+asserts:
+  - .code_infos|length == 1
+  - .code_infos[0].code_id == "1"
+  - .code_infos[0].creator == "{{ addr_thor_dog }}"

@@ -256,50 +256,141 @@ func (s ObservedTxSuite) TestEqualsConsensus_BothNonXMREmpty(c *C) {
 	c.Assert(a.HasEquivalentSpentOutputRefs(b), Equals, true)
 }
 
-func (s ObservedTxSuite) TestAttestationUniqueHash_NonXMREqualsBase(c *C) {
-	id, err := NewTxID(testSpendTxHash)
+func makeAggregatorObservedTx(aggregator, target string, limit *cosmos.Uint) ObservedTx {
+	tx := Tx{
+		ID:          TxID(testSpendTxHash),
+		Chain:       ETHChain,
+		FromAddress: Address("0x3a196410a0f5facd08fd7880a4b8551cd085c031"),
+		ToAddress:   Address("0xf6da288748ec4c77642f6c5543717539b3ae001b"),
+		Coins:       Coins{NewCoin(ETHAsset, cosmos.NewUint(100))},
+		Gas:         Gas{NewCoin(ETHAsset, cosmos.NewUint(10))},
+		Memo:        "OUT:" + testSpendTxHash2,
+	}
+	return ObservedTx{
+		Tx:                    tx,
+		Status:                Status_incomplete,
+		BlockHeight:           1,
+		FinaliseHeight:        1,
+		ObservedPubKey:        testPubKey,
+		Aggregator:            aggregator,
+		AggregatorTarget:      target,
+		AggregatorTargetLimit: limit,
+	}
+}
+
+// Consensus grouping must distinguish the aggregator metadata that
+// CommonOutboundTxHandler authorizes against, otherwise a forged candidate can
+// inherit an honest supermajority. See issue #3255.
+func (s ObservedTxSuite) TestEqualsConsensusComparesAggregatorFields(c *C) {
+	limit := cosmos.NewUint(500)
+	other := cosmos.NewUint(501)
+	base := makeAggregatorObservedTx("0xAgg", "0xTarget", &limit)
+
+	same := makeAggregatorObservedTx("0xAgg", "0xTarget", &limit)
+	c.Assert(base.EqualsConsensus(same), Equals, true)
+	c.Assert(base.EqualsConsensusIgnoreGas(same), Equals, true)
+	c.Assert(base.Equals(same), Equals, true)
+
+	for _, diff := range []ObservedTx{
+		makeAggregatorObservedTx("0xEvil", "0xTarget", &limit),
+		makeAggregatorObservedTx("0xAgg", "0xEvilTarget", &limit),
+		makeAggregatorObservedTx("0xAgg", "0xTarget", &other),
+		makeAggregatorObservedTx("", "0xTarget", &limit),
+		makeAggregatorObservedTx("0xAgg", "", &limit),
+	} {
+		c.Assert(base.EqualsConsensus(diff), Equals, false, Commentf("agg=%q target=%q limit=%v", diff.Aggregator, diff.AggregatorTarget, diff.AggregatorTargetLimit))
+		c.Assert(base.EqualsConsensusIgnoreGas(diff), Equals, false)
+		c.Assert(base.Equals(diff), Equals, false)
+	}
+}
+
+func (s ObservedTxSuite) TestEqualsConsensusAggregatorCaseAndNilLimit(c *C) {
+	limit := cosmos.NewUint(500)
+	zero := cosmos.ZeroUint()
+
+	// Case differences must not split honest quorum.
+	base := makeAggregatorObservedTx("0xAgGrEgAtOr", "0xTaRgEt", &limit)
+	lowered := makeAggregatorObservedTx("0xaggregator", "0xtarget", &limit)
+	c.Assert(base.EqualsConsensus(lowered), Equals, true)
+	c.Assert(base.Equals(lowered), Equals, true)
+
+	// A nil limit is equivalent to zero, and comparing must not mutate either side.
+	nilLimit := makeAggregatorObservedTx("0xAgg", "0xTarget", nil)
+	zeroLimit := makeAggregatorObservedTx("0xAgg", "0xTarget", &zero)
+	c.Assert(nilLimit.EqualsConsensus(zeroLimit), Equals, true)
+	c.Assert(zeroLimit.EqualsConsensus(nilLimit), Equals, true)
+	c.Assert(nilLimit.Equals(zeroLimit), Equals, true)
+	c.Assert(nilLimit.AggregatorTargetLimit, IsNil)
+
+	nonZero := makeAggregatorObservedTx("0xAgg", "0xTarget", &limit)
+	c.Assert(nilLimit.EqualsConsensus(nonZero), Equals, false)
+}
+
+// A *cosmos.Uint pointing at the zero-value Uint carries a nil big.Int -- what an
+// empty encoded field unmarshals to -- and Equal panics on it. These comparisons
+// run inside observed-tx handlers, so treat it as the absent limit it represents
+// rather than letting a crafted observation halt the chain.
+func (s ObservedTxSuite) TestHasEquivalentAggregatorToleratesUninitializedLimit(c *C) {
+	var uninitialized cosmos.Uint
+	unset := makeAggregatorObservedTx("0xAgg", "0xTarget", &uninitialized)
+	nilLimit := makeAggregatorObservedTx("0xAgg", "0xTarget", nil)
+	zero := cosmos.ZeroUint()
+	zeroLimit := makeAggregatorObservedTx("0xAgg", "0xTarget", &zero)
+
+	c.Assert(unset.HasEquivalentAggregator(nilLimit), Equals, true)
+	c.Assert(nilLimit.HasEquivalentAggregator(unset), Equals, true)
+	c.Assert(unset.HasEquivalentAggregator(zeroLimit), Equals, true)
+	c.Assert(unset.EqualsConsensus(zeroLimit), Equals, true)
+
+	nonZero := cosmos.NewUint(500)
+	c.Assert(unset.HasEquivalentAggregator(makeAggregatorObservedTx("0xAgg", "0xTarget", &nonZero)), Equals, false)
+
+	// The signed payload must remain serializable without panicking.
+	payload, err := unset.GetSignablePayloadWithInbound(false)
 	c.Assert(err, IsNil)
-	tx := NewTx(
-		id,
-		Address("0x90f2b1ae50e6018230e90a33f98c7844a0ab635a"),
-		Address("0x90f2b1ae50e6018230e90a33f98c7844a0ab635b"),
-		Coins{NewCoin(ETHAsset, cosmos.NewUint(5*One))},
-		Gas{NewCoin(ETHAsset, cosmos.NewUint(10000))},
-		"=:THOR.RUNE",
-	)
-	otx := NewObservedTx(tx, 100, testPubKey, 100)
-	c.Assert(otx.AttestationUniqueHash(), Equals, otx.Tx.Hash(otx.BlockHeight))
+	c.Assert(len(payload) > 0, Equals, true)
 }
 
-func (s ObservedTxSuite) TestAttestationUniqueHash_XMREmptyRefsEqualsBase(c *C) {
-	otx := makeXMRObservedTx(c, nil)
-	c.Assert(otx.AttestationUniqueHash(), Equals, otx.Tx.Hash(otx.BlockHeight))
+func (s ObservedTxSuite) TestEqualsConsensusIgnoreGasStillIgnoresGas(c *C) {
+	limit := cosmos.NewUint(500)
+	base := makeAggregatorObservedTx("0xAgg", "0xTarget", &limit)
+	cheaper := makeAggregatorObservedTx("0xAgg", "0xTarget", &limit)
+	cheaper.Tx.Gas = Gas{NewCoin(ETHAsset, cosmos.NewUint(7))}
+
+	c.Assert(base.EqualsConsensus(cheaper), Equals, false)
+	c.Assert(base.EqualsConsensusIgnoreGas(cheaper), Equals, true)
 }
 
-func (s ObservedTxSuite) TestAttestationUniqueHash_XMRWithRefsDiffersFromBase(c *C) {
-	a := makeRef(testRefTxHashA, 0, testKeyImageA, testSpendTxHash)
-	otx := makeXMRObservedTx(c, []OutputRef{a})
-	c.Assert(otx.AttestationUniqueHash() != otx.Tx.Hash(otx.BlockHeight), Equals, true)
-}
+// TestUninitialisedAggregatorTargetLimitDoesNotPanic covers a peer-supplied
+// observation whose encoded AggregatorTargetLimit is present but empty (field
+// 11, wire type 2, zero length). Unmarshal leaves the pointer non-nil while the
+// inner big.Int is nil; every consensus and gossip-key path must survive that
+// without panicking, and the present-but-empty field must not collapse into
+// the absent case.
+func (s *ObservedTxSuite) TestUninitialisedAggregatorTargetLimitDoesNotPanic(c *C) {
+	base := makeAggregatorObservedTx("0xAgg", "0xTarget", nil)
+	bz, err := base.Marshal()
+	c.Assert(err, IsNil)
 
-func (s ObservedTxSuite) TestAttestationUniqueHash_XMRWithTxKeyDiffersFromBase(c *C) {
-	otx := makeXMRObservedTx(c, nil)
-	otx.XmrTxKey = testXMRTxKey
-	c.Assert(otx.AttestationUniqueHash() != otx.Tx.Hash(otx.BlockHeight), Equals, true)
-}
+	var malformed ObservedTx
+	c.Assert(malformed.Unmarshal(append(bz, 0x5a, 0x00)), IsNil)
+	c.Assert(malformed.AggregatorTargetLimit, NotNil)
+	c.Assert(malformed.AggregatorTargetLimit.IsNil(), Equals, true)
 
-func (s ObservedTxSuite) TestAttestationUniqueHash_DeterministicAcrossOrder(c *C) {
-	a := makeRef(testRefTxHashA, 0, testKeyImageA, testSpendTxHash)
-	b := makeRef(testRefTxHashB, 1, testKeyImageB, testSpendTxHash)
-	tx1 := makeXMRObservedTx(c, []OutputRef{a, b})
-	tx2 := makeXMRObservedTx(c, []OutputRef{b, a})
-	c.Assert(tx1.AttestationUniqueHash(), Equals, tx2.AttestationUniqueHash())
-}
+	zeroLimit := cosmos.ZeroUint()
+	zero := makeAggregatorObservedTx("0xAgg", "0xTarget", &zeroLimit)
 
-func (s ObservedTxSuite) TestAttestationUniqueHash_DiffersOnDifferentRefs(c *C) {
-	a := makeRef(testRefTxHashA, 0, testKeyImageA, testSpendTxHash)
-	b := makeRef(testRefTxHashB, 1, testKeyImageB, testSpendTxHash)
-	tx1 := makeXMRObservedTx(c, []OutputRef{a})
-	tx2 := makeXMRObservedTx(c, []OutputRef{b})
-	c.Assert(tx1.AttestationUniqueHash() != tx2.AttestationUniqueHash(), Equals, true)
+	c.Assert(malformed.HasEquivalentAggregator(base), Equals, true)
+	c.Assert(malformed.EqualsConsensusIgnoreGas(base), Equals, true)
+	c.Assert(malformed.HasEquivalentAggregator(malformed), Equals, true)
+	c.Assert(aggregatorTargetLimit(malformed.AggregatorTargetLimit).IsZero(), Equals, true)
+
+	payload, err := malformed.GetSignablePayloadWithInbound(false)
+	c.Assert(err, IsNil)
+	zeroPayload, err := zero.GetSignablePayloadWithInbound(false)
+	c.Assert(err, IsNil)
+	basePayload, err := base.GetSignablePayloadWithInbound(false)
+	c.Assert(err, IsNil)
+	c.Assert(payload, DeepEquals, zeroPayload)
+	c.Assert(payload, Not(DeepEquals), basePayload)
 }

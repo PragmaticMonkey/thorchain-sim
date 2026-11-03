@@ -45,6 +45,13 @@ const StreamingSwapMinBPFeeMulti = int64(100)
 // window before retrying a dead migrate.
 const StaleMigratePendingSigningPeriodMultiplier = int64(10)
 
+// StaleMigrateHoldMultiplier caps the age, measured from its txout height in
+// multiples of the stale migrate window, up to which a stale migrate whose
+// outbound was observed is held; it goes stale after one window, so it is held
+// for the remaining two. Sign-time votes prove a broadcast, not a mined tx, so
+// a migration still unmatched after this long is replaced.
+const StaleMigrateHoldMultiplier = int64(3)
+
 // "width" of a volume bucket (15min)
 const VolumeBucketSeconds = int64(900)
 

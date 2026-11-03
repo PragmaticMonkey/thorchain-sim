@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	stypes "gitlab.com/thorchain/thornode/v3/bifrost/thorclient/types"
 	"gitlab.com/thorchain/thornode/v3/common"
 	"gitlab.com/thorchain/thornode/v3/common/cosmos"
@@ -586,6 +588,14 @@ func TestXMRConsolidationObservationReleasesOnlyActiveAlias(t *testing.T) {
 	if _, _, getErr := store.GetOwned(cacheVault, firstIdentity.CacheHash, firstIdentity.LogicalHash); !errors.Is(getErr, errXMRSigningClaimObserved) {
 		t.Fatalf("expected first consolidation tombstone, got %v", getErr)
 	}
+
+	// A durable old-occurrence callback may replay after finalization and restart.
+	client.signedTxPayloadStore = newSignedTxPayloadStore(store.db)
+	require.NoError(t, client.OnObservedTxInDurable(stypes.TxInItem{
+		Tx: txHash, Sender: vaultAddress.String(), To: vaultAddress.String(),
+		Coins: firstTx.Coins, Memo: firstTx.Memo, ObservedVaultPubKey: vaultPubKey,
+		BlockHeight: 100, CommittedUnFinalised: true,
+	}, 100))
 
 	secondPlan := testSignedTxClaimPlan(
 		cacheVault,

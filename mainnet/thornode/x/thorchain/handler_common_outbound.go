@@ -129,6 +129,9 @@ func (h CommonOutboundTxHandler) handle(ctx cosmos.Context, tx ObservedTx, inTxI
 			latestHeight += rescheduleCoalesceBlocks - overBlocks
 		}
 	}
+	// An item another vault's payment report holds is parked ahead of the
+	// current height; a late payment must still match it.
+	latestHeight = max(latestHeight, ctx.BlockHeight()+parkedOutboundLookahead(ctx, h.mgr.Keeper()))
 
 	// Pool cache to reduce repeated store reads during the nested loop.
 	// The loop may check multiple TxOutItems with the same asset, so caching
@@ -162,7 +165,8 @@ func (h CommonOutboundTxHandler) handle(ctx cosmos.Context, tx ObservedTx, inTxI
 			if txOutItem.InHash.Equals(inTxID) &&
 				txOutItem.OutHash.IsEmpty() &&
 				tx.Tx.Chain.Equals(txOutItem.Chain) &&
-				common.EquivalentAddresses(txOutItem.Chain, tx.Tx.ToAddress, txOutItem.ToAddress) &&
+				(common.SameOutboundDestination(txOutItem.Chain, txOutItem.ToAddress, tx.Tx.ToAddress) ||
+					common.EquivalentAddresses(txOutItem.Chain, tx.Tx.ToAddress, txOutItem.ToAddress)) &&
 				strings.ToLower(tx.Aggregator) == strings.ToLower(txOutItem.Aggregator) &&
 				strings.ToLower(tx.AggregatorTarget) == strings.ToLower(txOutItem.AggregatorTargetAsset) &&
 				txOutPubKeyMatchesObserved(tx.Tx.Chain, tx.ObservedPubKey, txOutItem) {

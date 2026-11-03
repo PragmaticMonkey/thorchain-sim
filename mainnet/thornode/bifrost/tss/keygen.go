@@ -15,7 +15,6 @@ import (
 
 	"gitlab.com/thorchain/thornode/v3/bifrost/thorclient"
 	"gitlab.com/thorchain/thornode/v3/common"
-	"gitlab.com/thorchain/thornode/v3/common/cosmos"
 	"gitlab.com/thorchain/thornode/v3/constants"
 	"gitlab.com/thorchain/thornode/v3/x/thorchain/types"
 )
@@ -25,7 +24,7 @@ type KeyGen struct {
 	keys           *thorclient.Keys
 	logger         zerolog.Logger
 	client         *http.Client
-	server         *tss.TssServer
+	server         tss.Server
 	bridge         thorclient.ThorchainBridge
 	currentVersion semver.Version
 	lastCheck      time.Time
@@ -77,16 +76,14 @@ func (kg *KeyGen) GenerateNewKey(keygenBlockHeight int64, pKeys common.PubKeys) 
 			for _, b := range blame {
 				blames := make([]string, len(b.BlameNodes))
 				for i := range b.BlameNodes {
-					var pk common.PubKey
-					pk, err = common.NewPubKey(b.BlameNodes[i].Pubkey)
-					if err != nil {
-						kg.logger.Error().Err(err).Int64("height", keygenBlockHeight).Str("pubkey", b.BlameNodes[i].Pubkey).Msg("tss keygen results error")
+					blamedPK, pubKeyErr := common.NewPubKey(b.BlameNodes[i].Pubkey)
+					if pubKeyErr != nil {
+						kg.logger.Error().Err(pubKeyErr).Int64("height", keygenBlockHeight).Str("pubkey", b.BlameNodes[i].Pubkey).Msg("tss keygen results error")
 						continue
 					}
-					var acc cosmos.AccAddress
-					acc, err = pk.GetThorAddress()
-					if err != nil {
-						kg.logger.Error().Err(err).Int64("height", keygenBlockHeight).Str("pubkey", pk.String()).Msg("tss keygen results error")
+					acc, addressErr := blamedPK.GetThorAddress()
+					if addressErr != nil {
+						kg.logger.Error().Err(addressErr).Int64("height", keygenBlockHeight).Str("pubkey", blamedPK.String()).Msg("tss keygen results error")
 						continue
 					}
 					blames[i] = acc.String()

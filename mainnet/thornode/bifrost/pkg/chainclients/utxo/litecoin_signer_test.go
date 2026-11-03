@@ -416,3 +416,28 @@ func (s *LitecoinSignerSuite) TestToAddressCanNotRoundTripShouldBlock(c *C) {
 	c.Assert(err, IsNil)
 	c.Assert(buf, IsNil)
 }
+
+func (s *LitecoinSignerSuite) TestSignTxDestinationNetwork(c *C) {
+	params := s.client.getChainCfgLTC()
+	pkh, err := ltcutil.NewAddressPubKeyHash(make([]byte, 20), params)
+	c.Assert(err, IsNil)
+	sh, err := ltcutil.NewAddressScriptHashFromHash(make([]byte, 20), params)
+	c.Assert(err, IsNil)
+	wpkh, err := ltcutil.NewAddressWitnessPubKeyHash(make([]byte, 20), params)
+	c.Assert(err, IsNil)
+	wsh, err := ltcutil.NewAddressWitnessScriptHash(make([]byte, 32), params)
+	c.Assert(err, IsNil)
+	tr, err := ltctxscript.NewAddressTaproot(make([]byte, 32), params)
+	c.Assert(err, IsNil)
+	foreign, err := ltcutil.NewAddressWitnessPubKeyHash(make([]byte, 20), &ltcchaincfg.SimNetParams)
+	c.Assert(err, IsNil)
+	checkSignerDestinations(c, s.client, []signerDestinationCase{
+		{"foreign P2WPKH", foreign.String(), false},
+		{"P2PKH", pkh.String(), true},
+		{"P2SH", sh.String(), true},
+		{"P2WPKH", wpkh.String(), true},
+		{"P2WSH", wsh.String(), true},
+		{"P2TR", tr.String(), true},
+		{"uppercase P2WPKH", strings.ToUpper(wpkh.String()), true},
+	})
+}

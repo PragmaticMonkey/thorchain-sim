@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
+	"google.golang.org/grpc"
 
 	"gitlab.com/thorchain/thornode/v3/bifrost/metrics"
 	"gitlab.com/thorchain/thornode/v3/bifrost/p2p/conversion"
@@ -78,17 +79,17 @@ func TestObservedXMRPayloadLookupMatchesAllLiveKeys(t *testing.T) {
 	assert.Contains(t, attesters, string(first.PubKey().Bytes()))
 	assert.Contains(t, attesters, string(second.PubKey().Bytes()))
 
-	normalKey := observedTxKey(obsTx, false, false)
-	futureKey := observedTxKey(obsTx, false, true)
+	normalKey := mustObservedTxKey(t, obsTx, false, false)
+	futureKey := mustObservedTxKey(t, obsTx, false, true)
 	ag.markXMRSpentRefsAppliedByPayload(obsTx, payloadHash)
 	assert.True(t, observedXMRPayloadApplied(t, ag, normalKey))
 	assert.True(t, observedXMRPayloadApplied(t, ag, futureKey))
 }
 
-// TestObservedXMRPayloadLookupRejectsSameKeyDifferentPayload verifies that a
-// lossy txKey match cannot contribute signatures or mark a state unless the
-// complete signed payload also matches the certificate.
-func TestObservedXMRPayloadLookupRejectsSameKeyDifferentPayload(t *testing.T) {
+// TestObservedXMRPayloadLookupDifferentPayloadGetsDistinctKey verifies that an
+// observation differing in any signed field gets its own txKey, so it can
+// neither contribute signatures to nor mark the original observation's state.
+func TestObservedXMRPayloadLookupDifferentPayloadGetsDistinctKey(t *testing.T) {
 	ag, _, _, _, _, _ := setupTestGossip(t)
 	obsTx, _ := observerTestXMRPlan(t)
 	ag.handleObservedTxAttestation(context.Background(), observerTestSignedHistoricalXMRCertificate(t, obsTx, secp256k1.GenPrivKey()))
@@ -96,13 +97,13 @@ func TestObservedXMRPayloadLookupRejectsSameKeyDifferentPayload(t *testing.T) {
 	oldPayload, err := obsTx.GetSignablePayloadWithInbound(false)
 	require.NoError(t, err)
 	oldPayloadHash := sha256.Sum256(oldPayload)
-	k := observedTxKey(obsTx, false, false)
+	k := mustObservedTxKey(t, obsTx, false, false)
 
-	// Memo is signed but omitted from txKey, so the key lookup alone is not
-	// sufficient to bind the certificate to the live observation state.
+	// Memo is signed and therefore selects a distinct live-state key. The exact
+	// payload check remains defense in depth for certificate-to-state binding.
 	replacement := obsTx
 	replacement.Tx.Memo += ":replacement"
-	require.Equal(t, k, observedTxKey(replacement, false, false))
+	require.NotEqual(t, k, mustObservedTxKey(t, replacement, false, false))
 	replacementPayload, err := replacement.GetSignablePayloadWithInbound(false)
 	require.NoError(t, err)
 	replacementPayloadHash := sha256.Sum256(replacementPayload)
@@ -133,7 +134,7 @@ func TestObservedXMRPayloadLookupDoesNotScanUnrelatedStates(t *testing.T) {
 	ag.handleObservedTxAttestation(context.Background(), observerTestSignedHistoricalXMRCertificate(t, decoy, secp256k1.GenPrivKey()))
 
 	ag.mu.Lock()
-	decoyState := ag.observedTxs[observedTxKey(decoy, false, false)]
+	decoyState := ag.observedTxs[mustObservedTxKey(t, decoy, false, false)]
 	require.NotNil(t, decoyState)
 	decoyState.mu.Lock()
 	ag.mu.Unlock()
@@ -858,8 +859,8 @@ func TestCommittedXMRSpentRefsLatchExactPayload(t *testing.T) {
 	}
 
 	signer := secp256k1.GenPrivKey()
-	exactState := addPendingObservedXMRSpentRefsTestState(ag, exact, signer, time.Now().Add(-2*time.Minute))
-	differingState := addPendingObservedXMRSpentRefsTestState(ag, differing, signer, time.Now().Add(-time.Minute))
+	exactState := addPendingObservedXMRSpentRefsTestState(t, ag, exact, signer, time.Now().Add(-2*time.Minute))
+	differingState := addPendingObservedXMRSpentRefsTestState(t, ag, differing, signer, time.Now().Add(-time.Minute))
 	exactPayload, err := exact.GetSignablePayloadWithInbound(false)
 	require.NoError(t, err)
 	exactPayloadHash := sha256.Sum256(exactPayload)
@@ -897,13 +898,9 @@ func TestCommittedXMRSpentRefsLatchExactPayload(t *testing.T) {
 		state, ok := observerTestConflictState(ag, exact)
 		return ok && state == xmrSpentRefsImportConfirmed
 	}, time.Second, 10*time.Millisecond)
-	// The committed callback marks the historical bucket after the live state
-	// and conflict entry, so wait for that final write rather than racing it.
-	require.Eventually(t, func() bool {
-		ag.mu.Lock()
-		defer ag.mu.Unlock()
-		return ag.historicalXMRSpentRefCertificates[exactPayloadHash].applied
-	}, time.Second, 10*time.Millisecond)
+	ag.mu.Lock()
+	assert.True(t, ag.historicalXMRSpentRefCertificates[exactPayloadHash].applied)
+	ag.mu.Unlock()
 
 	var vaultCalls atomic.Int32
 	bridge.getVaultFunc = func(string) (thortypes.Vault, error) {
@@ -928,6 +925,7 @@ func TestObservedXMRSpentRefsReconcileBacksOff(t *testing.T) {
 		observerTestPubKey(t, second),
 		observerTestPubKey(t, third),
 	}
+	ag.setActiveValidators(common.PubKeys{observerTestPubKey(t, first)})
 	loadVault := observerTestVaultFunc(obsTx.ObservedPubKey, members...)
 	vaultCalls := 0
 	bridge.getVaultFunc = func(pubKey string) (thortypes.Vault, error) {
@@ -949,7 +947,7 @@ func TestObservedXMRSpentRefsReconcileBacksOff(t *testing.T) {
 
 	ag.reconcilePendingObservedXMRSpentRefs(context.Background())
 	require.Equal(t, 2, vaultCalls)
-	k := observedTxKey(obsTx, false, false)
+	k := mustObservedTxKey(t, obsTx, false, false)
 	ag.mu.Lock()
 	state := ag.observedTxs[k]
 	require.NotNil(t, state)
@@ -991,6 +989,7 @@ func TestObservedXMRSpentRefsReconcileCapsPostFilterWork(t *testing.T) {
 	ag.SetObserverApplySpentOutputRefs(func(spentOutputRefsImport, func(bool)) {})
 	base, _ := observerTestXMRPlan(t)
 	signer := secp256k1.GenPrivKey()
+	ag.setActiveValidators(common.PubKeys{observerTestPubKey(t, signer)})
 	members := common.PubKeys{
 		observerTestPubKey(t, signer),
 		observerTestPubKey(t, secp256k1.GenPrivKey()),
@@ -1012,7 +1011,7 @@ func TestObservedXMRSpentRefsReconcileCapsPostFilterWork(t *testing.T) {
 	now := time.Now()
 	for i, importState := range []xmrSpentRefsImportState{xmrSpentRefsImportPending, xmrSpentRefsImportConfirmed} {
 		obsTx := makeObservation(fmt.Sprintf("blocked-%d", i))
-		addPendingObservedXMRSpentRefsTestState(ag, obsTx, signer, now.Add(-3*time.Hour+time.Duration(i)*time.Second))
+		addPendingObservedXMRSpentRefsTestState(t, ag, obsTx, signer, now.Add(-3*time.Hour+time.Duration(i)*time.Second))
 		ag.mu.Lock()
 		ag.authorizedXMRSpentRefs[xmrSpentRefsConflictKeyFor(obsTx)] = &xmrSpentRefsConflictEntry{
 			identity: xmrSpentRefsIdentity(obsTx.SpentOutputRefs),
@@ -1022,7 +1021,7 @@ func TestObservedXMRSpentRefsReconcileCapsPostFilterWork(t *testing.T) {
 	}
 
 	notDue := makeObservation("not-due")
-	notDueState := addPendingObservedXMRSpentRefsTestState(ag, notDue, signer, now.Add(-2*time.Hour))
+	notDueState := addPendingObservedXMRSpentRefsTestState(t, ag, notDue, signer, now.Add(-2*time.Hour))
 	notDueState.mu.Lock()
 	notDueState.spentRefsNextRetryAt = now.Add(time.Hour)
 	notDueState.mu.Unlock()
@@ -1031,6 +1030,7 @@ func TestObservedXMRSpentRefsReconcileCapsPostFilterWork(t *testing.T) {
 	for i := 0; i < maxPendingObservedXMRSpentRefsPerReconcile+1; i++ {
 		obsTx := makeObservation(fmt.Sprintf("eligible-%02d", i))
 		eligible = append(eligible, addPendingObservedXMRSpentRefsTestState(
+			t,
 			ag,
 			obsTx,
 			signer,
@@ -1059,6 +1059,7 @@ func TestObservedXMRSpentRefsReconcileSingleFlight(t *testing.T) {
 	ag.SetObserverApplySpentOutputRefs(func(spentOutputRefsImport, func(bool)) {})
 	base, _ := observerTestXMRPlan(t)
 	signer := secp256k1.GenPrivKey()
+	ag.setActiveValidators(common.PubKeys{observerTestPubKey(t, signer)})
 	members := common.PubKeys{
 		observerTestPubKey(t, signer),
 		observerTestPubKey(t, secp256k1.GenPrivKey()),
@@ -1069,7 +1070,7 @@ func TestObservedXMRSpentRefsReconcileSingleFlight(t *testing.T) {
 		seed := fmt.Sprintf("single-flight-%02d", i)
 		obsTx.Tx.ID = common.TxID(observerTestHash(seed + "-spend"))
 		obsTx.SpentOutputRefs = []common.OutputRef{observerTestOutputRef(seed, obsTx.Tx.ID.String())}
-		addPendingObservedXMRSpentRefsTestState(ag, obsTx, signer, time.Now().Add(time.Duration(i)*time.Second))
+		addPendingObservedXMRSpentRefsTestState(t, ag, obsTx, signer, time.Now().Add(time.Duration(i)*time.Second))
 	}
 
 	loadVault := observerTestVaultFunc(base.ObservedPubKey, members...)
@@ -1534,6 +1535,7 @@ func wireHistoricalXMRCertificateProducer(t *testing.T, ag *AttestationGossip, b
 }
 
 func addPendingObservedXMRSpentRefsTestState(
+	t *testing.T,
 	ag *AttestationGossip,
 	obsTx common.ObservedTx,
 	signer *secp256k1.PrivKey,
@@ -1548,7 +1550,7 @@ func addPendingObservedXMRSpentRefsTestState(
 		},
 	})
 	ag.mu.Lock()
-	ag.observedTxs[observedTxKey(obsTx, false, false)] = state
+	ag.observedTxs[mustObservedTxKey(t, obsTx, false, false)] = state
 	ag.mu.Unlock()
 	return state
 }
@@ -1839,4 +1841,47 @@ func TestHistoricalXMRCertificateReceiverNeverOwnsProducerDelivery(t *testing.T)
 	require.Eventually(t, func() bool { return len(sendSem) == 0 }, time.Second, time.Millisecond)
 	require.Zero(t, sends.Load(), "only the durable producer may retransmit")
 	require.NotEmpty(t, ag.historicalXMRSpentRefCertificates, "receiver proof and local retries are retained")
+}
+
+// Target-only deferral keeps both source certificate import and the existing
+// economic source delivery, including instant and mined nonfinal observations.
+func TestS22aTargetDeferralPreservesSourceCertificates(t *testing.T) {
+	for _, instant := range []bool{false, true} {
+		t.Run(fmt.Sprintf("instant=%t", instant), func(t *testing.T) {
+			ag, _, _, client, bridge, _ := setupTestGossip(t)
+			tx, planned := observerTestXMRPlan(t)
+			tx.BlockHeight, tx.FinaliseHeight = 100, 110
+			if instant {
+				tx.FinaliseHeight = tx.BlockHeight
+			}
+			first, second, third := secp256k1.GenPrivKey(), secp256k1.GenPrivKey(), secp256k1.GenPrivKey()
+			members := common.PubKeys{observerTestPubKey(t, first), observerTestPubKey(t, second), observerTestPubKey(t, third)}
+			ag.setActiveValidators(members)
+			bridge.getVaultFunc = observerTestVaultFunc(tx.ObservedPubKey, members...)
+			bridge.getKeysignFunc = observerTestKeysignFunc(planned)
+			var delivered atomic.Int64
+			client.sendQuorumTxFunc = func(_ context.Context, sent *common.QuorumTx, _ ...grpc.CallOption) (*ebifrost.SendQuorumTxResult, error) {
+				require.False(t, sent.Inbound)
+				delivered.Add(int64(len(sent.Attestations)))
+				return &ebifrost.SendQuorumTxResult{}, nil
+			}
+			imported := make(chan spentOutputRefsImport, 1)
+			ag.SetObserverApplySpentOutputRefs(func(request spentOutputRefsImport, outcome func(bool)) {
+				imported <- request
+				outcome(true)
+			})
+			for _, signer := range []*secp256k1.PrivKey{first, second, third} {
+				ag.handleActiveObservedTxAttestation(context.Background(), observerTestSignedHistoricalXMRCertificate(t, tx, signer))
+			}
+			select {
+			case request := <-imported:
+				require.Equal(t, tx.SpentOutputRefs, request.Tx.SpentOutputRefs)
+				require.Equal(t, instant, request.Tx.IsFinal())
+				require.False(t, request.ChainCommitted, "certificate authority is independent of economic delivery")
+			case <-time.After(time.Second):
+				t.Fatal("source-vault certificate did not import spent references")
+			}
+			require.EqualValues(t, len(members), delivered.Load(), "every source attestation is delivered as on develop")
+		})
+	}
 }

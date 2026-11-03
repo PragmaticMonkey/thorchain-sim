@@ -1,10 +1,12 @@
 package types
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"gitlab.com/thorchain/thornode/v3/common"
 	"gitlab.com/thorchain/thornode/v3/common/cosmos"
@@ -55,7 +57,10 @@ type TxIn struct {
 }
 
 type TxInItem struct {
-	BlockHeight           int64               `json:"block_height"`
+	BlockHeight int64 `json:"block_height"`
+	// BlockHash anchors this local observation to its original mined block.
+	// It is persisted with the deck item and never enters the signed wire payload.
+	BlockHash             string              `json:"block_hash,omitempty"`
 	Tx                    string              `json:"tx"`
 	Memo                  string              `json:"memo"`
 	Sender                string              `json:"sender"`
@@ -120,7 +125,7 @@ const (
 )
 
 func (t *TxInItem) Equals(other *TxInItem) bool {
-	if t.BlockHeight != other.BlockHeight {
+	if t.BlockHeight != other.BlockHeight || !strings.EqualFold(t.BlockHash, other.BlockHash) {
 		return false
 	}
 	if t.Tx != other.Tx {
@@ -196,6 +201,7 @@ func (t *TxInItem) Copy() *TxInItem {
 	}
 	return &TxInItem{
 		BlockHeight:           t.BlockHeight,
+		BlockHash:             t.BlockHash,
 		Tx:                    t.Tx,
 		Memo:                  t.Memo,
 		Sender:                t.Sender,
@@ -294,4 +300,44 @@ func copySolNonce(u *common.SolNonceUpdate) *common.SolNonceUpdate {
 	}
 	cp := *u
 	return &cp
+}
+
+// ObservationOccurrence is local scanner provenance, not signed consensus data.
+type ObservationOccurrence struct {
+	Chain                common.Chain
+	TxID                 common.TxID
+	Height               int64
+	BlockHash            string
+	ConfirmationRequired int64
+}
+
+// ObservationValidation binds canonical evidence to a chain-view generation.
+type ObservationValidation struct {
+	EvidenceID   [32]byte
+	CheckedAt    time.Time
+	TipCheckedAt time.Time
+	ExpiresAt    time.Time
+	TipHeight    int64
+	Occurrence   ObservationOccurrence
+	TipHash      string
+	Generation   uint64
+}
+
+// ObservationValidator is implemented by clients covered by orphan fencing.
+// Validation must use fresh daemon evidence and must not synchronously deliver
+// invalidation callbacks: gossip may hold its state lock while calling it.
+type ObservationValidator interface {
+	ValidateObservation(context.Context, ObservationOccurrence) (ObservationValidation, error)
+	ObservationGeneration() uint64
+	InvalidateObservationView()
+	// ReobserveOccurrence is called outside observer/gossip locks, after durable
+	// local cleanup, to request canonical extraction with fresh confirmations.
+	ReobserveOccurrence(ObservationOccurrence) error
+}
+
+// ObservationReadiness describes one stable canonical batch view. Per-block
+// uncertainty holds only its items; none of these results authorizes signing.
+type ObservationReadiness struct {
+	Orphaned  []ObservationOccurrence
+	Uncertain []ObservationOccurrence
 }

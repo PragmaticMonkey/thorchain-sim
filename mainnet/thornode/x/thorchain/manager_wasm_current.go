@@ -48,6 +48,10 @@ func (m WasmMgr) StoreCode(
 	creator sdk.AccAddress,
 	wasmCode []byte,
 ) (codeID uint64, checksum []byte, err error) {
+	if err = m.checkDeployEnabled(ctx); err != nil {
+		return 0, nil, err
+	}
+
 	if err = m.checkGlobalHalt(ctx); err != nil {
 		return 0, nil, err
 	}
@@ -82,6 +86,10 @@ func (m WasmMgr) InstantiateContract(
 	label string,
 	deposit sdk.Coins,
 ) (sdk.AccAddress, []byte, error) {
+	if err := m.checkDeployEnabled(ctx); err != nil {
+		return nil, nil, err
+	}
+
 	if err := m.checkGlobalHalt(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -118,6 +126,10 @@ func (m WasmMgr) InstantiateContract2(
 	salt []byte,
 	fixMsg bool,
 ) (sdk.AccAddress, []byte, error) {
+	if err := m.checkDeployEnabled(ctx); err != nil {
+		return nil, nil, err
+	}
+
 	if err := m.checkGlobalHalt(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -305,6 +317,16 @@ func (m WasmMgr) ClearAdmin(
 	}
 
 	return nil, m.permissionedKeeper().ClearContractAdmin(ctx, contractAddress, sender)
+}
+
+// checkDeployEnabled gates storing and instantiating contracts behind the
+// WasmDeployEnabled constant (mimir-overridable). It runs before every other check
+// so neither WasmPermissionless nor contract-initiated instantiation bypasses it.
+func (m WasmMgr) checkDeployEnabled(ctx cosmos.Context) error {
+	if m.keeper.GetConfigInt64(ctx, constants.WasmDeployEnabled) <= 0 {
+		return errorsmod.Wrap(errors.ErrUnauthorized, "wasm deploy disabled")
+	}
+	return nil
 }
 
 func (m WasmMgr) checkGlobalHalt(ctx cosmos.Context) error {

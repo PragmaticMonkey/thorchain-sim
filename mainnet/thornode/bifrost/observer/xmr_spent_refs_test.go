@@ -554,20 +554,19 @@ func TestSingleVaultMemberCannotScheduleSpentRefVariantFlood(t *testing.T) {
 	require.Empty(t, ag.applySpentRefsSem)
 }
 
-// TestSpentRefCertificateUsesTheExactlySignedStatePayload protects against a
-// subtle txKey collision: memo is signed but is not part of Tx.Hash. A peer may
-// wrap a signature over the existing state item in an envelope with a changed
-// memo; sidecar authorization must use the signed state item, never the latest
-// envelope fields.
+// TestSpentRefCertificateUsesTheExactlySignedStatePayload verifies that a
+// changed signed envelope cannot borrow signatures from the original payload.
+// Sidecar authorization must use the state item verified by the collected
+// attestations, never unverified envelope fields.
 func TestSpentRefCertificateUsesTheExactlySignedStatePayload(t *testing.T) {
 	ag, _, _, _, bridge, _ := setupTestGossip(t)
 	signed, planned := observerTestXMRPlan(t)
 	mutatedEnvelope := signed
 	mutatedEnvelope.Tx.Memo = "MIGRATE:999"
-	require.Equal(t,
-		observedTxKey(signed, false, false),
-		observedTxKey(mutatedEnvelope, false, false),
-		"fixture must exercise one attestation-state bucket",
+	require.NotEqual(t,
+		mustObservedTxKey(t, signed, false, false),
+		mustObservedTxKey(t, mutatedEnvelope, false, false),
+		"signed memo changes must select a distinct attestation-state bucket",
 	)
 
 	first := secp256k1.GenPrivKey()
@@ -608,11 +607,23 @@ func TestSpentRefCertificateUsesTheExactlySignedStatePayload(t *testing.T) {
 	})
 	assertNoSpentRefImportDuring(t, applied, 100*time.Millisecond)
 
-	// This envelope carries a different memo, but its valid signature is over
-	// the original state item. It may complete that original certificate; it
-	// must never authorize the mutated envelope.
+	// This envelope carries a different memo, but its signature is over the
+	// original payload. The complete-payload key routes it to a distinct bucket,
+	// where verification fails without affecting the original state.
 	ag.handleObservedTxAttestation(context.Background(), common.AttestTx{
 		ObsTx:   mutatedEnvelope,
+		Inbound: false,
+		Attestation: &common.Attestation{
+			PubKey:    second.PubKey().Bytes(),
+			Signature: secondSig,
+		},
+	})
+	assertNoSpentRefImportDuring(t, applied, 100*time.Millisecond)
+
+	// Honest evidence for the original payload remains admissible and completes
+	// its source-vault certificate.
+	ag.handleObservedTxAttestation(context.Background(), common.AttestTx{
+		ObsTx:   signed,
 		Inbound: false,
 		Attestation: &common.Attestation{
 			PubKey:    second.PubKey().Bytes(),
@@ -877,7 +888,7 @@ func assertNoSpentRefImportDuring(t *testing.T, applied <-chan common.ObservedTx
 func assertObserverStateAttestationCount(t *testing.T, ag *AttestationGossip, obsTx common.ObservedTx, expected int) {
 	t.Helper()
 
-	k := observedTxKey(obsTx, false, false)
+	k := mustObservedTxKey(t, obsTx, false, false)
 	ag.mu.Lock()
 	state, exists := ag.observedTxs[k]
 	ag.mu.Unlock()
@@ -894,7 +905,7 @@ func assertObserverStateAttestationCount(t *testing.T, ag *AttestationGossip, ob
 func observerTestSpentRefsApplied(t *testing.T, ag *AttestationGossip, obsTx common.ObservedTx) bool {
 	t.Helper()
 
-	k := observedTxKey(obsTx, false, false)
+	k := mustObservedTxKey(t, obsTx, false, false)
 	ag.mu.Lock()
 	state, exists := ag.observedTxs[k]
 	if exists {

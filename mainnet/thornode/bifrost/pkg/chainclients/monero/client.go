@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -165,7 +166,29 @@ type consolidationVaultState struct {
 }
 
 // Client implements the chain client interface for Monero.
+type observationCacheKey struct {
+	height       int64
+	expectedHash string
+	tipHash      string
+	generation   uint64
+	backend      [32]byte
+}
+
+type observationCacheEntry struct {
+	hash      string
+	checkedAt time.Time
+}
+
 type Client struct {
+	readinessCursor       int64
+	operationWG           sync.WaitGroup
+	stopOnce              sync.Once
+	stopping              bool
+	observationCheckOnce  sync.Once
+	observationCheckToken chan struct{}
+	observationCacheMu    sync.Mutex
+	observationCache      map[observationCacheKey]observationCacheEntry
+
 	logger zerolog.Logger
 	cfg    config.BifrostChainConfiguration
 	chain  common.Chain
@@ -221,7 +244,10 @@ type Client struct {
 // Keep the production Monero client and the signer durability contract from
 // drifting independently. A missing final-outcome hook must be a build error,
 // not a runtime assertion miss which lets the signer discard the outbound.
-var _ types.SpentOutputRefsApplier = (*Client)(nil)
+var (
+	_ types.SpentOutputRefsApplier     = (*Client)(nil)
+	_ types.PermanentErrataQuarantiner = (*Client)(nil)
+)
 
 // validateMoneroDaemonNetwork binds THORChain mainnet builds to Monero mainnet.
 // Other deployments may choose a different daemon network; the sidecar
@@ -331,6 +357,7 @@ func NewClient(
 	}
 	scanner := NewScanner(logger, sc, bridge, cfg.ChainID, localNodePubKey, cfg.BlockScanner.MaxReorgRescanBlocks)
 	scanner.SetVaultBootstrap(vaultBootstrap)
+	scanner.SetObservationRescanFloor(cfg.BlockScanner.FloorBlockHeight)
 
 	c := &Client{
 		logger:                    logger,
@@ -427,6 +454,11 @@ func (c *Client) Start(
 
 // BlockPermanentErrataBroadcast fences the signed hash before receipt delivery.
 func (c *Client) BlockPermanentErrataBroadcast(errata common.ErrataTx) error {
+	if !c.beginStorageOperation() {
+		return errors.New("XMR client is stopping")
+	}
+	defer c.operationWG.Done()
+
 	if !errata.Chain.Equals(common.XMRChain) || errata.Id.IsEmpty() {
 		return errors.New("invalid XMR permanent errata broadcast block request")
 	}
@@ -439,6 +471,10 @@ func (c *Client) BlockPermanentErrataBroadcast(errata common.ErrataTx) error {
 // permanent TxID filter is fsynced. Both writes are idempotent, so Observer can
 // safely retry unfinished quarantine after a partial failure or restart.
 func (c *Client) QuarantinePermanentErrata(errata common.ErrataTx, orphanHeight int64) error {
+	if !c.beginStorageOperation() {
+		return errors.New("XMR client is stopping")
+	}
+	defer c.operationWG.Done()
 	if !errata.Chain.Equals(common.XMRChain) || errata.Id.IsEmpty() {
 		return errors.New("invalid XMR permanent errata quarantine request")
 	}
@@ -854,6 +890,10 @@ func (c *Client) ApplyCommittedSpentOutputRefs(
 	vaultPubKey common.PubKey,
 	txID common.TxID,
 ) (common.ObservedTx, bool) {
+	if !c.beginStorageOperation() {
+		return common.ObservedTx{}, false
+	}
+	defer c.operationWG.Done()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1118,12 +1158,43 @@ func (c *Client) getSpentOutputCatchupVaultKeys() (common.PubKeys, error) {
 	return vaultKeys, nil
 }
 
-func (c *Client) Stop() {
-	c.blockScanner.Stop()
+func (c *Client) beginStorageOperation() bool {
 	c.lifecycleMu.Lock()
-	close(c.stopchan)
-	c.lifecycleMu.Unlock()
-	c.wg.Wait()
+	defer c.lifecycleMu.Unlock()
+	if c.stopping {
+		return false
+	}
+	select {
+	case <-c.stopchan:
+		return false
+	default:
+	}
+	c.operationWG.Add(1)
+	return true
+}
+
+func (c *Client) Stop() {
+	c.stopOnce.Do(func() {
+		c.lifecycleMu.Lock()
+		c.stopping = true
+		if c.stopchan != nil {
+			close(c.stopchan)
+		}
+		c.lifecycleMu.Unlock()
+		if c.blockScanner != nil {
+			c.blockScanner.Stop()
+		}
+		if c.wg != nil {
+			c.wg.Wait()
+		}
+		// Signer calls are external to the chain worker group and share this DB.
+		c.operationWG.Wait()
+		if c.storage != nil {
+			if err := c.storage.Close(); err != nil {
+				c.logger.Error().Err(err).Msg("close XMR scanner storage")
+			}
+		}
+	})
 }
 
 func (c *Client) IsBlockScannerHealthy() bool {
@@ -1819,6 +1890,10 @@ func (c *Client) CanSkipUnsupportedXMRDestination(tx stypes.TxOutItem) (bool, er
 }
 
 func (c *Client) SignTx(tx stypes.TxOutItem, height int64) ([]byte, []byte, *stypes.TxInItem, error) {
+	if !c.beginStorageOperation() {
+		return nil, nil, nil, errors.New("XMR client is stopping")
+	}
+	defer c.operationWG.Done()
 	if !tx.Chain.Equals(c.chain) {
 		return nil, nil, nil, fmt.Errorf("cannot sign non-xmr tx on monero client: %s", tx.Chain)
 	}
@@ -1831,6 +1906,10 @@ func (c *Client) SignTx(tx stypes.TxOutItem, height int64) ([]byte, []byte, *sty
 }
 
 func (c *Client) BroadcastTx(tx stypes.TxOutItem, txBytes []byte) (string, error) {
+	if !c.beginStorageOperation() {
+		return "", errors.New("XMR client is stopping")
+	}
+	defer c.operationWG.Done()
 	var payload signedTxPayload
 	if err := json.Unmarshal(txBytes, &payload); err != nil {
 		return "", fmt.Errorf("fail to decode monero signed tx payload: %w", err)
@@ -2864,6 +2943,13 @@ func (c *Client) applySpentOutputRefs(
 	request types.SpentOutputRefsImport,
 	onOutcome func(applied bool),
 ) bool {
+	if !c.beginStorageOperation() {
+		if onOutcome != nil {
+			onOutcome(false)
+		}
+		return false
+	}
+	defer c.operationWG.Done()
 	tx := request.Tx
 	applied, retry := c.applySpentOutputRefsOnce(request)
 	if !retry {
@@ -3059,7 +3145,7 @@ func (c *Client) applySpentOutputRefsOnceContext(ctx context.Context, request ty
 				return false, true
 			}
 		}
-		queued, replayErr := c.scanner.EnqueueAuthenticatedInternalInboundReplay(tx)
+		queued, replayErr := c.scanner.EnqueueAuthenticatedInternalInboundReplay(tx, !request.ChainCommitted)
 		if replayErr != nil {
 			c.logger.Error().Err(replayErr).Str("tx_hash", txHash).
 				Msg("failed to queue authenticated xmr migration replay")
@@ -3709,7 +3795,7 @@ func (c *Client) Keygen(req types.CustomKeygenRequest) (types.CustomKeygenResult
 		if len(frostResp.Blame.BlameNodes) > 0 || strings.TrimSpace(frostResp.Blame.FailReason) != "" {
 			blame = append(blame, frostBlameToThorchainBlame(frostResp.Blame))
 		}
-		return types.CustomKeygenResult{Blame: blame}, fmt.Errorf("FROST keygen failed: %s", strings.TrimSpace(frostResp.Blame.FailReason))
+		return types.CustomKeygenResult{Blame: blame, AbsentMembers: frostResp.AbsentMembers}, fmt.Errorf("FROST keygen failed: %s", strings.TrimSpace(frostResp.Blame.FailReason))
 	}
 
 	frostAddress := strings.TrimSpace(frostResp.Address)
@@ -3946,6 +4032,10 @@ func (c *Client) OnObservedTxIn(txIn stypes.TxInItem, blockHeight int64) {
 // local duplicate-payment guard is synced to disk. A committed-unfinalized
 // observation suspends broadcasting reversibly; finality terminalizes it.
 func (c *Client) OnObservedTxInDurable(txIn stypes.TxInItem, _ int64) error {
+	if !c.beginStorageOperation() {
+		return errors.New("XMR client is stopping")
+	}
+	defer c.operationWG.Done()
 	finalized := !txIn.CommittedUnFinalised
 	ownerVault := txIn.ObservedVaultPubKey.String()
 	if !isAuthenticatedXMRVaultOrigin(&txIn) {
@@ -4033,13 +4123,27 @@ func (c *Client) OnObservedTxInDurable(txIn stypes.TxInItem, _ int64) error {
 }
 
 func (c *Client) GetConfirmationCount(txIn stypes.TxIn) int64 {
+	count, _ := c.getConfirmationCount(txIn, false)
+	return count
+}
+
+// Observer uses this strict form before creating its durable deck/finalise key.
+// Temporary policy failures are retried rather than stored as a lower default.
+func (c *Client) GetConfirmationCountWithError(txIn stypes.TxIn) (int64, error) {
+	return c.getConfirmationCount(txIn, true)
+}
+
+func (c *Client) getConfirmationCount(txIn stypes.TxIn, strict bool) (int64, error) {
 	if len(txIn.TxArray) == 0 || txIn.MemPool {
-		return 0
+		return 0, nil
 	}
 
 	addresses, err := c.getAsgardAddress()
 	if err != nil {
 		c.logger.Err(err).Msg("fail to get asgard addresses")
+		if strict {
+			return 0, fmt.Errorf("fail to get asgard addresses: %w", err)
+		}
 		c.asgardMu.RLock()
 		addresses = append(addresses, c.asgardAddresses...)
 		c.asgardMu.RUnlock()
@@ -4054,10 +4158,16 @@ func (c *Client) GetConfirmationCount(txIn stypes.TxIn) int64 {
 	confMul, err := utxo.GetConfMulBasisPoint(c.GetChain().String(), c.thorchainBridge)
 	if err != nil {
 		c.logger.Debug().Err(err).Msg("fail to get xmr conf multiplier mimir value")
+		if strict {
+			return 0, fmt.Errorf("fail to get xmr conf multiplier mimir value: %w", err)
+		}
 	}
 	confValue := common.GetUncappedShare(confMul, cosmos.NewUint(constants.MaxBasisPts), cosmos.NewUint(coinbaseThorchain))
 	if confValue.IsZero() {
 		confValue = cosmos.NewUint(coinbaseThorchain)
+	}
+	if strict && !totalValue.Quo(confValue).BigInt().IsUint64() {
+		return 0, errors.New("XMR confirmation count exceeds uint64")
 	}
 	confirm := confirmationRequired(totalValue, confValue)
 
@@ -4065,6 +4175,9 @@ func (c *Client) GetConfirmationCount(txIn stypes.TxIn) int64 {
 	confirm, err = utxo.MaxConfAdjustment(confirm, c.GetChain().String(), c.thorchainBridge)
 	if err != nil {
 		c.logger.Debug().Err(err).Msg("fail to get xmr max conf adjustment")
+		if strict {
+			return 0, fmt.Errorf("fail to get xmr max conf adjustment: %w", err)
+		}
 	}
 
 	// Monero wallet outputs are not spendable until the network unlock period
@@ -4091,7 +4204,10 @@ func (c *Client) GetConfirmationCount(txIn stypes.TxIn) int64 {
 		Uint64("confirmations", confirm).
 		Msg("calculated xmr confirmation requirement")
 
-	return int64(confirm)
+	if confirm > math.MaxInt64 {
+		return 0, errors.New("XMR confirmation requirement overflows int64")
+	}
+	return int64(confirm), nil
 }
 
 func (c *Client) ConfirmationCountReady(txIn stypes.TxIn) bool {
@@ -4101,7 +4217,10 @@ func (c *Client) ConfirmationCountReady(txIn stypes.TxIn) bool {
 
 	blockHeight := txIn.TxArray[0].BlockHeight
 	confirm := txIn.ConfirmationRequired
-	return (c.scanner.CurrentHeight() - blockHeight) >= confirm
+	if c.blockScanner == nil {
+		return false
+	}
+	return (c.blockScanner.PreviousHeight() - blockHeight) >= confirm
 }
 
 func (c *Client) GetBlockScannerHeight() (int64, error) {
@@ -4607,4 +4726,343 @@ func (c *Client) getVaultByPubKey(vaultPubKey common.PubKey) (ttypes.Vault, erro
 		}
 	}
 	return ttypes.Vault{}, err
+}
+
+func (c *Client) ObservationGeneration() uint64 {
+	if c.scanner == nil {
+		return 0
+	}
+	return c.scanner.observationGeneration.Load()
+}
+
+func (c *Client) InvalidateObservationView() {
+	if c.scanner != nil {
+		c.scanner.invalidateObservationView()
+	}
+	c.observationCacheMu.Lock()
+	clear(c.observationCache)
+	c.observationCacheMu.Unlock()
+}
+
+func (c *Client) observationCacheLifetime() time.Duration {
+	lifetime := 2 * time.Second
+	interval := c.cfg.BlockScanner.BlockHeightDiscoverBackoff
+	if interval > 0 && interval < lifetime {
+		lifetime = interval
+	}
+	return lifetime
+}
+
+// ValidateObservation proves the ORIGINAL occurrence against the daemon, not
+// the height-keyed scanner journal, which may already contain a replacement.
+// Concurrent checks share the block lookup; tip reads remain fresh on each
+// independent delivery attempt and are counted separately in the tests.
+func (c *Client) ValidateObservation(ctx context.Context, occurrence stypes.ObservationOccurrence) (stypes.ObservationValidation, error) {
+	return c.validateObservation(ctx, occurrence, true)
+}
+
+// prepare evidence is deliberately unable to approve a final signature. Its
+// block association check must also run while the new occurrence is immature.
+func (c *Client) PrepareObservationReadiness(ctx context.Context, occurrences []stypes.ObservationOccurrence) ([]stypes.ObservationOccurrence, error) {
+	result, err := c.PrepareObservationReadinessDetailed(ctx, occurrences)
+	if err != nil {
+		return result.Orphaned, err
+	}
+	if len(result.Uncertain) > 0 {
+		return result.Orphaned, errors.New("XMR block readiness is uncertain")
+	}
+	if len(result.Orphaned) > 0 {
+		return result.Orphaned, stypes.ErrObservedTxOrphaned
+	}
+	return nil, nil
+}
+
+// One tip pair covers the batch. A failed block lookup does not discard fresh
+// evidence for unrelated blocks; instability of the tip rejects the whole view.
+
+func (c *Client) ObservationReadinessTimeout() time.Duration {
+	if budget := c.cfg.BlockScanner.ObservationReadinessTimeout; budget > 0 {
+		return budget
+	}
+	return 2 * time.Second
+}
+
+func (c *Client) PrepareObservationReadinessDetailed(ctx context.Context, occurrences []stypes.ObservationOccurrence) (stypes.ObservationReadiness, error) {
+	if len(occurrences) == 0 {
+		return stypes.ObservationReadiness{}, nil
+	}
+	if c.scanner == nil || c.sidecar == nil {
+		return stypes.ObservationReadiness{}, errors.New("XMR canonical evidence unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.ObservationReadinessTimeout())
+	defer cancel()
+	c.observationCheckOnce.Do(func() { c.observationCheckToken = make(chan struct{}, 1) })
+	generation := c.ObservationGeneration()
+	if generation == math.MaxUint64 {
+		return stypes.ObservationReadiness{}, errors.New("XMR observation generation exhausted")
+	}
+	reader := c.sidecar.CanonicalEvidence()
+	tipStarted := time.Now()
+	height, tipHash, err := reader.TipContext(ctx)
+	if err != nil {
+		return stypes.ObservationReadiness{}, err
+	}
+	tipElapsed := time.Since(tipStarted)
+	endReserve := max(25*time.Millisecond, tipElapsed+max(10*time.Millisecond, tipElapsed/4))
+	byHeight := make(map[int64][]stypes.ObservationOccurrence)
+	for _, o := range occurrences {
+		if !o.Chain.Equals(common.XMRChain) || o.Height <= 0 || o.ConfirmationRequired < 0 {
+			return stypes.ObservationReadiness{}, errors.New("invalid XMR readiness occurrence")
+		}
+		byHeight[o.Height] = append(byHeight[o.Height], o)
+	}
+	heights := make([]int64, 0, len(byHeight))
+	for h := range byHeight {
+		heights = append(heights, h)
+	}
+	slices.Sort(heights)
+	c.observationCacheMu.Lock()
+	cursor := c.readinessCursor
+	c.observationCacheMu.Unlock()
+	split := 0
+	for split < len(heights) && heights[split] <= cursor {
+		split++
+	}
+	heights = append(slices.Clone(heights[split:]), heights[:split]...)
+	type blockResult struct {
+		entry observationCacheEntry
+		err   error
+	}
+	blocks := make(map[int64]blockResult)
+	checks := 0
+	lookupReserve := max(25*time.Millisecond, tipElapsed)
+	for _, h := range heights {
+		if h > height {
+			continue
+		}
+		first := byHeight[h][0]
+		key := observationCacheKey{height: h, expectedHash: strings.ToLower(first.BlockHash), tipHash: tipHash, generation: generation, backend: reader.ID()}
+		c.observationCacheMu.Lock()
+		cached, found := c.observationCache[key]
+		c.observationCacheMu.Unlock()
+		if found && time.Since(cached.checkedAt) < c.observationCacheLifetime() {
+			blocks[h] = blockResult{entry: cached}
+			continue
+		}
+		if checks >= 32 {
+			continue
+		}
+		deadline, _ := ctx.Deadline()
+		blockDeadline := deadline.Add(-endReserve)
+		// Do not start a lookup when its measured cost would consume the
+		// ending-tip reserve. Cancellation itself can take additional time.
+		if time.Until(blockDeadline) <= lookupReserve {
+			continue
+		}
+		blockCtx, blockCancel := context.WithDeadline(ctx, blockDeadline)
+		// Yield after each lookup so a queued final-delivery proof can run.
+		// Tip reads need no token: publication still checks the pinned view
+		// and generation after the entire sweep.
+		select {
+		case c.observationCheckToken <- struct{}{}:
+		case <-blockCtx.Done():
+			blockCancel()
+			continue
+		}
+		// A delivery may have populated this block while the sweep waited.
+		c.observationCacheMu.Lock()
+		cached, found = c.observationCache[key]
+		c.observationCacheMu.Unlock()
+		if found && time.Since(cached.checkedAt) < c.observationCacheLifetime() {
+			blocks[h] = blockResult{entry: cached}
+		} else {
+			if time.Until(blockDeadline) <= lookupReserve {
+				<-c.observationCheckToken
+				blockCancel()
+				continue
+			}
+			lookupStarted := time.Now()
+			block, blockErr := reader.BlockAtTipContext(blockCtx, h, height)
+			lookupReserve = max(lookupReserve, 2*time.Since(lookupStarted))
+			checks++
+			c.observationCacheMu.Lock()
+			c.readinessCursor = h
+			c.observationCacheMu.Unlock()
+			result := blockResult{err: blockErr}
+			if blockErr == nil {
+				result.entry = observationCacheEntry{hash: block.Hash, checkedAt: time.Now()}
+			}
+			blocks[h] = result
+		}
+		<-c.observationCheckToken
+		blockCancel()
+	}
+	endHeight, endHash, err := reader.TipContext(ctx)
+	if err != nil {
+		return stypes.ObservationReadiness{}, err
+	}
+	if endHeight == height && endHash != tipHash {
+		c.InvalidateObservationView()
+	}
+	if endHeight != height || endHash != tipHash || generation != c.ObservationGeneration() || ctx.Err() != nil {
+		return stypes.ObservationReadiness{}, errors.New("XMR readiness tip or generation changed")
+	}
+	result := stypes.ObservationReadiness{}
+	entries := make(map[observationCacheKey]observationCacheEntry)
+	for _, o := range occurrences {
+		if strings.TrimSpace(o.BlockHash) == "" {
+			result.Orphaned = append(result.Orphaned, o)
+			continue
+		}
+		block, known := blocks[o.Height]
+		if !known || block.err != nil {
+			result.Uncertain = append(result.Uncertain, o)
+			continue
+		}
+		if !strings.EqualFold(block.entry.hash, o.BlockHash) {
+			result.Orphaned = append(result.Orphaned, o)
+			continue
+		}
+		key := observationCacheKey{height: o.Height, expectedHash: strings.ToLower(o.BlockHash), tipHash: tipHash, generation: generation, backend: reader.ID()}
+		entries[key] = block.entry
+	}
+	if len(result.Orphaned) > 0 {
+		c.InvalidateObservationView()
+		return result, nil
+	}
+	c.observationCacheMu.Lock()
+	defer c.observationCacheMu.Unlock()
+	if generation != c.ObservationGeneration() {
+		return stypes.ObservationReadiness{}, errors.New("XMR readiness generation changed before publication")
+	}
+	if c.observationCache == nil {
+		c.observationCache = make(map[observationCacheKey]observationCacheEntry)
+	}
+	if len(c.observationCache)+len(entries) > maxScannerObservationReceipts {
+		clear(c.observationCache)
+	}
+	for key, entry := range entries {
+		if len(c.observationCache) >= maxScannerObservationReceipts {
+			break
+		}
+		c.observationCache[key] = entry
+	}
+	return result, nil
+}
+
+func (c *Client) validateObservation(ctx context.Context, occurrence stypes.ObservationOccurrence, requireMaturity bool) (stypes.ObservationValidation, error) {
+	if occurrence.Height <= 0 || strings.TrimSpace(occurrence.BlockHash) == "" {
+		return stypes.ObservationValidation{}, fmt.Errorf("observation requires canonical rescan: %w", stypes.ErrObservedTxOrphaned)
+	}
+	if !occurrence.Chain.Equals(common.XMRChain) || occurrence.ConfirmationRequired < 0 || c.cfg.MinConfirmations > math.MaxInt64 {
+		return stypes.ObservationValidation{}, errors.New("invalid XMR observation occurrence")
+	}
+	if c.scanner == nil || c.sidecar == nil {
+		return stypes.ObservationValidation{}, errors.New("XMR canonical evidence unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.ObservationReadinessTimeout())
+	defer cancel()
+	c.observationCheckOnce.Do(func() { c.observationCheckToken = make(chan struct{}, 1) })
+	select {
+	case c.observationCheckToken <- struct{}{}:
+		defer func() { <-c.observationCheckToken }()
+	case <-ctx.Done():
+		return stypes.ObservationValidation{}, ctx.Err()
+	}
+	generation := c.ObservationGeneration()
+	if generation == math.MaxUint64 {
+		return stypes.ObservationValidation{}, errors.New("XMR observation generation exhausted")
+	}
+	reader := c.sidecar.CanonicalEvidence()
+	height, tipHash, err := reader.TipContext(ctx)
+	if err != nil {
+		return stypes.ObservationValidation{}, err
+	}
+	requirement := int64(0)
+	if requireMaturity {
+		requirement = max(occurrence.ConfirmationRequired, int64(xmrSpendableConfirmations), int64(c.cfg.MinConfirmations))
+	}
+	if height < occurrence.Height || height-occurrence.Height < requirement {
+		return stypes.ObservationValidation{}, errors.New("XMR occurrence lacks current canonical confirmations")
+	}
+	key := observationCacheKey{height: occurrence.Height, expectedHash: strings.ToLower(occurrence.BlockHash), tipHash: tipHash, generation: generation, backend: reader.ID()}
+	c.observationCacheMu.Lock()
+	cached, found := c.observationCache[key]
+	c.observationCacheMu.Unlock()
+	if !found || time.Since(cached.checkedAt) >= c.observationCacheLifetime() {
+		block, blockErr := reader.BlockAtTipContext(ctx, occurrence.Height, height)
+		if blockErr != nil {
+			return stypes.ObservationValidation{}, blockErr
+		}
+		cached = observationCacheEntry{hash: block.Hash, checkedAt: time.Now()}
+	}
+	afterHeight, afterHash, err := reader.TipContext(ctx)
+	if err != nil {
+		return stypes.ObservationValidation{}, err
+	}
+	checkedTip := time.Now()
+	if afterHeight == height && afterHash != tipHash {
+		c.InvalidateObservationView()
+	}
+	if afterHeight != height || afterHash != tipHash {
+		return stypes.ObservationValidation{}, errors.New("XMR tip changed during canonical validation")
+	}
+	if err = ctx.Err(); err != nil {
+		return stypes.ObservationValidation{}, err
+	}
+	if generation != c.ObservationGeneration() {
+		return stypes.ObservationValidation{}, errors.New("XMR canonical validation superseded")
+	}
+	if !strings.EqualFold(cached.hash, occurrence.BlockHash) {
+		c.InvalidateObservationView()
+		return stypes.ObservationValidation{}, fmt.Errorf("XMR block occurrence is no longer canonical: %w", stypes.ErrObservedTxOrphaned)
+	}
+	c.observationCacheMu.Lock()
+	if c.observationCache == nil {
+		c.observationCache = make(map[observationCacheKey]observationCacheEntry)
+	}
+	if len(c.observationCache) >= maxScannerObservationReceipts {
+		clear(c.observationCache)
+	}
+	if generation != c.ObservationGeneration() {
+		c.observationCacheMu.Unlock()
+		return stypes.ObservationValidation{}, errors.New("XMR canonical validation superseded before publication")
+	}
+	c.observationCache[key] = cached
+	c.observationCacheMu.Unlock()
+	return stypes.ObservationValidation{Occurrence: occurrence, TipHash: tipHash, TipHeight: height, Generation: generation, EvidenceID: reader.ID(), CheckedAt: cached.checkedAt, TipCheckedAt: checkedTip, ExpiresAt: cached.checkedAt.Add(c.observationCacheLifetime())}, nil
+}
+
+// Refresh is short and does not queue behind the full-proof semaphore. It uses
+// the same pinned backend and cannot extend the block evidence's expiry.
+func (c *Client) RefreshObservationTip(ctx context.Context, proof stypes.ObservationValidation) error {
+	if c.sidecar == nil || proof.Generation != c.ObservationGeneration() || !time.Now().Before(proof.ExpiresAt) {
+		return errors.New("XMR canonical proof is no longer current")
+	}
+	reader := c.sidecar.CanonicalEvidence()
+	if reader.ID() != proof.EvidenceID {
+		return errors.New("XMR canonical evidence backend changed")
+	}
+	height, hash, err := reader.TipContext(ctx)
+	if err != nil {
+		return err
+	}
+	if height == proof.TipHeight && hash != proof.TipHash {
+		c.InvalidateObservationView()
+	}
+	if ctx.Err() != nil || height != proof.TipHeight || hash != proof.TipHash || proof.Generation != c.ObservationGeneration() || !time.Now().Before(proof.ExpiresAt) {
+		return errors.New("XMR canonical tip or proof changed before submission")
+	}
+	return nil
+}
+
+func (c *Client) ReobserveOccurrence(occurrence stypes.ObservationOccurrence) error {
+	if !c.beginStorageOperation() {
+		return errors.New("XMR client is stopping")
+	}
+	defer c.operationWG.Done()
+	if c.scanner == nil || c.scanner.reorgStore == nil {
+		return errors.New("XMR canonical replay journal is unavailable")
+	}
+	return c.scanner.reorgStore.RequestObservationRescan(occurrence.Height, occurrence.BlockHash)
 }

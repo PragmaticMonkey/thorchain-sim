@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rs/zerolog/log"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/util"
@@ -24,7 +23,6 @@ import (
 const (
 	authenticatedInternalInboundReplayPrefix = "xmr-authenticated-internal-replay-v1-"
 	maxAuthenticatedInternalInboundReplays   = 128
-	authenticatedReplayCursorKey             = "xmr-authenticated-replay-cursor-v1"
 	// The empty kind retains the existing migration record format. Payouts
 	// share its capacity and leases but can only produce a source observation.
 	authenticatedReplaySourcePayout = "source-payout"
@@ -33,6 +31,11 @@ const (
 	// the location after MarkObserved; remaining work retries on later blocks.
 	maxAuthenticatedInternalInboundClaims  = 1
 	authenticatedInternalInboundClaimLease = 2 * time.Minute
+	// Committed catch-up re-imports every committed migration on each tick.
+	// Once this node delivered a replay, skip committed re-enrollment for a
+	// while so old rounds do not keep taking the one claim per scan.
+	authenticatedInternalInboundDeliveredTTL = time.Hour
+	maxAuthenticatedInternalInboundDelivered = 1024
 )
 
 var syncInternalInboundReplayWrite = &opt.WriteOptions{Sync: true}
@@ -56,8 +59,14 @@ type authenticatedInternalInboundReplay struct {
 	FeeThorchain           uint64                          `json:"fee_thorchain"`
 	Memo                   string                          `json:"memo"`
 	SpentOutputRefs        []authenticatedInternalSpentRef `json:"spent_output_refs"`
-	ClaimToken             string                          `json:"claim_token,omitempty"`
-	ClaimedAtUnix          int64                           `json:"claimed_at_unix,omitempty"`
+	// SourceVote marks a replay enrolled from a pre-consensus import. Only
+	// these can add this node's missing source vote, so they are claimed first.
+	SourceVote bool `json:"source_vote,omitempty"`
+	// LastAttemptUnix is set when a claim is released, so a record that keeps
+	// failing moves behind records that have not been tried yet.
+	LastAttemptUnix int64  `json:"last_attempt_unix,omitempty"`
+	ClaimToken      string `json:"claim_token,omitempty"`
+	ClaimedAtUnix   int64  `json:"claimed_at_unix,omitempty"`
 }
 
 type authenticatedInternalSpentRef struct {
@@ -119,18 +128,14 @@ type authenticatedInternalInboundClaim struct {
 	Token  string
 }
 
-// authenticatedReplayCursor keeps retry order independent of claim leases and
-// block timing. It survives acknowledgment, relocation and startup claim reset.
-type authenticatedReplayCursor struct {
-	BlockHeight int64  `json:"block_height"`
-	TxID        string `json:"tx_id"`
-}
-
 type authenticatedInternalInboundReplayStore struct {
 	db        *leveldb.DB
 	mu        sync.Mutex
 	nextClaim uint64
 	now       func() time.Time
+	// delivered is in memory only: after a restart a committed replay is
+	// delivered once more and dropped by the observer as a duplicate.
+	delivered map[string]time.Time
 }
 
 func newAuthenticatedInternalInboundReplayStore(db *leveldb.DB) *authenticatedInternalInboundReplayStore {
@@ -188,6 +193,7 @@ func (s *authenticatedInternalInboundReplayStore) Enqueue(record authenticatedIn
 	}
 	record.ClaimToken = ""
 	record.ClaimedAtUnix = 0
+	record.LastAttemptUnix = 0
 	if err := validateAuthenticatedInternalInboundReplay(record); err != nil {
 		return err
 	}
@@ -205,6 +211,20 @@ func (s *authenticatedInternalInboundReplayStore) Enqueue(record authenticatedIn
 	if err == nil {
 		if !existing.sameExact(record) {
 			return fmt.Errorf("authenticated internal inbound replay %s changed exact identity", record.TxID)
+		}
+		if !record.SourceVote || existing.SourceVote {
+			return nil
+		}
+		// A pre-consensus import can follow a committed one. Keep any claim
+		// in flight and only raise the record's priority, as an untried record.
+		existing.SourceVote = true
+		existing.LastAttemptUnix = 0
+		encoded, marshalErr := json.Marshal(existing)
+		if marshalErr != nil {
+			return fmt.Errorf("encode authenticated internal inbound replay %s: %w", record.TxID, marshalErr)
+		}
+		if err = s.db.Put(key, encoded, syncInternalInboundReplayWrite); err != nil {
+			return fmt.Errorf("persist authenticated internal inbound replay %s: %w", record.TxID, err)
 		}
 		return nil
 	}
@@ -229,9 +249,7 @@ func (s *authenticatedInternalInboundReplayStore) Enqueue(record authenticatedIn
 }
 
 // Claim marks at most limit records in-flight. A claim remains exclusive until
-// the observer explicitly acknowledges or rejects it. Start after the previous
-// attempt and wrap once, so a released or expired oldest claim cannot starve
-// younger payouts or migration credits.
+// the observer explicitly acknowledges or rejects it.
 func (s *authenticatedInternalInboundReplayStore) Claim(limit int) ([]authenticatedInternalInboundClaim, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
@@ -245,10 +263,7 @@ func (s *authenticatedInternalInboundReplayStore) Claim(limit int) ([]authentica
 	if err != nil {
 		return nil, err
 	}
-	start, err := s.claimStartLocked(records)
-	if err != nil {
-		return nil, err
-	}
+	sortAuthenticatedInternalInboundClaimOrder(records)
 	claims := make([]authenticatedInternalInboundClaim, 0, limit)
 	batch := new(leveldb.Batch)
 	now := time.Now()
@@ -256,8 +271,7 @@ func (s *authenticatedInternalInboundReplayStore) Claim(limit int) ([]authentica
 		now = s.now()
 	}
 	staleBefore := now.Add(-authenticatedInternalInboundClaimLease).Unix()
-	for offset := range records {
-		record := records[(start+offset)%len(records)]
+	for _, record := range records {
 		reverted, revertedErr := isRevertedTxQuarantined(s.db, record.TxID)
 		if revertedErr != nil {
 			return nil, revertedErr
@@ -282,18 +296,6 @@ func (s *authenticatedInternalInboundReplayStore) Claim(limit int) ([]authentica
 		batch.Put([]byte(record.key()), encoded)
 		claims = append(claims, authenticatedInternalInboundClaim{Record: record, Token: record.ClaimToken})
 	}
-	if len(claims) > 0 {
-		last := claims[len(claims)-1].Record
-		cursor, cursorErr := json.Marshal(authenticatedReplayCursor{
-			BlockHeight: last.BlockHeight, TxID: normalizeTxID(last.TxID),
-		})
-		if cursorErr != nil {
-			return nil, fmt.Errorf("encode xmr authenticated replay cursor: %w", cursorErr)
-		}
-		// Advance retry position atomically with the claim, including when a
-		// process stops before performing any remote work.
-		batch.Put([]byte(authenticatedReplayCursorKey), cursor)
-	}
 	if batch.Len() > 0 {
 		if err = s.db.Write(batch, syncInternalInboundReplayWrite); err != nil {
 			return nil, fmt.Errorf("claim authenticated internal inbound replays: %w", err)
@@ -302,46 +304,62 @@ func (s *authenticatedInternalInboundReplayStore) Claim(limit int) ([]authentica
 	return claims, nil
 }
 
-// claimStartLocked finds the first record after the persisted (height, txid)
-// position. The referenced record need not still exist or have the same height.
-func (s *authenticatedInternalInboundReplayStore) claimStartLocked(records []authenticatedInternalInboundReplay) (int, error) {
-	if len(records) == 0 {
-		return 0, nil
-	}
-	value, err := s.db.Get([]byte(authenticatedReplayCursorKey), nil)
-	if errors.Is(err, leveldb.ErrNotFound) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("read xmr authenticated replay cursor: %w", err)
-	}
-	var cursor authenticatedReplayCursor
-	if err = json.Unmarshal(value, &cursor); err == nil {
-		if cursor.BlockHeight <= 0 {
-			err = errors.New("xmr authenticated replay cursor has invalid height")
-		} else {
-			err = validateAuthenticatedInternalFixedHex(cursor.TxID, 32, "xmr authenticated replay cursor tx hash")
-		}
-	}
-	if err != nil {
-		// This metadata only selects retry order. Validated jobs and live
-		// leases stay authoritative; the next claim batch repairs the cursor.
-		log.Warn().Err(err).Msg("restart xmr authenticated replay rotation after malformed cursor")
-		return 0, nil
-	}
-	start := sort.Search(len(records), func(i int) bool {
-		return records[i].BlockHeight > cursor.BlockHeight ||
-			(records[i].BlockHeight == cursor.BlockHeight && normalizeTxID(records[i].TxID) > normalizeTxID(cursor.TxID))
-	})
-	return start % len(records), nil
-}
-
 func (s *authenticatedInternalInboundReplayStore) Release(claim authenticatedInternalInboundClaim) error {
 	return s.finishClaim(claim, false)
 }
 
 func (s *authenticatedInternalInboundReplayStore) Acknowledge(claim authenticatedInternalInboundClaim) error {
-	return s.finishClaim(claim, true)
+	if err := s.finishClaim(claim, true); err != nil {
+		return err
+	}
+	s.markDelivered(claim.Record.TxID)
+	return nil
+}
+
+// RecentlyDelivered reports whether this process acknowledged a replay of
+// txID within the delivered TTL.
+func (s *authenticatedInternalInboundReplayStore) RecentlyDelivered(txID string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at, ok := s.delivered[normalizeTxID(txID)]
+	return ok && s.nowLocked().Sub(at) < authenticatedInternalInboundDeliveredTTL
+}
+
+func (s *authenticatedInternalInboundReplayStore) markDelivered(txID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowLocked()
+	if s.delivered == nil {
+		s.delivered = make(map[string]time.Time)
+	}
+	for id, at := range s.delivered {
+		if now.Sub(at) >= authenticatedInternalInboundDeliveredTTL {
+			delete(s.delivered, id)
+		}
+	}
+	if len(s.delivered) >= maxAuthenticatedInternalInboundDelivered {
+		oldestID, oldestAt := "", now
+		for id, at := range s.delivered {
+			if at.Before(oldestAt) || oldestID == "" {
+				oldestID, oldestAt = id, at
+			}
+		}
+		delete(s.delivered, oldestID)
+	}
+	s.delivered[normalizeTxID(txID)] = now
+}
+
+func (s *authenticatedInternalInboundReplayStore) nowLocked() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // Relocate atomically rebinds an in-flight replay to the same transaction's
@@ -426,6 +444,7 @@ func (s *authenticatedInternalInboundReplayStore) finishClaim(claim authenticate
 	}
 	record.ClaimToken = ""
 	record.ClaimedAtUnix = 0
+	record.LastAttemptUnix = s.nowLocked().Unix()
 	encoded, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("encode released xmr internal replay %s: %w", record.TxID, err)
@@ -485,6 +504,31 @@ func (s *authenticatedInternalInboundReplayStore) listLocked() ([]authenticatedI
 		return records[i].key() < records[j].key()
 	})
 	return records, nil
+}
+
+// sortAuthenticatedInternalInboundClaimOrder puts untried records first, with
+// pre-consensus source votes ahead among them, then records not tried for
+// longest, then the oldest block. Strict height order let committed catch-up
+// of old rounds hold the one claim per scan, so a new round's replay was never
+// claimed. A source vote only leads until its first release: one that keeps
+// failing rotates with the rest instead of holding the claim.
+func sortAuthenticatedInternalInboundClaimOrder(records []authenticatedInternalInboundReplay) {
+	sort.SliceStable(records, func(i, j int) bool {
+		untriedI, untriedJ := records[i].LastAttemptUnix == 0, records[j].LastAttemptUnix == 0
+		if untriedI != untriedJ {
+			return untriedI
+		}
+		if untriedI && records[i].SourceVote != records[j].SourceVote {
+			return records[i].SourceVote
+		}
+		if records[i].LastAttemptUnix != records[j].LastAttemptUnix {
+			return records[i].LastAttemptUnix < records[j].LastAttemptUnix
+		}
+		if records[i].BlockHeight != records[j].BlockHeight {
+			return records[i].BlockHeight < records[j].BlockHeight
+		}
+		return records[i].key() < records[j].key()
+	})
 }
 
 func validateAuthenticatedInternalInboundReplay(record authenticatedInternalInboundReplay) error {

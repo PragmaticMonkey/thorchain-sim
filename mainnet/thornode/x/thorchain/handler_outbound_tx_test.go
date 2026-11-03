@@ -658,3 +658,127 @@ func (s *HandlerOutboundTxSuite) TestOutboundTxHandlerMismatchDecimalShouldNotSl
 	c.Assert(err, IsNil)
 	c.Assert(na.Bond.Equal(expectedBond), Equals, true, Commentf("%d/%d", na.Bond.Uint64(), expectedBond.Uint64()))
 }
+
+// The loss #3255 causes lands here: CommonOutboundTxHandler authorizes an outbound
+// by matching the observed aggregator metadata against the scheduled TxOutItem, so
+// whichever variant consensus elects decides whether the honest vault's members are
+// slashed and whether OutHash is ever set. Pin that property at the handler rather
+// than only at the comparator that currently implements the election -- a future
+// refactor of the tally could otherwise reopen the hole with the type-level tests
+// still green.
+func (s *HandlerOutboundTxSuite) TestOutboundTxHandlerAggregatorMetadataGatesSlashing(c *C) {
+	const (
+		aggregator       = "0x69800327b38A4CeF30367Dec3f64c2f2386f3848"
+		aggregatorTarget = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"
+	)
+
+	run := func(observedAggregator string) (bondBefore, bondAfter cosmos.Uint, outHashSet bool) {
+		helper := newOutboundTxHandlerTestHelper(c)
+		handler := NewOutboundTxHandler(helper.mgr)
+
+		// Schedule the outbound through an aggregator.
+		txOut, err := helper.keeper.GetTxOut(helper.ctx, helper.ctx.BlockHeight())
+		c.Assert(err, IsNil)
+		c.Assert(len(txOut.TxArray) > 0, Equals, true)
+		txOut.TxArray[0].Aggregator = aggregator
+		txOut.TxArray[0].AggregatorTargetAsset = aggregatorTarget
+		c.Assert(helper.keeper.SetTxOut(helper.ctx, txOut), IsNil)
+
+		fromAddr, err := helper.asgardVault.PubKey.GetAddress(common.BTCChain)
+		c.Assert(err, IsNil)
+		gasMgr := newGasMgr(helper.constAccessor, helper.keeper)
+		c.Assert(helper.keeper.resetFeeMultiplierForAsset(helper.ctx, common.BTCAsset), IsNil)
+		outboundFee, err := gasMgr.GetAssetOutboundFee(helper.ctx, common.BTCAsset, false)
+		c.Assert(err, IsNil)
+
+		tx := NewObservedTx(common.Tx{
+			ID:    GetRandomTxHash(),
+			Chain: common.BTCChain,
+			Coins: common.Coins{
+				common.NewCoin(common.BTCAsset, cosmos.NewUint(2*common.One).Sub(outboundFee)),
+			},
+			Memo:        NewOutboundMemo(helper.inboundTx.Tx.ID).String(),
+			FromAddress: fromAddr,
+			ToAddress:   helper.inboundTx.Tx.FromAddress,
+			Gas: common.Gas{
+				common.NewCoin(common.BTCAsset, cosmos.NewUint(10000)),
+			},
+		}, helper.ctx.BlockHeight(), helper.asgardVault.PubKey, helper.ctx.BlockHeight())
+		tx.Aggregator = observedAggregator
+		tx.AggregatorTarget = aggregatorTarget
+
+		na, err := helper.keeper.GetNodeAccount(helper.ctx, helper.nodeAccount.NodeAddress)
+		c.Assert(err, IsNil)
+		bondBefore = na.Bond
+
+		outMsg := NewMsgOutboundTx(tx, helper.inboundTx.Tx.ID, helper.nodeAccount.NodeAddress)
+		_, err = handler.Run(helper.ctx, outMsg)
+		c.Assert(err, IsNil)
+
+		na, err = helper.keeper.GetNodeAccount(helper.ctx, helper.nodeAccount.NodeAddress)
+		c.Assert(err, IsNil)
+		bondAfter = na.Bond
+
+		txOut, err = helper.keeper.GetTxOut(helper.ctx, helper.ctx.BlockHeight())
+		c.Assert(err, IsNil)
+		outHashSet = !txOut.TxArray[0].OutHash.IsEmpty()
+		return bondBefore, bondAfter, outHashSet
+	}
+
+	// The honest observation matches the scheduled aggregator: the outbound is
+	// matched, nothing is slashed, and the item is marked done.
+	before, after, outHashSet := run(aggregator)
+	c.Assert(after.Equal(before), Equals, true,
+		Commentf("honest aggregator must not be slashed: %s -> %s", before, after))
+	c.Assert(outHashSet, Equals, true)
+
+	// Forged aggregator metadata matches no scheduled item, so the vault is slashed
+	// and OutHash stays empty -- which is what makes the outbound get rescheduled as
+	// a duplicate. This is the damage electing the honest candidate prevents.
+	before, after, outHashSet = run("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+	c.Assert(after.LT(before), Equals, true,
+		Commentf("forged aggregator must slash: %s -> %s", before, after))
+	c.Assert(outHashSet, Equals, false)
+}
+
+// A late payment of an item LackSigning parked ahead of the current height
+// still matches it, rather than slashing the vault for an unscheduled payment.
+func (s *HandlerOutboundTxSuite) TestOutboundTxMatchesParkedItem(c *C) {
+	// A parked item matches a late payment whether or not MaxOutboundAttempts
+	// is still on: turning it off must not orphan items parked before.
+	for _, maxOutboundAttempts := range []int64{1, 0} {
+		helper := newOutboundTxHandlerTestHelper(c)
+		handler := NewOutboundTxHandler(helper.mgr)
+		helper.keeper.SetMimir(helper.ctx, constants.MaxOutboundAttempts.String(), 1)
+
+		current, err := helper.keeper.GetTxOut(helper.ctx, helper.ctx.BlockHeight())
+		c.Assert(err, IsNil)
+		c.Assert(current.TxArray, HasLen, 1)
+		item := current.TxArray[0]
+		current.TxArray = nil
+		c.Assert(helper.keeper.SetTxOut(helper.ctx, current), IsNil)
+		parkedAt := helper.ctx.BlockHeight() + parkedOutboundBlocks(helper.ctx, helper.keeper)
+		c.Assert(parkOutbound(helper.ctx, helper.mgr, item, parkedAt), IsNil)
+		helper.keeper.SetMimir(helper.ctx, constants.MaxOutboundAttempts.String(), maxOutboundAttempts)
+
+		fromAddr, err := helper.asgardVault.PubKey.GetAddress(common.BTCChain)
+		c.Assert(err, IsNil)
+		tx := NewObservedTx(common.Tx{
+			ID:          GetRandomTxHash(),
+			Chain:       common.BTCChain,
+			Coins:       common.Coins{item.Coin},
+			Memo:        NewOutboundMemo(helper.inboundTx.Tx.ID).String(),
+			FromAddress: fromAddr,
+			ToAddress:   item.ToAddress,
+			Gas:         item.MaxGas,
+		}, helper.ctx.BlockHeight(), helper.asgardVault.PubKey, helper.ctx.BlockHeight())
+		_, err = handler.Run(helper.ctx, NewMsgOutboundTx(tx, helper.inboundTx.Tx.ID, helper.nodeAccount.NodeAddress))
+		c.Assert(err, IsNil)
+
+		parked, err := helper.keeper.GetTxOut(helper.ctx, parkedAt)
+		c.Assert(err, IsNil)
+		c.Assert(parked.TxArray, HasLen, 1)
+		c.Check(parked.TxArray[0].OutHash.Equals(tx.Tx.ID), Equals, true,
+			Commentf("MaxOutboundAttempts %d", maxOutboundAttempts))
+	}
+}

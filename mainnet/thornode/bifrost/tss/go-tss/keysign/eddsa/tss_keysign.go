@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"sync"
@@ -74,6 +75,13 @@ func (tKeySign *EDDSAKeySign) startBatchSigning(keySignPartyMap *sync.Map, msgNu
 		eachParty := value.(tss.Party)
 		go func(eachParty tss.Party) {
 			defer keySignWg.Done()
+			// a panic in tss-lib must fail this keysign, not kill the daemon
+			defer func() {
+				if r := recover(); r != nil {
+					tKeySign.logger.Error().Interface("panic", r).Bytes("stack", debug.Stack()).Msg("panic while starting key sign party")
+					ret.Store(false)
+				}
+			}()
 			if err := eachParty.Start(); err != nil {
 				tKeySign.logger.Error().Err(err).Msg("fail to start key sign party")
 				ret.Store(false)

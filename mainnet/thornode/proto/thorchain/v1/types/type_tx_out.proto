@@ -54,6 +54,9 @@ message TxOutItem {
     (gogoproto.casttype) = "gitlab.com/thorchain/thornode/v3/common.PubKey",
     (gogoproto.nullable) = true
   ];
+  // parked is set while the item is held past MaxOutboundAttempts because
+  // another vault may have paid it; it is decided again before it is signable.
+  bool parked = 18;
 }
 
 message TxOut {

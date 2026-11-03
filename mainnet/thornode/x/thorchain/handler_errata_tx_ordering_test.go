@@ -719,91 +719,93 @@ func (*ErrataOrderingSuite) TestErrataOrderingOrphanedOutboundPermutationsConver
 	c.Check(balances[1], Equals, balances[0], Commentf("the same orphaned outbound must not leave a debit solely because errata committed first"))
 }
 
-// Queued-swap cancellation requires a separate common accounting fix.
-// Keep the original assertions for both swap queues;
-// skipping this probe does not resolve the underlying accounting issue.
-// A swap is queued during DeliverTx but executed at EndBlock. Errata in the
-// same proposal must cancel unexecuted input without paying out an orphaned
-// deposit or subtracting input from a pool that never received it.
+// A swap queued during DeliverTx must be cancelled before EndBlock can pay out
+// an orphaned deposit. The legacy queue still needs its separate accounting fix.
 func (*ErrataOrderingSuite) TestErrataOrderingQueuedErrataCancelsUnexecutedSwap(c *C) {
-	requireKnownErrataIssue(c, "known accounting issue: errata does not cancel an already queued, unexecuted swap")
-	for _, advanced := range []int64{0, 1} {
-		for _, committedFirst := range []bool{false, true} {
-			f := newErrataOrderingFixture(c, true)
-			k := f.mgr.Keeper()
-			k.SetMimir(f.ctx, "EnableAdvSwapQueue", advanced)
-			const vaultStart = uint64(1000 * common.One)
-			const poolStart = uint64(10000 * common.One)
-			const deposit = uint64(100 * common.One)
-			vault, err := k.GetVault(f.ctx, f.tx.ObservedPubKey)
-			c.Assert(err, IsNil)
-			vault.Coins = common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(vaultStart)))
-			c.Assert(k.SetVault(f.ctx, vault), IsNil)
-			pool, err := k.GetPool(f.ctx, common.XMRAsset)
-			c.Assert(err, IsNil)
-			pool.BalanceAsset, pool.BalanceRune, pool.LPUnits = cosmos.NewUint(poolStart), cosmos.NewUint(poolStart), cosmos.NewUint(poolStart)
-			c.Assert(k.SetPool(f.ctx, pool), IsNil)
-			destination := GetRandomTHORAddress()
-			account, err := destination.AccAddress()
-			c.Assert(err, IsNil)
-			f.tx.Tx.Coins = common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(deposit)))
-			f.tx.Tx.Memo = "=:THOR.RUNE:" + destination.String() + ":0/1/1"
-			if committedFirst {
-				c.Assert(f.deliver(c, f.errata(c, 2)), IsNil)
-			} else {
-				_, err = f.eb.SendQuorumErrataTx(context.Background(), f.errata(c, 2).QuoErrata)
-				c.Assert(err, IsNil)
-			}
-			_, err = f.eb.SendQuorumTx(context.Background(), f.observation(c, 100, true, 2).QuoTx)
-			c.Assert(err, IsNil)
-			msgs := f.proposal(c)
-			want := 2
-			if committedFirst {
-				want = 1
-			}
-			c.Assert(msgs, HasLen, want)
-			c.Assert(msgs[0], FitsTypeOf, &types.MsgObservedTxQuorum{})
-			c.Assert(f.deliver(c, msgs[0]), IsNil)
-			queued := k.HasSwapQueueItem(f.ctx, f.tx.Tx.ID, 0) || k.HasAdvSwapQueueItem(f.ctx, f.tx.Tx.ID, 0)
-			c.Assert(queued, Equals, !committedFirst, Commentf("advanced=%d committedFirst=%t: queue admission must follow real handler behavior", advanced, committedFirst))
-			pool, err = k.GetPool(f.ctx, common.XMRAsset)
-			c.Assert(err, IsNil)
-			c.Assert(pool.BalanceAsset.Uint64(), Equals, poolStart)
-			if committedFirst {
-				f.assertErrata(c, common.ErrataTxOutcome_ERRATA_TX_OUTCOME_NO_APPLICABLE_OBSERVATION, 1000)
-			} else {
-				c.Assert(f.deliver(c, msgs[1]), IsNil)
-				f.assertErrata(c, common.ErrataTxOutcome_ERRATA_TX_OUTCOME_REVERTED, 1000)
-			}
-			pool, err = k.GetPool(f.ctx, common.XMRAsset)
-			c.Assert(err, IsNil)
-			queued = k.HasSwapQueueItem(f.ctx, f.tx.Tx.ID, 0) || k.HasAdvSwapQueueItem(f.ctx, f.tx.Tx.ID, 0)
-			c.Logf("advanced=%d committedFirst=%t after errata: poolAsset=%s queuePresent=%t", advanced, committedFirst, pool.BalanceAsset, queued)
-			c.Check(pool.BalanceAsset.Uint64(), Equals, poolStart, Commentf("unexecuted deposit never credited the pool"))
-			c.Check(queued, Equals, false, Commentf("orphaned input must leave no executable swap"))
-			c.Assert(processSwapQueues(f.ctx, f.mgr), IsNil)
-			pool, err = k.GetPool(f.ctx, common.XMRAsset)
-			c.Assert(err, IsNil)
-			paid := k.GetBalance(f.ctx, account).AmountOf(common.RuneAsset().Native())
-			vault, err = k.GetVault(f.ctx, f.tx.ObservedPubKey)
-			c.Assert(err, IsNil)
-			c.Logf("advanced=%d committedFirst=%t after EndBlock: vault=%s poolAsset=%s poolRune=%s paidRune=%s",
-				advanced, committedFirst, vault.GetCoin(common.XMRAsset).Amount, pool.BalanceAsset, pool.BalanceRune, paid)
-			c.Check(vault.GetCoin(common.XMRAsset).Amount.Uint64(), Equals, vaultStart)
-			c.Check(pool.BalanceAsset.Uint64(), Equals, poolStart)
-			c.Check(pool.BalanceRune.Uint64(), Equals, poolStart)
-			c.Check(paid.IsZero(), Equals, true, Commentf("an orphaned inbound must not pay RUNE at EndBlock"))
-			c.Assert(f.deliver(c, f.observation(c, 100, true, 2)), IsNil)
-			c.Assert(f.deliver(c, f.observation(c, 200, true, 2)), IsNil)
+	requireKnownErrataIssue(c, "known accounting issue: errata does not cancel an already queued, unexecuted legacy swap")
+	assertQueuedErrataCancelsUnexecutedSwap(c, 0)
+}
+
+func (*ErrataOrderingSuite) TestErrataOrderingQueuedErrataCancelsUnexecutedAdvancedSwap(c *C) {
+	assertQueuedErrataCancelsUnexecutedSwap(c, 1)
+}
+
+func assertQueuedErrataCancelsUnexecutedSwap(c *C, advanced int64) {
+	for _, committedFirst := range []bool{false, true} {
+		f := newErrataOrderingFixture(c, true)
+		k := f.mgr.Keeper()
+		k.SetMimir(f.ctx, "EnableAdvSwapQueue", advanced)
+		const vaultStart = uint64(1000 * common.One)
+		const poolStart = uint64(10000 * common.One)
+		const deposit = uint64(100 * common.One)
+		vault, err := k.GetVault(f.ctx, f.tx.ObservedPubKey)
+		c.Assert(err, IsNil)
+		vault.Coins = common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(vaultStart)))
+		c.Assert(k.SetVault(f.ctx, vault), IsNil)
+		pool, err := k.GetPool(f.ctx, common.XMRAsset)
+		c.Assert(err, IsNil)
+		pool.BalanceAsset, pool.BalanceRune, pool.LPUnits = cosmos.NewUint(poolStart), cosmos.NewUint(poolStart), cosmos.NewUint(poolStart)
+		c.Assert(k.SetPool(f.ctx, pool), IsNil)
+		destination := GetRandomTHORAddress()
+		account, err := destination.AccAddress()
+		c.Assert(err, IsNil)
+		f.tx.Tx.Coins = common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(deposit)))
+		f.tx.Tx.Memo = "=:THOR.RUNE:" + destination.String() + ":0/1/1"
+		if committedFirst {
 			c.Assert(f.deliver(c, f.errata(c, 2)), IsNil)
-			c.Assert(processSwapQueues(f.ctx, f.mgr), IsNil)
-			c.Check(k.GetBalance(f.ctx, account).AmountOf(common.RuneAsset().Native()).Equal(paid), Equals, true, Commentf("retries must not add another payout"))
-			voter, err := k.GetObservedTxInVoter(f.ctx, f.tx.Tx.ID)
+		} else {
+			_, err = f.eb.SendQuorumErrataTx(context.Background(), f.errata(c, 2).QuoErrata)
 			c.Assert(err, IsNil)
-			c.Check(voter.Reverted, Equals, true)
-			c.Check(voter.FinalisedHeight, Equals, int64(1000))
-			c.Check(voter.UpdatedVault, Equals, !committedFirst)
-			c.Check(f.mgr.GasMgr().GetGas().IsEmpty(), Equals, true)
 		}
+		_, err = f.eb.SendQuorumTx(context.Background(), f.observation(c, 100, true, 2).QuoTx)
+		c.Assert(err, IsNil)
+		msgs := f.proposal(c)
+		want := 2
+		if committedFirst {
+			want = 1
+		}
+		c.Assert(msgs, HasLen, want)
+		c.Assert(msgs[0], FitsTypeOf, &types.MsgObservedTxQuorum{})
+		c.Assert(f.deliver(c, msgs[0]), IsNil)
+		queued := k.HasSwapQueueItem(f.ctx, f.tx.Tx.ID, 0) || k.HasAdvSwapQueueItem(f.ctx, f.tx.Tx.ID, 0)
+		c.Assert(queued, Equals, !committedFirst, Commentf("advanced=%d committedFirst=%t: queue admission must follow real handler behavior", advanced, committedFirst))
+		pool, err = k.GetPool(f.ctx, common.XMRAsset)
+		c.Assert(err, IsNil)
+		c.Assert(pool.BalanceAsset.Uint64(), Equals, poolStart)
+		if committedFirst {
+			f.assertErrata(c, common.ErrataTxOutcome_ERRATA_TX_OUTCOME_NO_APPLICABLE_OBSERVATION, 1000)
+		} else {
+			c.Assert(f.deliver(c, msgs[1]), IsNil)
+			f.assertErrata(c, common.ErrataTxOutcome_ERRATA_TX_OUTCOME_REVERTED, 1000)
+		}
+		pool, err = k.GetPool(f.ctx, common.XMRAsset)
+		c.Assert(err, IsNil)
+		queued = k.HasSwapQueueItem(f.ctx, f.tx.Tx.ID, 0) || k.HasAdvSwapQueueItem(f.ctx, f.tx.Tx.ID, 0)
+		c.Logf("advanced=%d committedFirst=%t after errata: poolAsset=%s queuePresent=%t", advanced, committedFirst, pool.BalanceAsset, queued)
+		c.Check(pool.BalanceAsset.Uint64(), Equals, poolStart, Commentf("unexecuted deposit never credited the pool"))
+		c.Check(queued, Equals, false, Commentf("orphaned input must leave no executable swap"))
+		c.Assert(processSwapQueues(f.ctx, f.mgr), IsNil)
+		pool, err = k.GetPool(f.ctx, common.XMRAsset)
+		c.Assert(err, IsNil)
+		paid := k.GetBalance(f.ctx, account).AmountOf(common.RuneAsset().Native())
+		vault, err = k.GetVault(f.ctx, f.tx.ObservedPubKey)
+		c.Assert(err, IsNil)
+		c.Logf("advanced=%d committedFirst=%t after EndBlock: vault=%s poolAsset=%s poolRune=%s paidRune=%s",
+			advanced, committedFirst, vault.GetCoin(common.XMRAsset).Amount, pool.BalanceAsset, pool.BalanceRune, paid)
+		c.Check(vault.GetCoin(common.XMRAsset).Amount.Uint64(), Equals, vaultStart)
+		c.Check(pool.BalanceAsset.Uint64(), Equals, poolStart)
+		c.Check(pool.BalanceRune.Uint64(), Equals, poolStart)
+		c.Check(paid.IsZero(), Equals, true, Commentf("an orphaned inbound must not pay RUNE at EndBlock"))
+		c.Assert(f.deliver(c, f.observation(c, 100, true, 2)), IsNil)
+		c.Assert(f.deliver(c, f.observation(c, 200, true, 2)), IsNil)
+		c.Assert(f.deliver(c, f.errata(c, 2)), IsNil)
+		c.Assert(processSwapQueues(f.ctx, f.mgr), IsNil)
+		c.Check(k.GetBalance(f.ctx, account).AmountOf(common.RuneAsset().Native()).Equal(paid), Equals, true, Commentf("retries must not add another payout"))
+		voter, err := k.GetObservedTxInVoter(f.ctx, f.tx.Tx.ID)
+		c.Assert(err, IsNil)
+		c.Check(voter.Reverted, Equals, true)
+		c.Check(voter.FinalisedHeight, Equals, int64(1000))
+		c.Check(voter.UpdatedVault, Equals, !committedFirst)
+		c.Check(f.mgr.GasMgr().GetGas().IsEmpty(), Equals, true)
 	}
 }

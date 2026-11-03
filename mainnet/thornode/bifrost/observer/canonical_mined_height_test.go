@@ -30,8 +30,8 @@ func TestS10CanonicalHeightAdmissionAndCleanup(t *testing.T) {
 			require.NoError(t, o.filterErrataTx(types.ErrataBlock{
 				Height: 100, Txs: []types.ErrataTx{{Chain: common.XMRChain, TxID: old.Tx.ID}},
 			}))
-			require.NotContains(t, g.observedTxs, observedTxKey(old, true, false))
-			require.Contains(t, g.observedTxs, observedTxKey(remine, true, false))
+			require.NotContains(t, g.observedTxs, mustObservedTxKey(t, old, true, false))
+			require.Contains(t, g.observedTxs, mustObservedTxKey(t, remine, true, false))
 			require.Len(t, g.batcher.observedTxBatch, 1)
 			require.Equal(t, int64(101), g.batcher.observedTxBatch[0].ObsTx.XmrMinedHeight)
 			// A validated item can reach enqueue after cleanup purged the queue.

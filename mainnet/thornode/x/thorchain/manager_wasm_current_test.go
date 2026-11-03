@@ -18,6 +18,7 @@ var _ = Suite(&WasmManagerSuite{})
 func (s WasmManagerSuite) TestStoreCode(c *C) {
 	ctx, mgr := setupManagerForTest(c)
 	mgr.K.SetMimir(ctx, constants.MimirKeyWasmPermissionless, 1)
+	mgr.K.SetMimir(ctx, constants.WasmDeployEnabled.String(), 1)
 
 	_, _, err := mgr.WasmManager().StoreCode(
 		ctx,
@@ -31,6 +32,7 @@ func (s WasmManagerSuite) TestInstantiateContract(c *C) {
 	ctx, mgr := setupManagerForTest(c)
 	ctx = ctx.WithBlockTime(time.Unix(1, 0))
 	mgr.K.SetMimir(ctx, constants.MimirKeyWasmPermissionless, 1)
+	mgr.K.SetMimir(ctx, constants.WasmDeployEnabled.String(), 1)
 
 	_, _, err := mgr.WasmManager().StoreCode(
 		ctx,
@@ -95,6 +97,7 @@ func (s WasmManagerSuite) TestMigrateCode(c *C) {
 	ctx, mgr := setupManagerForTest(c)
 	ctx = ctx.WithBlockTime(time.Unix(1, 0))
 	mgr.K.SetMimir(ctx, constants.MimirKeyWasmPermissionless, 1)
+	mgr.K.SetMimir(ctx, constants.WasmDeployEnabled.String(), 1)
 
 	_, _, err := mgr.WasmManager().StoreCode(
 		ctx,
@@ -140,4 +143,34 @@ func (s WasmManagerSuite) loadWasm(c *C, file string) []byte {
 	wasm, err = ioutils.GzipIt(wasm)
 	c.Assert(err, IsNil)
 	return wasm
+}
+
+func (s WasmManagerSuite) TestDeployDisabled(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	ctx = ctx.WithBlockTime(time.Unix(1, 0))
+	mgr.K.SetMimir(ctx, constants.MimirKeyWasmPermissionless, 1)
+	mgr.K.SetMimir(ctx, constants.WasmDeployEnabled.String(), 1)
+
+	// store while enabled so instantiate has a code to target
+	_, _, err := mgr.WasmManager().StoreCode(ctx, GetRandomBech32Addr(), s.loadWasm(c, "counter.wasm"))
+	c.Assert(err, IsNil)
+
+	mgr.K.SetMimir(ctx, constants.WasmDeployEnabled.String(), 0)
+
+	_, _, err = mgr.WasmManager().StoreCode(ctx, GetRandomBech32Addr(), s.loadWasm(c, "simple.wasm"))
+	c.Assert(err, ErrorMatches, ".*wasm deploy disabled.*")
+
+	_, _, err = mgr.WasmManager().InstantiateContract(ctx, 1, GetRandomBech32Addr(), nil, []byte(`{}`), "label", []types.Coin{})
+	c.Assert(err, ErrorMatches, ".*wasm deploy disabled.*")
+
+	_, _, err = mgr.WasmManager().InstantiateContract2(ctx, 1, GetRandomBech32Addr(), nil, []byte(`{}`), "label", []types.Coin{}, []byte("salt"), false)
+	c.Assert(err, ErrorMatches, ".*wasm deploy disabled.*")
+
+	// execute of an existing contract is not affected by the deploy switch
+	mgr.K.SetMimir(ctx, constants.WasmDeployEnabled.String(), 1)
+	addr, _, err := mgr.WasmManager().InstantiateContract(ctx, 1, GetRandomBech32Addr(), nil, []byte(`{}`), "label", []types.Coin{})
+	c.Assert(err, IsNil)
+	mgr.K.SetMimir(ctx, constants.WasmDeployEnabled.String(), 0)
+	_, err = mgr.WasmManager().ExecuteContract(ctx, addr, GetRandomBech32Addr(), []byte(`{"increment":{}}`), []types.Coin{})
+	c.Assert(err, IsNil)
 }

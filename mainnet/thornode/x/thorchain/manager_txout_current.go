@@ -62,6 +62,17 @@ func (tos *TxOutStorage) EndBlock(ctx cosmos.Context, mgr Manager) error {
 			continue
 		}
 
+		// A gas-asset refund from an inactive vault had its MaxGas deducted from
+		// its payout, and that vault holds only the inbound being refunded. Keep
+		// the gas budget, gas rate and payout it was scheduled with: raising the
+		// budget would overdraw the vault, and changing the payout of an item
+		// that may already be signed would miss the signer cache and pay it
+		// twice. If current gas still outgrows the budget on its last retired
+		// vault attempt, LackSigning moves it to an active vault.
+		if tos.maxGasDeductedFromCoin(ctx, tx) {
+			continue
+		}
+
 		// update max gas, take the larger of the current gas, or the last gas used
 
 		maxGasCoin, okMaxGas := maxGasCache[tx.Chain]
@@ -114,6 +125,21 @@ func (tos *TxOutStorage) EndBlock(ctx cosmos.Context, mgr Manager) error {
 		return fmt.Errorf("fail to save tx out : %w", err)
 	}
 	return nil
+}
+
+// maxGasDeductedFromCoin reports whether TryAddTxOutItem deducted tx's MaxGas
+// from its coin, as it does for gas-asset outbounds from an InactiveVault.
+func (tos *TxOutStorage) maxGasDeductedFromCoin(ctx cosmos.Context, tx TxOutItem) bool {
+	if tx.Chain.IsTHORChain() || !tx.Coin.Asset.IsGasAsset() || tx.MaxGas.IsEmpty() {
+		return false
+	}
+	vault, err := tos.keeper.GetVault(ctx, tx.VaultPubKey)
+	if err != nil {
+		ctx.Logger().Error("fail to get vault", "error", err)
+	}
+	// As in TryAddTxOutItem, a vault that cannot be read has the default
+	// InactiveVault status.
+	return vault.Status == InactiveVault
 }
 
 // GetBlockOut read the TxOut from kv store

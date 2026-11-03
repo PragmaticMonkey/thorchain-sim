@@ -412,6 +412,10 @@ func (k KVStoreDummy) SetObservedLink(ctx cosmos.Context, _, _ common.TxID) {}
 func (k KVStoreDummy) GetObservedLink(ctx cosmos.Context, inhash common.TxID) []common.TxID {
 	return nil
 }
+func (k KVStoreDummy) SetObservedConsensusLink(_ cosmos.Context, _, _ common.TxID) {}
+func (k KVStoreDummy) GetObservedConsensusLink(_ cosmos.Context, _ common.TxID) []common.TxID {
+	return nil
+}
 func (k KVStoreDummy) SetRefundCleanup(_ cosmos.Context, _ string)          {}
 func (k KVStoreDummy) HasRefundCleanup(_ cosmos.Context, _ string) bool     { return false }
 func (k KVStoreDummy) PruneRefundCleanups(_ cosmos.Context)                 {}
@@ -434,6 +438,8 @@ func (k KVStoreDummy) GetKeygenBlock(_ cosmos.Context, _ int64) (KeygenBlock, er
 func (k KVStoreDummy) SetKeygenBlock(_ cosmos.Context, _ KeygenBlock)          {}
 func (k KVStoreDummy) GetKeygenBlockIterator(_ cosmos.Context) cosmos.Iterator { return nil }
 func (k KVStoreDummy) GetTxOut(_ cosmos.Context, _ int64) (*TxOut, error)      { return nil, kaboom }
+func (k KVStoreDummy) GetParkedOutboundHeight(_ cosmos.Context) (int64, error) { return 0, kaboom }
+func (k KVStoreDummy) SetParkedOutboundHeight(_ cosmos.Context, _ int64)       {}
 
 func (k KVStoreDummy) GetTxOutValue(_ cosmos.Context, _ int64) (cosmos.Uint, cosmos.Uint, error) {
 	return cosmos.ZeroUint(), cosmos.ZeroUint(), kaboom
@@ -644,6 +650,10 @@ func (k KVStoreDummy) SetAdvSwapQueueItem(ctx cosmos.Context, msg MsgSwap) error
 
 func (k KVStoreDummy) SetAdvSwapQueueItemState(ctx cosmos.Context, msg MsgSwap) error { return kaboom }
 func (k KVStoreDummy) GetAdvSwapQueueItemIterator(ctx cosmos.Context) cosmos.Iterator { return nil }
+func (k KVStoreDummy) GetAdvSwapQueueItemIndices(ctx cosmos.Context, txID common.TxID) ([]int, error) {
+	return nil, nil
+}
+
 func (k KVStoreDummy) RemoveAdvSwapQueueItem(ctx cosmos.Context, _ common.TxID, _ int) error {
 	return kaboom
 }

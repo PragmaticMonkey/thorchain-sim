@@ -595,6 +595,7 @@ func (vm *NetworkMgr) migrateFunds(ctx cosmos.Context, mgr Manager) error {
 	txOutDelayMax := mgr.Keeper().GetConfigInt64(ctx, constants.TxOutDelayMax)
 	maxTxOutOffset := mgr.Keeper().GetConfigInt64(ctx, constants.MaxTxOutOffset)
 	staleMigratePendingBlocks := signingTransactionPeriod * constants.StaleMigratePendingSigningPeriodMultiplier
+	staleMigrateHoldBlocks := staleMigratePendingBlocks * constants.StaleMigrateHoldMultiplier
 	// Keep pending outbound accounting in one place because migrateFunds scans both
 	// the normal signing window and explicit stale migrate heights below.
 	processBlockOut := func(blockOut *TxOut) {
@@ -687,6 +688,69 @@ func (vm *NetworkMgr) migrateFunds(ctx cosmos.Context, mgr Manager) error {
 							"txout_height", height,
 							"memo_height", memo.GetBlockHeight(),
 							"chain", toi.Chain)
+						continue
+					}
+					// Votes hold the migration only up to staleMigrateHoldBlocks, so
+					// past that it is replaced whatever they say.
+					observed := false
+					// Only a migration its votes were holding expires with a security
+					// report; one that never had them is replaced as an ordinary retry.
+					if ctx.BlockHeight()-height > staleMigrateHoldBlocks && migrateOutboundObserved(ctx, mgr, vault, blockOut, *toi, height) {
+						// The votes prove a broadcast, not a mined tx: a tx that never
+						// mined (evicted, dropped or reorged out) leaves its inputs
+						// unspent. Stop holding and replace it.
+						ctx.Logger().Error("stale pending migrate txout held too long; replacing",
+							"vault_pubkey", vault.PubKey,
+							"height", height,
+							"age", ctx.BlockHeight()-height,
+							"chain", toi.Chain)
+						eve := NewEventSecurity(common.Tx{
+							Chain:     toi.Chain,
+							ToAddress: toi.ToAddress,
+							Coins:     []common.Coin{toi.Coin},
+							Gas:       toi.MaxGas,
+							Memo:      toi.Memo,
+						}, "stale migrate hold expired; replacing without on-chain evidence")
+						if err = mgr.EventMgr().EmitEvent(ctx, eve); err != nil {
+							ctx.Logger().Error("fail to emit security event", "error", err)
+						}
+						telemetry.IncrCounterWithLabels(
+							[]string{"thornode", "churn", "migration_stale_hold_expired"},
+							float32(1),
+							[]metrics.Label{telemetry.NewLabel("chain", toi.Chain.String())},
+						)
+					} else if ctx.BlockHeight()-height <= staleMigrateHoldBlocks {
+						observed = migrateOutboundObserved(ctx, mgr, vault, blockOut, *toi, height)
+					}
+					if observed {
+						// The vault members already saw this migration spend its inputs.
+						// Replacing it would schedule a migration of funds that are gone;
+						// keep it pending so its observation can still complete it.
+						// This runs every block while held, so report it once per
+						// signing period.
+						if (ctx.BlockHeight()-height-staleMigratePendingBlocks-1)%signingTransactionPeriod != 0 {
+							continue
+						}
+						ctx.Logger().Error("holding stale pending migrate txout: its outbound was observed",
+							"vault_pubkey", vault.PubKey,
+							"height", height,
+							"age", ctx.BlockHeight()-height,
+							"chain", toi.Chain)
+						eve := NewEventSecurity(common.Tx{
+							Chain:     toi.Chain,
+							ToAddress: toi.ToAddress,
+							Coins:     []common.Coin{toi.Coin},
+							Gas:       toi.MaxGas,
+							Memo:      toi.Memo,
+						}, "stale migrate outbound observed but not matched; holding")
+						if err = mgr.EventMgr().EmitEvent(ctx, eve); err != nil {
+							ctx.Logger().Error("fail to emit security event", "error", err)
+						}
+						telemetry.IncrCounterWithLabels(
+							[]string{"thornode", "churn", "migration_stale_held"},
+							float32(1),
+							[]metrics.Label{telemetry.NewLabel("chain", toi.Chain.String())},
+						)
 						continue
 					}
 					ctx.Logger().Info("marking stale pending migrate txout for retry",
@@ -3610,13 +3674,14 @@ func (vm *NetworkMgr) createSwapToOverSolvency(ctx cosmos.Context, mgr Manager, 
 		StreamQuantity:       1, // Execute in 1 swap (all at once)
 		Signer:               reserveAddr,
 		State: &types.SwapState{
-			Interval:   1,
-			Quantity:   1,
-			Count:      0,
-			LastHeight: 0,
-			Deposit:    amount,
-			In:         cosmos.ZeroUint(),
-			Out:        cosmos.ZeroUint(),
+			Interval:         1,
+			Quantity:         1,
+			Count:            0,
+			LastHeight:       0,
+			Deposit:          amount,
+			In:               cosmos.ZeroUint(),
+			Out:              cosmos.ZeroUint(),
+			IntermediateRune: cosmos.ZeroUint(),
 		},
 	}
 

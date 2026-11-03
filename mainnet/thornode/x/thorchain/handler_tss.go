@@ -91,6 +91,18 @@ func (h TssHandler) validate(ctx cosmos.Context, msg *MsgTssPool) error {
 		return fmt.Errorf("only asgard or xmr monovault keygens allowed for tss")
 	}
 
+	if msg.KeygenType == XMRMonovaultKeygen && !msg.IsSuccess() {
+		// One target has exactly one failure voter for this ceremony. Success
+		// fields must not create alternate IDs that repeat the same penalty.
+		if len(msg.Blame) != 1 || len(msg.Blame[0].BlameNodes) != 1 {
+			return cosmos.ErrUnknownRequest("xmr failure requires one blamed member")
+		}
+		if !msg.PoolPubKey.IsEmpty() || !msg.PoolPubKeyEddsa.IsEmpty() ||
+			!msg.PoolPubKeyFrost.IsEmpty() || msg.ObservedMoneroHeight != 0 {
+			return cosmos.ErrUnknownRequest("xmr failure must not contain success fields")
+		}
+	}
+
 	if !msg.PoolPubKeyEddsa.IsEmpty() {
 		if _, err := common.NewPubKey(msg.PoolPubKeyEddsa.String()); err != nil {
 			return cosmos.ErrUnknownRequest(err.Error())
@@ -303,6 +315,17 @@ func canonicalKeygenRoundLabel(round string) string {
 
 func (h TssHandler) handle(ctx cosmos.Context, msg *MsgTssPool) error {
 	ctx.Logger().Info("handler tss", "current version", h.mgr.GetVersion())
+	// Read consensus policy before writes. Halt only Asgard blame penalties:
+	// failure votes, Ready-to-Standby handling and failure events still proceed.
+	// This also protects reports sent before Bifrost observes the reporting halt.
+	haltFailurePenalties := false
+	if msg.KeygenType == AsgardKeygen && !msg.IsSuccess() {
+		halt, err := h.mgr.Keeper().GetMimir(ctx, constants.MimirKeyHaltKeygenFailureReporting)
+		if err != nil {
+			return fmt.Errorf("fail to get keygen failure reporting halt: %w", err)
+		}
+		haltFailurePenalties = halt > 0
+	}
 	blames := make([]string, 0)
 	if len(msg.Blame) > 0 {
 		var failReason string
@@ -374,6 +397,12 @@ func (h TssHandler) handle(ctx cosmos.Context, msg *MsgTssPool) error {
 	}
 	observeSlashPoints := h.mgr.GetConstants().GetInt64Value(constants.ObserveSlashPoints)
 	lackOfObservationPenalty := h.mgr.GetConstants().GetInt64Value(constants.LackOfObservationPenalty)
+	// XMR absence carries no charge for either outcome, so a late report must
+	// not refund unrelated points.
+	penalizeAbsentees := msg.KeygenType.PenalizesLateSigners()
+	// A selective-withholding victim may have a different failure view or
+	// never report. Only quorum-attributed blame is punishable for XMR failure.
+	accountObservation := penalizeAbsentees || msg.IsSuccess()
 	observeFlex := h.mgr.Keeper().GetConfigInt64(ctx, constants.ObservationDelayFlexibility)
 
 	slashCtx := ctx.WithContext(context.WithValue(ctx.Context(), constants.CtxMetricLabels, []metrics.Label{
@@ -404,14 +433,15 @@ func (h TssHandler) handle(ctx cosmos.Context, msg *MsgTssPool) error {
 	}
 
 	if !voter.HasConsensus() {
-		// Slash until 2/3rds consensus.
-		h.mgr.Slasher().IncSlashPoints(slashCtx, observeSlashPoints, msg.Signer)
+		// Slash until 2/3rds consensus when disagreement is attributable.
+		if accountObservation {
+			h.mgr.Slasher().IncSlashPoints(slashCtx, observeSlashPoints, msg.Signer)
+		}
 		return nil
 	}
 
-	if voter.BlockHeight > 0 && (voter.BlockHeight+observeFlex) >= ctx.BlockHeight() {
+	if penalizeAbsentees && voter.BlockHeight > 0 && (voter.BlockHeight+observeFlex) >= ctx.BlockHeight() {
 		// After 2/3rds consensus, only decrement slash points if within the ObservationDelayFlexibility period.
-		// (This is expected to only apply for a failed keygen.)
 		h.mgr.Slasher().DecSlashPoints(slashCtx, lackOfObservationPenalty, msg.Signer)
 	}
 
@@ -421,46 +451,51 @@ func (h TssHandler) handle(ctx cosmos.Context, msg *MsgTssPool) error {
 		voter.BlockHeight = ctx.BlockHeight()
 		h.mgr.Keeper().SetTssVoter(ctx, voter)
 
-		// A list of keygen node accounts isn't readily available,
-		// so (rather than do a KVStore-check GetNodeAccount)
-		// prepare the non-signer AccAddresses manually.
-		signers := voter.GetSigners()
-		var keygenNodeAccAddresses []cosmos.AccAddress
-		for _, member := range msg.PubKeys {
-			pkey, err := common.NewPubKey(member)
-			if err != nil {
-				ctx.Logger().Error("fail to get pub key", "error", err)
-				continue
-			}
-			thorAddr, err := pkey.GetThorAddress()
-			if err != nil {
-				ctx.Logger().Error("fail to get thor address", "error", err)
-				continue
-			}
-			keygenNodeAccAddresses = append(keygenNodeAccAddresses, thorAddr)
-		}
-		var nonSigners []cosmos.AccAddress
-		var signed bool
-		for _, keygenNodeAccAddress := range keygenNodeAccAddresses {
-			signed = false
-			for _, signer := range signers {
-				if keygenNodeAccAddress.Equals(signer) {
-					signed = true
-					break
+		if accountObservation {
+			signers := voter.GetSigners()
+			var nonSigners []cosmos.AccAddress
+			// Absence-exempt keygens need no address conversion or non-signer scan.
+			if penalizeAbsentees {
+				// A list of keygen node accounts isn't readily available,
+				// so (rather than do a KVStore-check GetNodeAccount)
+				// prepare the non-signer AccAddresses manually.
+				var keygenNodeAccAddresses []cosmos.AccAddress
+				for _, member := range msg.PubKeys {
+					pkey, err := common.NewPubKey(member)
+					if err != nil {
+						ctx.Logger().Error("fail to get pub key", "error", err)
+						continue
+					}
+					thorAddr, err := pkey.GetThorAddress()
+					if err != nil {
+						ctx.Logger().Error("fail to get thor address", "error", err)
+						continue
+					}
+					keygenNodeAccAddresses = append(keygenNodeAccAddresses, thorAddr)
+				}
+				var signed bool
+				for _, keygenNodeAccAddress := range keygenNodeAccAddresses {
+					signed = false
+					for _, signer := range signers {
+						if keygenNodeAccAddress.Equals(signer) {
+							signed = true
+							break
+						}
+					}
+
+					if !signed {
+						nonSigners = append(nonSigners, keygenNodeAccAddress)
+					}
 				}
 			}
 
-			if !signed {
-				nonSigners = append(nonSigners, keygenNodeAccAddress)
-			}
+			// As this signer brings the voter to 2/3rds consensus,
+			// increment the signer's slash points like the before-consensus signers,
+			// then refund the signers and apply the applicable absence policy.
+			h.mgr.Slasher().IncSlashPoints(slashCtx, observeSlashPoints, msg.Signer)
+			h.mgr.Slasher().DecSlashPoints(slashCtx, observeSlashPoints, signers...)
+			h.mgr.Slasher().IncSlashPoints(slashCtx, lackOfObservationPenalty, nonSigners...)
 		}
-
-		// As this signer brings the voter to 2/3rds consensus,
-		// increment the signer's slash points like the before-consensus signers,
-		// then decrement all the signers' slash points and increment the non-signers' slash points.
-		h.mgr.Slasher().IncSlashPoints(slashCtx, observeSlashPoints, msg.Signer)
-		h.mgr.Slasher().DecSlashPoints(slashCtx, observeSlashPoints, signers...)
-		h.mgr.Slasher().IncSlashPoints(slashCtx, lackOfObservationPenalty, nonSigners...)
 
 		// Do the below only for a non-success message upon 2/3rds consensus.
 		if !msg.IsSuccess() {
@@ -531,6 +566,9 @@ func (h TssHandler) handle(ctx cosmos.Context, msg *MsgTssPool) error {
 						},
 					)
 
+					if haltFailurePenalties {
+						continue
+					}
 					if na.Status == NodeActive {
 						failedKeygenSlashCtx := ctx.WithContext(context.WithValue(ctx.Context(), constants.CtxMetricLabels, []metrics.Label{
 							telemetry.NewLabel("reason", "failed_keygen"),
@@ -600,7 +638,7 @@ func (h TssHandler) handle(ctx cosmos.Context, msg *MsgTssPool) error {
 	// when keygen success
 	if msg.IsSuccess() {
 		// Separately from the usual consensus-agreement slash points,
-		// those who haven't agreed with a consensus success message incur FailKeygenSlashPoints until agreement.
+		// keygen types that penalize absent success reporters charge until agreement.
 		judgeLateSigner(ctx, h.mgr, msg, &voter)
 
 		// Finalize once at least len(PubKeys) - MaxAbsentKeygenReporters members have reported
@@ -939,20 +977,19 @@ func (h TssHandler) rotateReadyKeygenVaultFamilies(ctx cosmos.Context, keygenBlo
 	return nil
 }
 
-// judgeLateSigner penalises keygen members that have not agreed with a
-// consensus success message and releases them once they do.
-//
-// It takes the voter by pointer and mutates MajorityConsensusBlockHeight on the
-// caller's voter so the vault-finalize SetTssVoter in handle() persists the
-// field instead of re-writing a stale zero copy over it. That persistence is
-// what makes the late-signer release branch (MajorityConsensusBlockHeight > 0)
-// reachable. Previously the field was set on a by-value copy and clobbered by
-// the finalize SetTssVoter, so an honest member whose success report landed one
-// block after consensus stayed jailed for JailTimeKeygen and every later report
-// re-jailed the remaining absentees (issue #3092, defect 2).
+// judgeLateSigner records success consensus and applies the keygen type's
+// absent-reporter policy. Mutating the caller's voter preserves the consensus
+// marker across vault finalization and later reports.
 func judgeLateSigner(ctx cosmos.Context, mgr Manager, msg *MsgTssPool, voter *TssVoter) {
-	// if the voter doesn't reach 2/3 majority consensus , this method should not take any actions
 	if !voter.HasConsensus() || !msg.IsSuccess() {
+		return
+	}
+	firstConsensus := voter.MajorityConsensusBlockHeight <= 0
+	if firstConsensus {
+		voter.MajorityConsensusBlockHeight = ctx.BlockHeight()
+		mgr.Keeper().SetTssVoter(ctx, *voter)
+	}
+	if !msg.KeygenType.PenalizesLateSigners() {
 		return
 	}
 	slashPoints := mgr.GetConstants().GetInt64Value(constants.FailKeygenSlashPoints)
@@ -960,32 +997,19 @@ func judgeLateSigner(ctx cosmos.Context, mgr Manager, msg *MsgTssPool, voter *Ts
 		telemetry.NewLabel("reason", "failed_observe_tss_pool"),
 	}))
 
-	// when voter already has 2/3 majority signers , restore current message signer's slash points
-	if voter.MajorityConsensusBlockHeight > 0 {
+	if !firstConsensus {
 		mgr.Slasher().DecSlashPoints(slashCtx, slashPoints, msg.Signer)
-		// XMR monovault keygen is slash-only and never jails, so it must not
-		// release any jail. The jail reason is a generic string not tied to a
-		// keygen ID, so a late XMR report could otherwise clear a "failed to vote
-		// keygen in time" jail imposed by a different (e.g. Asgard) keygen in a
-		// shared block. For other keygen types only lift the keygen-vote jail this
-		// path imposed. This protects a later, longer jail with a different
-		// reason that replaced the keygen-vote sentence. Jail stores only one
-		// sentence, so it cannot preserve a shorter overlapping sentence that
-		// SetNodeAccountJail already replaced or ignored.
-		if msg.KeygenType.JailsLateSigners() {
-			if jail, jerr := mgr.Keeper().GetNodeAccountJail(ctx, msg.Signer); jerr != nil {
-				ctx.Logger().Error("fail to get node account jail", "node address", msg.Signer, "error", jerr)
-			} else if jail.Reason == jailReasonFailedToVoteKeygen {
-				if err := mgr.Keeper().ReleaseNodeAccountFromJail(ctx, msg.Signer); err != nil {
-					ctx.Logger().Error("fail to release node account from jail", "node address", msg.Signer, "error", err)
-				}
+		// Release only the keygen-vote jail this policy imposed, preserving
+		// a later sentence with a different reason.
+		if jail, jerr := mgr.Keeper().GetNodeAccountJail(ctx, msg.Signer); jerr != nil {
+			ctx.Logger().Error("fail to get node account jail", "node address", msg.Signer, "error", jerr)
+		} else if jail.Reason == jailReasonFailedToVoteKeygen {
+			if err := mgr.Keeper().ReleaseNodeAccountFromJail(ctx, msg.Signer); err != nil {
+				ctx.Logger().Error("fail to release node account from jail", "node address", msg.Signer, "error", err)
 			}
 		}
 		return
 	}
-
-	voter.MajorityConsensusBlockHeight = ctx.BlockHeight()
-	mgr.Keeper().SetTssVoter(ctx, *voter)
 	for _, member := range msg.PubKeys {
 		pkey, err := common.NewPubKey(member)
 		if err != nil {
@@ -997,21 +1021,8 @@ func judgeLateSigner(ctx cosmos.Context, mgr Manager, msg *MsgTssPool, voter *Ts
 			ctx.Logger().Error("fail to get thor address", "error", err)
 			continue
 		}
-		// whoever is in the keygen list , but didn't broadcast MsgTssPool
 		if !voter.HasSigned(thorAddr) {
 			mgr.Slasher().IncSlashPoints(slashCtx, slashPoints, thorAddr)
-			// XMR monovault keygen runs at large scale (~95 members), where
-			// per-round timeout skew leaves honest members briefly behind
-			// through no fault of their own. Removing them from the active set
-			// for JailTimeKeygen (~7h) can drop a small active set below quorum,
-			// so for this keygen type accrue slash points only and do not jail.
-			// Other keygen types keep the jail penalty. Members that report the
-			// success late still get these slash points refunded by the release
-			// branch above.
-			if !msg.KeygenType.JailsLateSigners() {
-				continue
-			}
-			// go to jail
 			jailTime := mgr.GetConstants().GetInt64Value(constants.JailTimeKeygen)
 			releaseHeight := ctx.BlockHeight() + jailTime
 			reason := jailReasonFailedToVoteKeygen

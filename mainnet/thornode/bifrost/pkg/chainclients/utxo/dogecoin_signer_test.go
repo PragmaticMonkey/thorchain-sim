@@ -453,3 +453,22 @@ func (s *DogecoinSignerSuite) TestFloatToInt(c *C) {
 	actual2 := int64(i1) + int64(i2)
 	c.Assert(actual2, Equals, expectedInt64)
 }
+
+func (s *DogecoinSignerSuite) TestSignTxDestinationNetwork(c *C) {
+	params := s.client.getChainCfgDOGE()
+	pkh, err := dogutil.NewAddressPubKeyHash(make([]byte, 20), params)
+	c.Assert(err, IsNil)
+	sh, err := dogutil.NewAddressScriptHashFromHash(make([]byte, 20), params)
+	c.Assert(err, IsNil)
+	wpkh, err := dogutil.NewAddressWitnessPubKeyHash(make([]byte, 20), params)
+	c.Assert(err, IsNil)
+	wsh, err := dogutil.NewAddressWitnessScriptHash(make([]byte, 32), params)
+	c.Assert(err, IsNil)
+	checkSignerDestinations(c, s.client, []signerDestinationCase{
+		{"P2PKH", pkh.String(), true},
+		{"P2SH", sh.String(), true},
+		{"same-network P2WPKH is unsupported", wpkh.String(), false},
+		{"same-network P2WSH is unsupported", wsh.String(), false},
+		{"uppercase P2WPKH is unsupported", strings.ToUpper(wpkh.String()), false},
+	})
+}

@@ -3,9 +3,16 @@ package thorchain
 import (
 	"errors"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 
+	sdklog "cosmossdk.io/log"
+	"cosmossdk.io/store"
+	storemetrics "cosmossdk.io/store/metrics"
+	storetypes "cosmossdk.io/store/types"
 	"github.com/blang/semver"
+	dbm "github.com/cosmos/cosmos-db"
 	se "github.com/cosmos/cosmos-sdk/types/errors"
 	"gopkg.in/check.v1"
 	. "gopkg.in/check.v1"
@@ -60,6 +67,485 @@ func (k *TestObservedTxInValidateKeeper) SetNodeAccount(_ cosmos.Context, na Nod
 }
 
 var _ = Suite(&HandlerObservedTxInSuite{})
+
+func setupS21RefundFixture(c *C) (handlerTestWrapper, ObservedTx, common.Address) {
+	w := getHandlerTestWrapper(c, 12345, true, false)
+	pool := NewPool()
+	pool.Asset = common.XMRAsset
+	pool.Status = PoolAvailable
+	pool.BalanceRune = cosmos.NewUint(200000 * common.One)
+	pool.BalanceAsset = cosmos.NewUint(300000 * common.One)
+	pool.LPUnits = cosmos.NewUint(200000 * common.One)
+	c.Assert(w.keeper.SetPool(w.ctx, pool), IsNil)
+	c.Assert(w.keeper.SaveNetworkFee(w.ctx, common.XMRChain, NewNetworkFee(common.XMRChain, 10000, 10000)), IsNil)
+	w.keeper.SetMimir(w.ctx, constants.EnableMemolessOutbound.String(), 0)
+	w.keeper.SetMimir(w.ctx, constants.MultipleAffiliatesMaxCount.String(), 1)
+	vault := NewVaultV2(1, ActiveVault, AsgardVault, GetRandomPubKey(), common.Chains{common.XMRChain}.Strings(), nil, GetRandomEd25519PubKey())
+	vault.PubKeyFrost = GetRandomEd25519PubKey()
+	vault.AddFunds(common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(50000*common.One))))
+	c.Assert(w.keeper.SetVault(w.ctx, vault), IsNil)
+	tx := NewObservedTx(GetRandomTx(), 3673000, vault.PubKey, 3673000)
+	tx.XmrMinedHeight = tx.BlockHeight
+	tx.Tx.Chain = common.XMRChain
+	tx.Tx.Coins = common.NewCoins(common.NewCoin(common.XMRAsset, cosmos.NewUint(20000*common.One)))
+	tx.Tx.Gas = common.Gas{common.NewCoin(common.XMRAsset, cosmos.NewUint(1))}
+	var err error
+	tx.Tx.ToAddress, err = vault.GetAddress(common.XMRChain)
+	c.Assert(err, IsNil)
+	tx.Tx.FromAddress, err = common.NewAddress(common.XMRUnknownSenderAddress(tx.Tx.ID.String(), tx.Tx.ToAddress.String()))
+	c.Assert(err, IsNil)
+	refund := common.Address(common.XMRSeededDummyAddress('8', []byte("s21-refund-recipient")))
+	voter := NewObservedTxVoter(tx.Tx.ID, ObservedTxs{tx})
+	voter.Tx = tx
+	voter.Height = w.ctx.BlockHeight()
+	voter.FinalisedHeight = w.ctx.BlockHeight()
+	w.keeper.SetObservedTxInVoter(w.ctx, voter)
+	return w, tx, refund
+}
+
+func (s *HandlerObservedTxInSuite) TestS21AddWithoutRefundUsesStagedAddress(c *C) {
+	w, tx, assetAddress := setupS21RefundFixture(c)
+	w.activeNodeAccount.Bond = cosmos.NewUint(1000000 * common.One)
+	c.Assert(w.keeper.SetNodeAccount(w.ctx, w.activeNodeAccount), IsNil)
+	runeAddress := GetRandomTHORAddress()
+	lp, err := w.keeper.GetLiquidityProvider(w.ctx, common.XMRAsset, runeAddress)
+	c.Assert(err, IsNil)
+	lp.RuneAddress = runeAddress
+	lp.AssetAddress = assetAddress
+	lp.PendingRune = cosmos.NewUint(20000 * common.One)
+	lp.PendingTxID = GetRandomTxHash()
+	w.keeper.SetLiquidityProvider(w.ctx, lp)
+	pool, err := w.keeper.GetPool(w.ctx, common.XMRAsset)
+	c.Assert(err, IsNil)
+	pool.PendingInboundRune = lp.PendingRune
+	c.Assert(w.keeper.SetPool(w.ctx, pool), IsNil)
+	tx.Tx.Memo = fmt.Sprintf("+:XMR.XMR:%s", runeAddress)
+	parsed, err := ParseMemoWithTHORNames(w.ctx, w.keeper, tx.Tx.Memo)
+	c.Assert(err, IsNil)
+	c.Check(parsed.GetRefundAddress().IsEmpty(), Equals, true)
+	msg, err := processOneTxIn(w.ctx, w.keeper, tx, w.activeNodeAccount.NodeAddress)
+	c.Assert(err, IsNil)
+	_, err = NewAddLiquidityHandler(w.mgr).Run(w.ctx, msg)
+	c.Assert(err, IsNil)
+	updated, err := w.keeper.GetLiquidityProvider(w.ctx, common.XMRAsset, runeAddress)
+	c.Assert(err, IsNil)
+	c.Check(updated.Units.GT(cosmos.ZeroUint()), Equals, true)
+	c.Check(updated.PendingRune.IsZero(), Equals, true)
+	c.Check(updated.PendingAsset.IsZero(), Equals, true)
+	c.Check(updated.AssetAddress.Equals(assetAddress), Equals, true)
+}
+
+func (s *HandlerObservedTxInSuite) TestS21NativeSynthRefundKeepsSourceSender(c *C) {
+	w, tx, _ := setupS21RefundFixture(c)
+	sender, memoRefund := GetRandomTHORAddress(), GetRandomTHORAddress()
+	coin := common.NewCoin(common.XMRAsset.GetSyntheticAsset(), cosmos.NewUint(20000*common.One))
+	c.Assert(w.keeper.MintToModule(w.ctx, ModuleName, coin), IsNil)
+	tx.Tx.Chain = common.THORChain
+	tx.Tx.FromAddress = sender
+	tx.Tx.Coins = common.NewCoins(coin)
+	tx.Tx.Memo = fmt.Sprintf("=:THOR.RUNE:%s/%s:0:a/b:1/1", GetRandomTHORAddress(), memoRefund)
+	_, err := ParseMemoWithTHORNames(w.ctx, w.keeper, tx.Tx.Memo)
+	c.Assert(err, NotNil)
+	c.Assert(refundTx(w.ctx, tx, w.mgr, CodeInvalidMemo, "native synth control", ModuleName), IsNil)
+	// The layer-one asset needs an explicit address, but the native synthetic
+	// coin's actual refund chain can recover its sender and must retain it.
+	senderAcc, err := sender.AccAddress()
+	c.Assert(err, IsNil)
+	memoAcc, err := memoRefund.AccAddress()
+	c.Assert(err, IsNil)
+	coinSender := w.keeper.GetBalance(w.ctx, senderAcc).AmountOf(coin.Asset.Native())
+	coinMemo := w.keeper.GetBalance(w.ctx, memoAcc).AmountOf(coin.Asset.Native())
+	c.Check(coinSender.IsPositive(), Equals, true)
+	c.Check(coinMemo.IsZero(), Equals, true)
+}
+
+func (s *HandlerObservedTxInSuite) TestS21RefundRecoveryRegardlessOfReason(c *C) {
+	for _, malformed := range []string{
+		"=:THOR.RUNE:%s/%s:0:a/b:1/1",
+		"=:THOR.RUNE:%s/%s:0:a/b:1/2/3",
+		"=:THOR.RUNE:%s/%s:0:a:10001",
+		"=:THOR.RUNE:%s/%s:0/invalid/1",
+		"+:XMR.XMR:%s/%s::10001",
+	} {
+		for _, code := range []uint32{CodeInvalidMemo, CodeInvalidVault, se.ErrUnauthorized.ABCICode()} {
+			w, tx, refund := setupS21RefundFixture(c)
+			tx.Tx.Memo = fmt.Sprintf(malformed, GetRandomTHORAddress().String(), refund.String())
+			_, err := ParseMemoWithTHORNames(w.ctx, w.keeper, tx.Tx.Memo)
+			c.Assert(err, NotNil, Commentf("%s", tx.Tx.Memo))
+			c.Assert(refundTx(w.ctx, tx, w.mgr, code, "s21 original reason", ""), IsNil)
+			c.Assert(refundTx(w.ctx, tx, w.mgr, code, "s21 original reason", ""), IsNil)
+			voter, err := w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+			c.Assert(err, IsNil)
+			c.Assert(voter.Actions, HasLen, 1, Commentf("%s / code %d", tx.Tx.Memo, code))
+			action := voter.Actions[0]
+			c.Check(action.ToAddress.Equals(refund), Equals, true)
+			c.Check(action.GetMemo(), Equals, NewRefundMemo(tx.Tx.ID).String())
+			c.Check(action.Memo, Equals, action.GetMemo())
+			c.Check(action.InHash.Equals(tx.Tx.ID), Equals, true)
+			c.Check(action.Coin.Amount.GT(cosmos.ZeroUint()), Equals, true)
+			c.Check(action.Coin.Amount.LT(tx.Tx.Coins[0].Amount), Equals, true)
+			blockOut, err := w.keeper.GetTxOut(w.ctx, voter.OutboundHeight)
+			c.Assert(err, IsNil)
+			c.Assert(blockOut.TxArray, HasLen, 1)
+			for _, event := range w.ctx.EventManager().Events() {
+				c.Check(event.Type == "donate", Equals, false)
+				if event.Type == "refund" {
+					for _, attr := range event.Attributes {
+						if attr.Key == "reason" {
+							c.Check(attr.Value, Equals, "s21 original reason")
+						}
+						if attr.Key == "code" {
+							c.Check(attr.Value, Equals, fmt.Sprint(code))
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func (s *HandlerObservedTxInSuite) TestS21RecoveryDoesNotRefundCleanedCoins(c *C) {
+	for _, reason := range []string{"failed_refund_unknown_sender", "failed_refund"} {
+		w, tx, refund := setupS21RefundFixture(c)
+		tx.Tx.Memo = fmt.Sprintf("=:THOR.RUNE:%s/%s:0:a/b:1/1", GetRandomTHORAddress(), refund)
+		voter, err := w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+		c.Assert(err, IsNil)
+		voter.Tx = tx
+		w.keeper.SetObservedTxInVoter(w.ctx, voter)
+		toi := TxOutItem{Chain: common.XMRChain, Coin: tx.Tx.Coins[0], InHash: tx.Tx.ID, Memo: NewRefundMemo(tx.Tx.ID).String()}
+		// This is the terminal accounting outcome of the old lost-refund path
+		// or a failed enqueue. A new binary must not pay the same coins again.
+		unrefundableCoinCleanup(w.ctx, w.mgr, toi, reason)
+		poolBefore, err := w.keeper.GetPool(w.ctx, common.XMRAsset)
+		c.Assert(err, IsNil)
+		c.Check(w.keeper.HasRefundCleanup(w.ctx, refundCleanupKey(toi, reason)), Equals, true)
+		c.Assert(refundTx(w.ctx, tx, w.mgr, CodeInvalidMemo, "s21 retry", ""), IsNil)
+		voter, err = w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+		c.Assert(err, IsNil)
+		c.Check(voter.Actions, HasLen, 0)
+		poolAfter, err := w.keeper.GetPool(w.ctx, common.XMRAsset)
+		c.Assert(err, IsNil)
+		c.Check(poolAfter.BalanceAsset.Equal(poolBefore.BalanceAsset), Equals, true)
+	}
+}
+
+func (s *HandlerObservedTxInSuite) TestS21CleanupBlocksParsedRefundAndSenderRetry(c *C) {
+	for _, useMemoRefund := range []bool{true, false} {
+		w, tx, refund := setupS21RefundFixture(c)
+		asset := common.XMRAsset
+		if useMemoRefund {
+			tx.Tx.Memo = fmt.Sprintf("=:THOR.RUNE:%s/%s", GetRandomTHORAddress(), refund)
+			_, err := ParseMemoWithTHORNames(w.ctx, w.keeper, tx.Tx.Memo)
+			c.Assert(err, IsNil)
+		} else {
+			asset = common.BTCAsset
+			tx.Tx.Chain = common.BTCChain
+			tx.Tx.FromAddress = GetRandomBTCAddress()
+			tx.Tx.Coins = common.NewCoins(common.NewCoin(asset, tx.Tx.Coins[0].Amount))
+			tx.Tx.Gas = common.Gas{common.NewCoin(asset, cosmos.NewUint(1))}
+			tx.Tx.Memo = "not-a-memo"
+			refund = tx.Tx.FromAddress
+			_, err := ParseMemoWithTHORNames(w.ctx, w.keeper, tx.Tx.Memo)
+			c.Assert(err, NotNil)
+			pool, err := w.keeper.GetPool(w.ctx, common.XMRAsset)
+			c.Assert(err, IsNil)
+			pool.Asset = asset
+			c.Assert(w.keeper.SetPool(w.ctx, pool), IsNil)
+			c.Assert(w.keeper.SaveNetworkFee(w.ctx, common.BTCChain, NewNetworkFee(common.BTCChain, 250, 10)), IsNil)
+		}
+		funded, err := w.keeper.GetVault(w.ctx, tx.ObservedPubKey)
+		c.Assert(err, IsNil)
+		funded.Chains = common.Chains{asset.GetChain()}.Strings()
+		funded.Coins = common.NewCoins(common.NewCoin(asset, cosmos.NewUint(50000*common.One)))
+		tx.Tx.ToAddress, err = funded.GetAddress(asset.GetChain())
+		c.Assert(err, IsNil)
+		voter, err := w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+		c.Assert(err, IsNil)
+		voter.Tx = tx
+		w.keeper.SetObservedTxInVoter(w.ctx, voter)
+		drained := funded
+		drained.Coins = nil
+		c.Assert(w.keeper.SetVault(w.ctx, drained), IsNil)
+		poolBefore, err := w.keeper.GetPool(w.ctx, asset)
+		c.Assert(err, IsNil)
+		// A real enqueue failure disposes of the coins without adding an action.
+		c.Assert(refundTx(w.ctx, tx, w.mgr, CodeSwapFail, "s21 failed enqueue", ""), IsNil)
+		toi := TxOutItem{Chain: asset.GetChain(), Coin: tx.Tx.Coins[0], InHash: tx.Tx.ID, Memo: NewRefundMemo(tx.Tx.ID).String()}
+		c.Assert(w.keeper.HasRefundCleanup(w.ctx, refundCleanupKey(toi, "failed_refund")), Equals, true)
+		voter, err = w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+		c.Assert(err, IsNil)
+		c.Assert(voter.Actions, HasLen, 0)
+		donated, err := w.keeper.GetPool(w.ctx, asset)
+		c.Assert(err, IsNil)
+		c.Assert(donated.BalanceAsset.Equal(poolBefore.BalanceAsset.Add(tx.Tx.Coins[0].Amount)), Equals, true)
+		c.Assert(w.keeper.SetVault(w.ctx, funded), IsNil)
+		retryCtx := w.ctx.WithBlockHeight(w.ctx.BlockHeight() + 1)
+		// Exercise a defensive direct retry; handler replay is tested separately.
+		for i := 0; i < 2; i++ {
+			c.Assert(refundTx(retryCtx, tx, w.mgr, CodeSwapFail, "s21 retry after cleanup", ""), IsNil)
+		}
+		voter, err = w.keeper.GetObservedTxInVoter(retryCtx, tx.Tx.ID)
+		c.Assert(err, IsNil)
+		c.Check(voter.Actions, HasLen, 0, Commentf("memo refund: %v", useMemoRefund))
+		afterRetry, err := w.keeper.GetPool(retryCtx, asset)
+		c.Assert(err, IsNil)
+		c.Check(afterRetry.BalanceAsset.Equal(donated.BalanceAsset), Equals, true)
+		// The funded vault can still refund another inbound with no cleanup marker.
+		control := tx
+		control.Tx.ID = GetRandomTx().ID
+		controlVoter := NewObservedTxVoter(control.Tx.ID, ObservedTxs{control})
+		controlVoter.Tx = control
+		w.keeper.SetObservedTxInVoter(retryCtx, controlVoter)
+		c.Assert(refundTx(retryCtx, control, w.mgr, CodeSwapFail, "s21 uncleaned control", ""), IsNil)
+		controlVoter, err = w.keeper.GetObservedTxInVoter(retryCtx, control.Tx.ID)
+		c.Assert(err, IsNil)
+		c.Assert(controlVoter.Actions, HasLen, 1)
+		c.Check(controlVoter.Actions[0].ToAddress.Equals(refund), Equals, true)
+	}
+}
+
+func (s *HandlerObservedTxInSuite) TestS21LegacyCleanupRemainsTerminalAfterMarkerExpiry(c *C) {
+	w, tx, refund := setupS21RefundFixture(c)
+	tx.XmrMinedHeight = tx.BlockHeight
+	vault, err := w.keeper.GetVault(w.ctx, tx.ObservedPubKey)
+	c.Assert(err, IsNil)
+	tx.ObservedPubKey = vault.PubKeyFrost
+	tx.Tx.Memo = fmt.Sprintf("=:THOR.RUNE:%s/%s:0:a/b:1/1", GetRandomTHORAddress(), refund)
+	selected := tx
+	selected.Signers = []string{w.activeNodeAccount.NodeAddress.String()}
+	voter := NewObservedTxVoter(tx.Tx.ID, ObservedTxs{selected})
+	voter.Tx = selected
+	voter.Height = w.ctx.BlockHeight()
+	voter.FinalisedHeight = w.ctx.BlockHeight()
+	w.keeper.SetObservedTxInVoter(w.ctx, voter)
+	toi := TxOutItem{Chain: common.XMRChain, Coin: tx.Tx.Coins[0], InHash: tx.Tx.ID, Memo: NewRefundMemo(tx.Tx.ID).String()}
+	unrefundableCoinCleanup(w.ctx, w.mgr, toi, "failed_refund_unknown_sender")
+	poolBefore, err := w.keeper.GetPool(w.ctx, common.XMRAsset)
+	c.Assert(err, IsNil)
+	// The existing cleanup retention is about 30 days. The durable voter still
+	// prevents re-execution after that marker expires; S21 adds no history sweep.
+	ctx := w.ctx.WithBlockHeight(w.ctx.BlockHeight() + 432001)
+	c.Check(w.keeper.HasRefundCleanup(ctx, refundCleanupKey(toi, "failed_refund_unknown_sender")), Equals, false)
+	_, err = NewObservedTxInHandler(w.mgr).Run(ctx, NewMsgObservedTxIn(ObservedTxs{tx}, w.activeNodeAccount.NodeAddress))
+	c.Assert(err, IsNil)
+	stored, err := w.keeper.GetObservedTxInVoter(ctx, tx.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Check(stored.Actions, HasLen, 0)
+	poolAfter, err := w.keeper.GetPool(ctx, common.XMRAsset)
+	c.Assert(err, IsNil)
+	c.Check(poolAfter.BalanceAsset.Equal(poolBefore.BalanceAsset), Equals, true)
+}
+
+func (s *HandlerObservedTxInSuite) TestS21ParsedIntegratedRefundUnchanged(c *C) {
+	w, tx, _ := setupS21RefundFixture(c)
+	refund := common.Address("4CdvgtrwKjggnkXTAXRu7peYZruMJNii9EHrneXZie344btcwjvbzMbDvRcXvC4h4667vpwhdQWwPivq8ZfVPsGJeEvzNowpChm17H3MqL")
+	tx.Tx.Memo = fmt.Sprintf("=:THOR.RUNE:%s/%s", GetRandomTHORAddress(), refund)
+	_, err := ParseMemoWithTHORNames(w.ctx, w.keeper, tx.Tx.Memo)
+	c.Assert(err, IsNil)
+	c.Assert(common.XMRChain.ValidateRefundAddress(refund), NotNil)
+	c.Assert(refundTx(w.ctx, tx, w.mgr, CodeInvalidMemo, "parsed control", ""), IsNil)
+	voter, err := w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Assert(voter.Actions, HasLen, 1)
+	c.Check(voter.Actions[0].ToAddress.Equals(refund), Equals, true)
+}
+
+func (s *HandlerObservedTxInSuite) TestS21RecoveredRefundOutboundCompletesOnce(c *C) {
+	w, tx, refund := setupS21RefundFixture(c)
+	tx.Tx.Memo = fmt.Sprintf("=:THOR.RUNE:%s/%s:0:a/b:1/1", GetRandomTHORAddress(), refund)
+	voter, err := w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+	c.Assert(err, IsNil)
+	voter.Tx = tx
+	w.keeper.SetObservedTxInVoter(w.ctx, voter)
+	vaultBefore, err := w.keeper.GetVault(w.ctx, tx.ObservedPubKey)
+	c.Assert(err, IsNil)
+	c.Assert(refundTx(w.ctx, tx, w.mgr, CodeInvalidMemo, "completion fixture", ""), IsNil)
+	voter, err = w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Assert(voter.Actions, HasLen, 1)
+	action := voter.Actions[0]
+	ctx := w.ctx.WithBlockHeight(voter.OutboundHeight + 1)
+	outHash := GetRandomTxHash()
+	gas := common.NewCoin(common.XMRAsset, cosmos.NewUint(1))
+	observed := NewObservedTx(common.NewTx(outHash, tx.Tx.ToAddress, refund, common.NewCoins(action.Coin), common.Gas{gas}, action.GetMemo()), 3673001, action.VaultPubKeyFrost, 3673001)
+	observed.XmrTxKey = strings.Repeat("0", 63) + "1"
+	handler := NewObservedTxOutHandler(w.mgr)
+	for i := 0; i < 2; i++ {
+		_, err = handler.Run(ctx, NewMsgObservedTxOut(ObservedTxs{observed}, w.activeNodeAccount.NodeAddress))
+		c.Assert(err, IsNil)
+	}
+	voter, err = w.keeper.GetObservedTxInVoter(ctx, tx.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Check(voter.IsDone(), Equals, true)
+	c.Check(voter.OutTxs, HasLen, 1)
+	blockOut, err := w.keeper.GetTxOut(ctx, voter.OutboundHeight)
+	c.Assert(err, IsNil)
+	c.Assert(blockOut.TxArray, HasLen, 1)
+	c.Check(blockOut.TxArray[0].OutHash.Equals(outHash), Equals, true)
+	vaultAfter, err := w.keeper.GetVault(ctx, tx.ObservedPubKey)
+	c.Assert(err, IsNil)
+	expected := vaultBefore.GetCoin(common.XMRAsset).Amount.Sub(action.Coin.Amount).Sub(gas.Amount)
+	c.Check(vaultAfter.GetCoin(common.XMRAsset).Amount.Equal(expected), Equals, true)
+	c.Assert(refundTx(ctx, tx, w.mgr, CodeInvalidMemo, "completed retry", ""), IsNil)
+	afterRetry, err := w.keeper.GetObservedTxInVoter(ctx, tx.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Check(afterRetry.Actions, HasLen, 1)
+}
+
+func (s *HandlerObservedTxInSuite) TestS21RejectedRecoveryKeepsCleanup(c *C) {
+	integrated := "4CdvgtrwKjggnkXTAXRu7peYZruMJNii9EHrneXZie344btcwjvbzMbDvRcXvC4h4667vpwhdQWwPivq8ZfVPsGJeEvzNowpChm17H3MqL"
+	valid := common.XMRSeededDummyAddress('8', []byte("s21-invalid-controls"))
+	for _, refundField := range []string{
+		"", "invalid", valid[:94], integrated, common.XMRSeededDummyAddress('C', []byte("s21-featured")),
+		valid + "/" + valid, " " + valid, GetRandomETHAddress().String(), "s21refund",
+	} {
+		w, tx, _ := setupS21RefundFixture(c)
+		tx.Tx.Memo = fmt.Sprintf("=:THOR.RUNE:%s/%s:0:a/b:1/1", GetRandomTHORAddress(), refundField)
+		voter, err := w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+		c.Assert(err, IsNil)
+		voter.Tx = tx
+		w.keeper.SetObservedTxInVoter(w.ctx, voter)
+		poolBefore, err := w.keeper.GetPool(w.ctx, common.XMRAsset)
+		c.Assert(err, IsNil)
+		for i := 0; i < 2; i++ {
+			c.Assert(refundTx(w.ctx, tx, w.mgr, CodeInvalidMemo, "rejected recovery", ""), IsNil)
+		}
+		voter, err = w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+		c.Assert(err, IsNil)
+		c.Check(voter.Actions, HasLen, 0, Commentf("%s", refundField))
+		poolAfter, err := w.keeper.GetPool(w.ctx, common.XMRAsset)
+		c.Assert(err, IsNil)
+		c.Check(poolAfter.BalanceAsset.Equal(poolBefore.BalanceAsset.Add(tx.Tx.Coins[0].Amount)), Equals, true)
+	}
+}
+
+func (s *HandlerObservedTxInSuite) TestS21OtherChainRefundsUseSenderOnParseFailure(c *C) {
+	for _, asset := range []common.Asset{common.BTCAsset, common.ETHAsset} {
+		w, tx, _ := setupS21RefundFixture(c)
+		chain := asset.GetChain()
+		pool := NewPool()
+		pool.Asset = asset
+		pool.Status = PoolAvailable
+		pool.BalanceRune = cosmos.NewUint(200000 * common.One)
+		pool.BalanceAsset = cosmos.NewUint(300000 * common.One)
+		pool.LPUnits = cosmos.NewUint(200000 * common.One)
+		c.Assert(w.keeper.SetPool(w.ctx, pool), IsNil)
+		c.Assert(w.keeper.SaveNetworkFee(w.ctx, chain, NewNetworkFee(chain, 1000, 10)), IsNil)
+		vault, err := w.keeper.GetVault(w.ctx, tx.ObservedPubKey)
+		c.Assert(err, IsNil)
+		vault.Chains = append(vault.Chains, chain.String())
+		vault.AddFunds(common.NewCoins(common.NewCoin(asset, cosmos.NewUint(50000*common.One))))
+		c.Assert(w.keeper.SetVault(w.ctx, vault), IsNil)
+		sender, memoRefund := GetRandomBTCAddress(), GetRandomBTCAddress()
+		if chain.Equals(common.ETHChain) {
+			sender, memoRefund = GetRandomETHAddress(), GetRandomETHAddress()
+		}
+		tx.Tx.Chain = chain
+		tx.Tx.Coins = common.NewCoins(common.NewCoin(asset, cosmos.NewUint(20000*common.One)))
+		tx.Tx.Gas = common.Gas{common.NewCoin(asset, cosmos.NewUint(1))}
+		tx.Tx.FromAddress = sender
+		tx.Tx.Memo = fmt.Sprintf("=:THOR.RUNE:%s/%s:0:a/b:1/1", GetRandomTHORAddress(), memoRefund)
+		c.Assert(refundTx(w.ctx, tx, w.mgr, CodeInvalidMemo, "other chain control", ""), IsNil)
+		voter, err := w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+		c.Assert(err, IsNil)
+		c.Assert(voter.Actions, HasLen, 1)
+		c.Check(voter.Actions[0].ToAddress.Equals(sender), Equals, true)
+		c.Check(voter.Actions[0].ToAddress.Equals(memoRefund), Equals, false)
+	}
+}
+
+func (s *HandlerObservedTxInSuite) TestS21InboundRecoverySurvivesStoreReload(c *C) {
+	w, tx, refund := setupS21RefundFixture(c)
+	tx.XmrMinedHeight = tx.BlockHeight
+	// The shared fixture mounts every IAVL store on one unprefixed database.
+	// Copy its state into independently namespaced stores before committing.
+	original, ok := w.ctx.MultiStore().(interface {
+		storetypes.CommitMultiStore
+		StoreKeysByName() map[string]storetypes.StoreKey
+	})
+	c.Assert(ok, Equals, true)
+	keys := original.StoreKeysByName()
+	names := make([]string, 0, len(keys))
+	for name := range keys {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	restorable := store.NewCommitMultiStore(dbm.NewMemDB(), sdklog.NewNopLogger(), storemetrics.NewNoOpMetrics())
+	for _, name := range names {
+		restorable.MountStoreWithDB(keys[name], storetypes.StoreTypeIAVL, nil)
+	}
+	c.Assert(restorable.LoadLatestVersion(), IsNil)
+	for _, name := range names {
+		iterator := original.GetKVStore(keys[name]).Iterator(nil, nil)
+		for ; iterator.Valid(); iterator.Next() {
+			restorable.GetKVStore(keys[name]).Set(iterator.Key(), iterator.Value())
+		}
+		c.Assert(iterator.Close(), IsNil)
+	}
+	w.ctx = w.ctx.WithMultiStore(restorable)
+	observedVault, err := w.keeper.GetVault(w.ctx, tx.ObservedPubKey)
+	c.Assert(err, IsNil)
+	tx.ObservedPubKey = observedVault.PubKeyFrost
+	tx.Tx.Memo = fmt.Sprintf("=:THOR.RUNE:%s/%s:0:a/b:1/1", GetRandomTHORAddress(), refund)
+	w.keeper.SetObservedTxInVoter(w.ctx, NewObservedTxVoter(tx.Tx.ID, nil))
+	validators := NodeAccounts{w.activeNodeAccount}
+	for i := 0; i < 3; i++ {
+		na := GetRandomValidatorNode(NodeActive)
+		na.Version = w.mgr.GetVersion().String()
+		c.Assert(w.keeper.SetNodeAccount(w.ctx, na), IsNil)
+		validators = append(validators, na)
+	}
+	vaultBefore, err := w.keeper.GetVault(w.ctx, tx.ObservedPubKey)
+	c.Assert(err, IsNil)
+	handler := NewObservedTxInHandler(w.mgr)
+	for i := 0; i < 3; i++ {
+		_, err = handler.Run(w.ctx, NewMsgObservedTxIn(ObservedTxs{tx}, validators[i].NodeAddress))
+		c.Assert(err, IsNil)
+		voter, voterErr := w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+		c.Assert(voterErr, IsNil)
+		if i < 2 {
+			c.Check(voter.UpdatedVault, Equals, false)
+			c.Check(voter.Actions, HasLen, 0)
+		} else {
+			c.Check(voter.UpdatedVault, Equals, true)
+			c.Assert(voter.Actions, HasLen, 1)
+			c.Check(voter.Actions[0].ToAddress.Equals(refund), Equals, true)
+		}
+	}
+	vaultAfter, err := w.keeper.GetVault(w.ctx, tx.ObservedPubKey)
+	c.Assert(err, IsNil)
+	c.Check(vaultAfter.GetCoin(common.XMRAsset).Amount.Equal(vaultBefore.GetCoin(common.XMRAsset).Amount.Add(tx.Tx.Coins[0].Amount)), Equals, true)
+	c.Check(vaultAfter.InboundTxCount, Equals, vaultBefore.InboundTxCount+1)
+	c.Check(w.keeper.HasSwapQueueItem(w.ctx, tx.Tx.ID, 0), Equals, false)
+	c.Check(w.keeper.HasAdvSwapQueueItem(w.ctx, tx.Tx.ID, 0), Equals, false)
+	poolBeforeReload, err := w.keeper.GetPool(w.ctx, common.XMRAsset)
+	c.Assert(err, IsNil)
+	committed, ok := w.ctx.MultiStore().(storetypes.CommitMultiStore)
+	c.Assert(ok, Equals, true)
+	committed.Commit()
+	c.Assert(committed.LoadLatestVersion(), IsNil)
+	previous, ok := w.mgr.(*Mgrs)
+	c.Assert(ok, Equals, true)
+	restarted := NewManagers(w.keeper, previous.cdc, previous.storeService, previous.coinKeeper, previous.accountKeeper, previous.upgradeKeeper, previous.wasmKeeper)
+	c.Assert(restarted.LoadManagerIfNecessary(w.ctx), IsNil)
+	restarted.gasMgr.BeginBlock()
+	handler = NewObservedTxInHandler(restarted)
+	for _, validator := range validators {
+		_, err = handler.Run(w.ctx, NewMsgObservedTxIn(ObservedTxs{tx}, validator.NodeAddress))
+		c.Assert(err, IsNil)
+	}
+	c.Assert(refundTx(w.ctx, tx, restarted, CodeInvalidMemo, "post-reload retry", ""), IsNil)
+	voter, err := w.keeper.GetObservedTxInVoter(w.ctx, tx.Tx.ID)
+	c.Assert(err, IsNil)
+	c.Assert(voter.Actions, HasLen, 1)
+	poolAfterReload, err := w.keeper.GetPool(w.ctx, common.XMRAsset)
+	c.Assert(err, IsNil)
+	c.Check(poolAfterReload.BalanceAsset.Equal(poolBeforeReload.BalanceAsset), Equals, true)
+	finalVault, err := w.keeper.GetVault(w.ctx, tx.ObservedPubKey)
+	c.Assert(err, IsNil)
+	c.Check(finalVault.GetCoin(common.XMRAsset).Amount.Equal(vaultAfter.GetCoin(common.XMRAsset).Amount), Equals, true)
+	c.Check(finalVault.InboundTxCount, Equals, vaultAfter.InboundTxCount)
+}
 
 // TestCommittedXMRErrataIsAppliedWhenInboundLaterReachesQuorum covers the
 // ordering where errata consensus arrives while the original inbound has only
@@ -2456,4 +2942,181 @@ func (s *HandlerObservedTxInSuite) TestResolveReferenceMemoPreservesRawMemoOnFai
 		c.Assert(err, IsNil, Commentf(tc.name))
 		c.Check(stored.Tx.Tx.Memo, Equals, "", Commentf(tc.name))
 	}
+}
+
+// TestHandleByzantineHeightNotPoisoned covers issue #3143: EqualsConsensus
+// ignores BlockHeight, so a validator that withholds its vote until
+// threshold-1 honest observations exist can cross quorum with an arbitrary
+// height. That height must never reach the monotonic LastChainHeight
+// watermark - and, per the !16 review, the honest height must still land, so
+// the same validator cannot stall the watermark instead of poisoning it.
+func (s *HandlerObservedTxInSuite) TestHandleByzantineHeightNotPoisoned(c *C) {
+	var err error
+	ctx, mgr := setupManagerForTest(c)
+	tx := GetRandomTx()
+	tx.Memo = "SWAP:BTC.BTC:" + GetRandomBTCAddress().String()
+	vaultPubKey := GetRandomPubKey()
+	vault := GetRandomVault()
+	vault.PubKey = vaultPubKey
+
+	honest := NewObservedTx(tx, 12, vaultPubKey, 12)
+	honest.Tx.ToAddress, err = vaultPubKey.GetAddress(honest.Tx.Coins[0].Asset.Chain)
+	c.Assert(err, IsNil)
+
+	// Same inner tx, absurd heights: EqualsConsensus can't tell them apart.
+	poisoned := honest
+	poisoned.BlockHeight = math.MaxInt64
+	poisoned.FinaliseHeight = math.MaxInt64
+
+	keeper := &TestObservedTxInHandleKeeper{
+		nas: NodeAccounts{
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+		},
+		vault: vault,
+		pool: Pool{
+			Asset:        common.ETHAsset,
+			BalanceRune:  cosmos.NewUint(200),
+			BalanceAsset: cosmos.NewUint(300),
+		},
+		vaultExists: true,
+	}
+	mgr.K = keeper
+	handler := NewObservedTxInHandler(mgr)
+
+	// Two honest observations - one short of the 3-of-4 supermajority.
+	for i := 0; i < 2; i++ {
+		_, err = handler.handle(ctx, *NewMsgObservedTxIn(ObservedTxs{honest}, keeper.nas[i].NodeAddress))
+		c.Assert(err, IsNil)
+	}
+	c.Assert(keeper.height, Equals, int64(0))
+
+	// The Byzantine validator crosses quorum with the poisoned height.
+	_, err = handler.handle(ctx, *NewMsgObservedTxIn(ObservedTxs{poisoned}, keeper.nas[2].NodeAddress))
+	c.Assert(err, IsNil)
+
+	voter, err := keeper.GetObservedTxInVoter(ctx, tx.ID)
+	c.Assert(err, IsNil)
+	c.Assert(voter.FinalisedHeight, Equals, ctx.BlockHeight(), Commentf("quorum should still be reached"))
+	c.Assert(keeper.height, Not(Equals), int64(math.MaxInt64), Commentf("last chain height must not be poisoned"))
+	// The median of {12, 12, MaxInt64} is the honest height, so the watermark
+	// advances at the crossing rather than stalling.
+	c.Assert(keeper.height, Equals, int64(12))
+
+	// The fourth honest vote arrives after quorum; nothing regresses.
+	_, err = handler.handle(ctx, *NewMsgObservedTxIn(ObservedTxs{honest}, keeper.nas[3].NodeAddress))
+	c.Assert(err, IsNil)
+	c.Assert(keeper.height, Equals, int64(12))
+}
+
+// TestHandleHonestHeightDivergenceStillAdvances covers the non-attack failure
+// mode raised in the !16 review: honest nodes can legitimately report different
+// final-leg heights, because bifrost sets BlockHeight to the finalise height,
+// which depends on node-local MinConfirmations and on mimir/coinbase reads. The
+// watermark must still advance, to a height inside the honest range.
+func (s *HandlerObservedTxInSuite) TestHandleHonestHeightDivergenceStillAdvances(c *C) {
+	var err error
+	ctx, mgr := setupManagerForTest(c)
+	tx := GetRandomTx()
+	tx.Memo = "SWAP:BTC.BTC:" + GetRandomBTCAddress().String()
+	vaultPubKey := GetRandomPubKey()
+	vault := GetRandomVault()
+	vault.PubKey = vaultPubKey
+
+	at := func(height int64) ObservedTx {
+		o := NewObservedTx(tx, height, vaultPubKey, height)
+		o.Tx.ToAddress, err = vaultPubKey.GetAddress(o.Tx.Coins[0].Asset.Chain)
+		c.Assert(err, IsNil)
+		return o
+	}
+
+	keeper := &TestObservedTxInHandleKeeper{
+		nas: NodeAccounts{
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+			GetRandomValidatorNode(NodeActive),
+		},
+		vault: vault,
+		pool: Pool{
+			Asset:        common.ETHAsset,
+			BalanceRune:  cosmos.NewUint(200),
+			BalanceAsset: cosmos.NewUint(300),
+		},
+		vaultExists: true,
+	}
+	mgr.K = keeper
+	handler := NewObservedTxInHandler(mgr)
+
+	// Three honest nodes, no attacker, disagreeing on the finalise height.
+	for i, height := range []int64{18, 18, 19} {
+		_, err = handler.handle(ctx, *NewMsgObservedTxIn(ObservedTxs{at(height)}, keeper.nas[i].NodeAddress))
+		c.Assert(err, IsNil)
+	}
+
+	voter, err := keeper.GetObservedTxInVoter(ctx, tx.ID)
+	c.Assert(err, IsNil)
+	c.Assert(voter.FinalisedHeight, Equals, ctx.BlockHeight())
+	// Median of {18, 18, 19}: the watermark advances rather than stalling on
+	// the absence of exact agreement.
+	c.Assert(keeper.height, Equals, int64(18))
+}
+
+// TestCompromisedVaultHeightNotPoisoned covers the other SetLastChainHeight
+// call site, the compromised-vault no-op branch, which has different downstream
+// behaviour (no vault crediting, voter.SetDone, security event) and so needs its
+// own end-to-end regression rather than transitive helper coverage.
+func (s *HandlerObservedTxInSuite) TestCompromisedVaultHeightNotPoisoned(c *C) {
+	ctx, mgr := setupManagerForTest(c)
+	ctx = ctx.WithBlockHeight(18)
+	k := mgr.Keeper()
+
+	nas := NodeAccounts{
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+		GetRandomValidatorNode(NodeActive),
+	}
+	for _, na := range nas {
+		c.Assert(k.SetNodeAccount(ctx, na), IsNil)
+	}
+
+	vaultPubKey := GetRandomPubKey()
+	vault := NewVault(ctx.BlockHeight(), ActiveVault, AsgardVault, vaultPubKey, common.Chains{common.ETHChain}.Strings(), []ChainContract{})
+	c.Assert(k.SetVault(ctx, vault), IsNil)
+	k.SetMimir(ctx, compromisedVaultMimirKeyPrefix+vaultPubKey.String(), 1)
+
+	vaultAddr, err := vaultPubKey.GetAddress(common.ETHChain)
+	c.Assert(err, IsNil)
+	tx := common.NewTx(
+		GetRandomTxHash(),
+		GetRandomETHAddress(),
+		vaultAddr,
+		common.NewCoins(common.NewCoin(common.ETHAsset, cosmos.NewUint(10*common.One))),
+		common.Gas{common.NewCoin(common.ETHAsset, cosmos.NewUint(37500))},
+		"swap:BTC.BTC:"+GetRandomBTCAddress().String(),
+	)
+
+	handler := NewObservedTxInHandler(mgr)
+	honest := NewObservedTx(tx, 12, vaultPubKey, 12)
+	poisoned := NewObservedTx(tx, math.MaxInt64, vaultPubKey, math.MaxInt64)
+
+	for i := 0; i < 2; i++ {
+		_, err = handler.handle(ctx, *NewMsgObservedTxIn(ObservedTxs{honest}, nas[i].NodeAddress))
+		c.Assert(err, IsNil)
+	}
+	// The Byzantine validator crosses quorum with the poisoned height.
+	_, err = handler.handle(ctx, *NewMsgObservedTxIn(ObservedTxs{poisoned}, nas[2].NodeAddress))
+	c.Assert(err, IsNil)
+
+	voter, err := k.GetObservedTxInVoter(ctx, tx.ID)
+	c.Assert(err, IsNil)
+	c.Assert(voter.FinalisedHeight, Equals, ctx.BlockHeight(), Commentf("quorum should still be reached"))
+	c.Assert(voter.Tx.Status, Equals, common.Status_done, Commentf("compromised-vault branch should run"))
+
+	lastHeight, err := k.GetLastChainHeight(ctx, common.ETHChain)
+	c.Assert(err, IsNil)
+	c.Assert(lastHeight, Equals, int64(12))
 }

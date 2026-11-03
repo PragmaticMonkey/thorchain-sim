@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
@@ -30,7 +31,7 @@ func seedConflictingPeerVote(t *testing.T, g *AttestationGossip, tx common.Obser
 		ObsTx: tx, Inbound: inbound,
 		Attestation: &common.Attestation{PubKey: key.PubKey().Bytes(), Signature: signature},
 	})
-	state := g.observedTxs[observedTxKey(tx, inbound, false)]
+	state := g.observedTxs[mustObservedTxKey(t, tx, inbound, false)]
 	require.NotNil(t, state)
 	require.Equal(t, 1, state.AttestationCount())
 	require.Empty(t, g.batcher.observedTxBatch, "receiving a peer vote must not enqueue it as a local vote")
@@ -51,8 +52,11 @@ func TestLocalVoteSurvivesConflictingBucket(t *testing.T) {
 					} else {
 						conflicting.Tx.Gas = common.Gas{common.NewCoin(chain.GetGasAsset(), cosmos.NewUint(101))}
 					}
-					k := observedTxKey(local, inbound, false)
-					require.Equal(t, k, observedTxKey(conflicting, inbound, false))
+					// Buckets are keyed by the full signed payload, so a peer vote for a
+					// conflicting memo or gas cannot capture the local vote's bucket.
+					k := mustObservedTxKey(t, local, inbound, false)
+					conflictingKey := mustObservedTxKey(t, conflicting, inbound, false)
+					require.NotEqual(t, k, conflictingKey)
 					payload, err := local.GetSignablePayloadWithInbound(inbound)
 					require.NoError(t, err)
 					seedConflictingPeerVote(t, g, conflicting, inbound)
@@ -60,8 +64,9 @@ func TestLocalVoteSurvivesConflictingBucket(t *testing.T) {
 						require.NoError(t, g.AttestObservedTx(context.Background(), &local, inbound, false))
 					}
 					state := g.observedTxs[k]
-					require.Equal(t, conflicting, *state.Item.ObservedTx)
-					require.Equal(t, 1, state.AttestationCount(), "incompatible signatures must not enter the existing bucket")
+					require.Equal(t, local, *state.Item.ObservedTx)
+					require.Equal(t, 1, state.AttestationCount(), "a local retry must not count twice")
+					require.Equal(t, 1, g.observedTxs[conflictingKey].AttestationCount(), "incompatible signatures must not enter the conflicting bucket")
 					require.Len(t, g.batcher.observedTxBatch, 2, "local votes and retries must still be queued")
 					for _, queued := range g.batcher.observedTxBatch {
 						require.Equal(t, local, queued.ObsTx)
@@ -97,12 +102,16 @@ func TestConflictingBucketEnqueueRechecksCleanup(t *testing.T) {
 
 			validating, resume := make(chan struct{}), make(chan struct{})
 			var pauseOnce, resumeOnce sync.Once
+			var localVerifications atomic.Int32
 			release := func() { resumeOnce.Do(func() { close(resume) }) }
 			defer release()
 			originalVerify := verifySignature
 			defer func() { verifySignature = originalVerify }()
 			verifySignature = func(signBz, signature, pubKey []byte) error {
-				if bytes.Equal(signBz, payload) {
+				// The first local verification inserts the vote under the XMR
+				// barrier reader. Pause the second, enqueue-time verification,
+				// which runs after the reader is released.
+				if bytes.Equal(signBz, payload) && localVerifications.Add(1) == 2 {
 					pauseOnce.Do(func() {
 						close(validating)
 						<-resume
@@ -122,9 +131,6 @@ func TestConflictingBucketEnqueueRechecksCleanup(t *testing.T) {
 			go func() {
 				if permanent {
 					cleanupErr = o.handleErrataTxCommitted(common.ErrataTx{Chain: common.XMRChain, Id: local.Tx.ID}, common.ErrataTxOutcome_ERRATA_TX_OUTCOME_REVERTED)
-					if cleanupErr == nil {
-						_, cleanupErr = o.reconcileCommittedXMRErrata()
-					}
 				} else {
 					cleanupErr = o.filterErrataTx(btypes.ErrataBlock{
 						Height: local.BlockHeight,

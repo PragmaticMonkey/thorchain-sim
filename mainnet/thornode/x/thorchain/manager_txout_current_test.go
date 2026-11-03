@@ -227,6 +227,73 @@ func (s TxOutStoreSuite) TestEndBlock(c *C) {
 	c.Check(items[0].MaxGas[0].Amount.Uint64(), Equals, uint64(56250), Commentf("%d", items[0].MaxGas[0].Amount.Uint64()))
 }
 
+func (s TxOutStoreSuite) TestEndBlockKeepsInactiveVaultRefund(c *C) {
+	for _, tc := range []struct {
+		name string
+		// requeued moves the item past the height it was first scheduled at.
+		requeued bool
+		// laterSibling delays another action of the same inbound, so the
+		// inbound's OutboundHeight is still ahead of the requeued refund.
+		laterSibling bool
+	}{
+		{name: "first scheduling"},
+		{name: "requeued", requeued: true},
+		{name: "requeued with a later sibling", requeued: true, laterSibling: true},
+	} {
+		w := getHandlerTestWrapper(c, 1, true, true)
+		txOutStore := newTxOutStorage(w.keeper, w.mgr.GetConstants(), w.mgr.EventMgr(), w.mgr.GasMgr())
+
+		vault := GetRandomVault()
+		vault.Status = InactiveVault
+		c.Assert(w.keeper.SetVault(w.ctx, vault), IsNil)
+
+		// The refund coin already had this MaxGas deducted when it was scheduled.
+		scheduledMaxGas := common.NewCoin(common.ETHAsset, cosmos.NewUint(1000))
+		item := TxOutItem{
+			Chain:       common.ETHChain,
+			ToAddress:   GetRandomETHAddress(),
+			VaultPubKey: vault.PubKey,
+			InHash:      GetRandomTxHash(),
+			Coin:        common.NewCoin(common.ETHAsset, cosmos.NewUint(20*common.One)),
+			MaxGas:      common.Gas{scheduledMaxGas},
+			GasRate:     1,
+		}
+		voter := NewObservedTxVoter(item.InHash, common.ObservedTxs{
+			common.ObservedTx{
+				Tx:          GetRandomTx(),
+				Status:      common.Status_incomplete,
+				BlockHeight: 1,
+				Signers:     []string{w.activeNodeAccount.NodeAddress.String()},
+			},
+		})
+		voter.Actions = []TxOutItem{item}
+		voter.OutboundHeight = w.ctx.BlockHeight()
+		if tc.laterSibling {
+			voter.OutboundHeight += 100
+		}
+		w.keeper.SetObservedTxInVoter(w.ctx, voter)
+		if tc.requeued {
+			// LackSigning requeues the item after it may have been signed and
+			// broadcast. A changed payout would miss the signer cache.
+			w.ctx = w.ctx.WithBlockHeight(w.ctx.BlockHeight() + 1)
+		}
+		c.Assert(txOutStore.UnSafeAddTxOutItem(w.ctx, w.mgr, item, w.ctx.BlockHeight()), IsNil)
+
+		c.Assert(txOutStore.EndBlock(w.ctx, w.mgr), IsNil)
+
+		items, err := txOutStore.GetOutboundItems(w.ctx)
+		c.Assert(err, IsNil)
+		c.Assert(items, HasLen, 1, Commentf(tc.name))
+		c.Check(items[0].Coin.Equals(item.Coin), Equals, true, Commentf("%s: %s", tc.name, items[0].Coin))
+		c.Check(items[0].MaxGas.Equals(item.MaxGas), Equals, true, Commentf("%s: %s", tc.name, items[0].MaxGas))
+		c.Check(items[0].GasRate, Equals, item.GasRate, Commentf(tc.name))
+		updatedVoter, err := w.keeper.GetObservedTxInVoter(w.ctx, item.InHash)
+		c.Assert(err, IsNil)
+		c.Assert(updatedVoter.Actions, HasLen, 1)
+		c.Check(updatedVoter.Actions[0].Equals(item), Equals, true, Commentf(tc.name))
+	}
+}
+
 func (s TxOutStoreSuite) TestNativeTxOutWithoutActiveVaults(c *C) {
 	w := getHandlerTestWrapper(c, 1, true, false)
 	txOutStore := newTxOutStorage(w.keeper, w.mgr.GetConstants(), w.mgr.EventMgr(), w.mgr.GasMgr())

@@ -220,6 +220,7 @@
           "state": {
             "deposit": "10000000000",
             "in": "0",
+            "intermediate_rune": "0",
             "out": "0",
             "quantity": "1",
             "withdrawn": "0"
@@ -355,6 +356,7 @@
               "vault_pub_key": "tthorpub1addwnpepqfshsq2y6ejy2ysxmq4gj8n8mzuzyulk9wh4n946jv5w2vpwdn2yuyp6sp4"
             }
           ],
+          "exact_memo_consensus": true,
           "finalised_height": "9",
           "height": "9",
           "out_txs": null,
@@ -442,6 +444,7 @@
               "vault_pub_key": "tthorpub1addwnpepqfshsq2y6ejy2ysxmq4gj8n8mzuzyulk9wh4n946jv5w2vpwdn2yuyp6sp4"
             }
           ],
+          "exact_memo_consensus": true,
           "finalised_height": "11",
           "height": "6",
           "out_txs": null,

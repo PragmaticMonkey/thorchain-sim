@@ -37,12 +37,16 @@ import (
 //                              Backed only if the vault still holds that unaccounted SOL
 //                              (observation was collected post-slash, so it likely does);
 //                              if chosen, solvency-gate the SOL restore like the ZEC/TRON
-//                              legs. NOT IMPLEMENTED until Itz picks it.
+//                              legs. IMPLEMENTED and ACTIVE (solSlashPoolLeg = poolLegFullReversal).
 //
-// HaltSigning NOTE: the Reserve->Bond leg does NOT gate on HaltSigning<chain> -- it has no
+// HaltSigning NOTE: the Reserve->Bond credit itself has no HaltSigning<chain> guard -- it has no
 // vault/pool credit an unobserved signing could double-spend (the phantom insolvency was a
-// MISSED observation, not a double-pay); its guard is the per-node best-effort soft-skip plus
-// the pinned, chain-reconciled amounts. The poolLegFullReversal SOL-asset credit, by contrast,
+// MISSED observation, not a double-pay); its own guard is the per-node best-effort soft-skip plus
+// the pinned, chain-reconciled amounts. But with poolLegFullReversal ACTIVE the pool leg runs
+// FIRST (see applySolSlashRefund19to20) and any pool-leg failure -- HaltSigningSOL unset,
+// unaccounted SOL below the markdown, or BalanceRune drift -- discards the whole cache context,
+// so in practice the Reserve->Bond refund is effectively gated behind the pool leg too.
+// The poolLegFullReversal SOL-asset credit itself
 // DOES gate on HaltSigningSOL + the unaccounted-vault solvency check, exactly like the
 // ZEC/TRON pool-asset refunds: it re-credits pool depth backed by SOL the vault still holds,
 // which only stays backed while SOL signing is halted (set before the upgrade, launch plan).
@@ -292,7 +296,7 @@ var mainnetSolSlashRefunds19to20 = []struct {
 // mode: poolLegNone is a no-op (Reserve funds the full bond restore and the pool keeps the
 // phantom RUNE), poolLegReclaimRune reclaims the phantom RUNE credit from the SOL pool back
 // to the Reserve (reversing the slash's Bond->Asgard + pool.BalanceRune credit), and
-// poolLegFullReversal (SOL pool-asset restore) is not yet implemented.
+// poolLegFullReversal (SOL pool-asset restore) is implemented below and is the active mode.
 func applySolSlashPoolLeg19to20(ctx cosmos.Context, mgr *Mgrs, leg solSlashPoolLegMode) error {
 	switch leg {
 	case poolLegNone:

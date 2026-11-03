@@ -1,0 +1,103 @@
+{{ template "default-state.yaml" }}
+---
+{{ template "btc-eth-pool-state.yaml" }}
+---
+type: create-blocks
+count: 1
+---
+type: tx-mimir
+key: EnableAdvSwapQueue
+value: 1
+signer: {{ addr_thor_dog }}
+---
+type: create-blocks
+count: 1
+---
+########################################################################################
+# queue a BTC -> ETH streaming swap: one sub-swap every 10 blocks
+########################################################################################
+type: tx-observed-in
+signer: {{ addr_thor_dog }}
+txs:
+  - tx:
+      id: "{{ observe_txid 1 }}"
+      chain: BTC
+      from_address: {{ addr_btc_fox }}
+      to_address: {{ addr_btc_dog }}
+      coins:
+        - amount: "3000000"
+          asset: "BTC.BTC"
+          decimals: 8
+      gas:
+        - amount: "10000"
+          asset: "BTC.BTC"
+      memo: "=:ETH.ETH:{{ addr_eth_fox }}:0/10/3"
+    block_height: 1
+    finalise_height: 1
+    observed_pub_key: {{ pubkey_dog }}
+---
+type: create-blocks
+count: 11
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap/details/{{ observe_txid 1 }}
+asserts:
+  - .swap.state.count == 1
+---
+# the first sub-swap moved RUNE from the BTC pool to the ETH pool
+type: check
+endpoint: http://localhost:1317/thorchain/block
+params:
+  height: 10
+asserts:
+  - ..|select(.type?=="swap" and .pool?=="BTC.BTC")|.emit_asset == "${INTERMEDIATE=980343049} THOR.RUNE"
+  - ..|select(.type?=="swap" and .pool?=="ETH.ETH")|.coin == "${INTERMEDIATE} THOR.RUNE"
+---
+########################################################################################
+# the inbound is reorged out
+########################################################################################
+type: tx-errata-tx
+signer: {{ addr_thor_dog }}
+tx_id: "{{ observe_txid 1 }}"
+chain: "BTC"
+---
+type: create-blocks
+count: 1
+---
+type: check
+endpoint: http://localhost:1317/thorchain/tx/{{ observe_txid 1 }}
+asserts:
+  - .observed_tx.status == "reverted"
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/swap
+asserts:
+  - (. // [])|length == 0
+---
+# four errata pool events: the unpaid ETH output back to the ETH pool, the
+# intermediate RUNE out of the ETH pool and into the BTC pool, and the filled
+# BTC input out of the BTC pool
+type: check
+endpoint: http://localhost:1317/thorchain/block
+asserts:
+  - '[..|select(.type?=="errata")]|length == 4'
+  - ..|select(.type?=="errata" and .asset?=="ETH.ETH" and .asset_add?=="true")|.asset_amt == "9613554"
+  - ..|select(.type?=="errata" and .asset?=="BTC.BTC" and .asset_add?=="false")|.asset_amt == "1000000"
+  # the purged stream closes without recording the unpaid output
+  - ..|select(.type?=="streaming_swap")|.out == "0 ETH.ETH"
+  - ..|select(.type?=="errata" and .asset?=="BTC.BTC" and .rune_add?=="true")|.rune_amt == "${INTERMEDIATE}"
+  - ..|select(.type?=="errata" and .asset?=="ETH.ETH" and .rune_add?=="false")|.rune_amt == "${INTERMEDIATE}"
+---
+# nothing is paid out
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - '[(. // [])[]|select(.in_hash == "{{ observe_txid 1 }}")]|length == 0'
+---
+type: create-blocks
+count: 25
+---
+type: check
+endpoint: http://localhost:1317/thorchain/queue/outbound
+asserts:
+  - '[(. // [])[]|select(.in_hash == "{{ observe_txid 1 }}")]|length == 0'

@@ -132,6 +132,69 @@ func (a *FrostAdapter) FrostSignCombine(req tssp.FrostSidecarCombineReq) (tssp.F
 	}, nil
 }
 
+var _ tssp.FrostVaultOutputsClient = (*FrostAdapter)(nil)
+
+// FrostVaultOutputs lists every output this sidecar tracks for the vault, spent
+// ones included, so a source-vault member can bind peer-reported spent refs.
+func (a *FrostAdapter) FrostVaultOutputs(ctx context.Context, vaultPubKey string) ([]tssp.FrostVaultOutput, error) {
+	if a == nil || a.client == nil {
+		return nil, fmt.Errorf("frost adapter is not initialized")
+	}
+	ctx, cancel := a.callContext(ctx)
+	defer cancel()
+	outputs, err := a.client.AllOutputsContext(ctx, vaultPubKey)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tssp.FrostVaultOutput, 0, len(outputs))
+	for _, o := range outputs {
+		state := o.State
+		if state == "" {
+			state = "unspent"
+			if o.Spent {
+				state = "spent"
+			}
+		}
+		out = append(out, tssp.FrostVaultOutput{
+			TxHash:      o.TxHash,
+			OutputIndex: o.OutputIndex,
+			Amount:      o.Amount,
+			KeyImage:    o.KeyImage,
+			State:       state,
+		})
+	}
+	return out, nil
+}
+
+var _ tssp.FrostTxExistsClient = (*FrostAdapter)(nil)
+
+// FrostTxExists reports whether the sidecar's daemon holds the transaction, in
+// its pool or on chain.
+func (a *FrostAdapter) FrostTxExists(ctx context.Context, txHash string) (bool, error) {
+	if a == nil || a.client == nil {
+		return false, fmt.Errorf("frost adapter is not initialized")
+	}
+	ctx, cancel := a.callContext(ctx)
+	defer cancel()
+	return a.client.TxExistsContext(ctx, txHash)
+}
+
+// callContext bounds a sidecar call by both ctx and the adapter's lifecycle.
+func (a *FrostAdapter) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return a.ctx, func() {}
+	}
+	if a.ctx.Done() == nil {
+		return ctx, func() {}
+	}
+	merged, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.ctx, cancel)
+	return merged, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (a *FrostAdapter) FrostDKGRound1(req tssp.FrostSidecarDKGRound1Req) (tssp.FrostSidecarDKGRound1Resp, error) {
 	if a == nil || a.client == nil {
 		return tssp.FrostSidecarDKGRound1Resp{}, fmt.Errorf("frost adapter is not initialized")

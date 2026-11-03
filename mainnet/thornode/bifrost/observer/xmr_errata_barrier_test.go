@@ -93,9 +93,6 @@ func TestCleanupRejectsLocalPeerAndRestartState(t *testing.T) {
 	require.Equal(t, int64(250), g.batcher.observedTxBatch[0].ObsTx.BlockHeight)
 
 	require.NoError(t, o.handleErrataTxCommitted(common.ErrataTx{Chain: common.XMRChain, Id: old.Tx.ID}, common.ErrataTxOutcome_ERRATA_TX_OUTCOME_REVERTED))
-	unresolved, err := o.reconcileCommittedXMRErrata()
-	require.NoError(t, err)
-	require.Zero(t, unresolved)
 	require.Empty(t, g.observedTxs)
 	require.Empty(t, g.batcher.observedTxBatch)
 	require.NoError(t, g.AttestObservedTx(context.Background(), &remine, true, false))
@@ -211,9 +208,9 @@ func TestInvalidLocalAttestationNeverEnqueues(t *testing.T) {
 			g.handleObservedTxAttestationInternal(context.Background(), common.AttestTx{
 				ObsTx: tx, Inbound: true,
 				Attestation: &common.Attestation{PubKey: g.pubKey, Signature: []byte("invalid")},
-			}, true)
+			}, false, true)
 			require.Empty(t, g.batcher.observedTxBatch)
-			require.Zero(t, g.observedTxs[observedTxKey(tx, true, false)].AttestationCount())
+			require.NotContains(t, g.observedTxs, mustObservedTxKey(t, tx, true, false), "invalid evidence must not publish a bucket")
 			require.NoError(t, g.AttestObservedTx(context.Background(), &tx, true, false))
 			require.Len(t, g.batcher.observedTxBatch, 1, "valid local evidence must still propagate")
 
@@ -221,7 +218,7 @@ func TestInvalidLocalAttestationNeverEnqueues(t *testing.T) {
 			// Its presence in a bucket must not authorize a mutated envelope.
 			mutated := *g.batcher.observedTxBatch[0]
 			mutated.ObsTx.Tx.Memo = "different signed payload"
-			g.handleObservedTxAttestationInternal(context.Background(), mutated, true)
+			g.handleObservedTxAttestationInternal(context.Background(), mutated, false, true)
 			require.Len(t, g.batcher.observedTxBatch, 1, "a duplicate signature must not authorize different payload bytes")
 		})
 	}
@@ -295,7 +292,7 @@ func TestLateRPCFailureAndCancellationRetainEvidence(t *testing.T) {
 			g.config.PeerTimeout = 80 * time.Millisecond
 			tx := errataTestObservation("late-timeout", common.XMRChain, 100)
 			require.NoError(t, g.AttestObservedTx(context.Background(), &tx, true, false))
-			k := observedTxKey(tx, true, false)
+			k := mustObservedTxKey(t, tx, true, false)
 			started := make(chan struct{})
 			client.sendQuorumTxFunc = func(ctx context.Context, _ *common.QuorumTx, _ ...grpc.CallOption) (*ebifrost.SendQuorumTxResult, error) {
 				close(started)

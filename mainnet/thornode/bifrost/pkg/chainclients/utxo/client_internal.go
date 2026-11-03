@@ -487,6 +487,12 @@ func (c *Client) isRBFEnabled(tx *btcjson.TxRawResult) bool {
 }
 
 func (c *Client) getTxIn(tx *btcjson.TxRawResult, height int64, isMemPool bool, vinZeroTxs map[string]*btcjson.TxRawResult) (types.TxInItem, error) {
+	return c.getTxInWithVaultSender(tx, height, isMemPool, vinZeroTxs, false)
+}
+
+// vaultSender was established when this node originally observed the outbound.
+// The current Asgard list can no longer contain its sender after vault churn.
+func (c *Client) getTxInWithVaultSender(tx *btcjson.TxRawResult, height int64, isMemPool bool, vinZeroTxs map[string]*btcjson.TxRawResult, vaultSender bool) (types.TxInItem, error) {
 	if c.ignoreTx(tx, height) {
 		c.log.Debug().Int64("height", height).Str("txid", tx.Hash).Msg("ignore tx not matching format")
 		return types.TxInItem{}, nil
@@ -510,7 +516,7 @@ func (c *Client) getTxIn(tx *btcjson.TxRawResult, height int64, isMemPool bool, 
 	if err != nil {
 		c.log.Debug().Err(err).Str("memo", memo).Msg("fail to parse memo")
 	}
-	output, err := c.getOutput(sender, tx, m.IsType(mem.TxConsolidate))
+	output, err := c.getOutputWithVaultSender(sender, tx, m.IsType(mem.TxConsolidate), vaultSender)
 	if err != nil {
 		if errors.Is(err, btypes.ErrFailOutputMatchCriteria) {
 			c.log.Debug().Int64("height", height).Str("txid", tx.Hash).Msg("ignore tx not matching format")
@@ -540,7 +546,7 @@ func (c *Client) getTxIn(tx *btcjson.TxRawResult, height int64, isMemPool bool, 
 	}
 	amt := uint64(amount.ToUnit(btcutil.AmountSatoshi))
 
-	gas, err := c.getGas(tx, isInbound)
+	gas, err := c.getGas(tx, isInbound, vinZeroTxs)
 	if err != nil {
 		return types.TxInItem{}, fmt.Errorf("fail to get gas from tx: %w", err)
 	}
@@ -750,7 +756,11 @@ func (c *Client) ignoreTx(tx *btcjson.TxRawResult, height int64) bool {
 // else prefer the first Vout with value that's to a vault
 // an exception need to be made for consolidate tx , because consolidate tx will be send from asgard back asgard itself
 func (c *Client) getOutput(sender string, tx *btcjson.TxRawResult, consolidate bool) (btcjson.Vout, error) {
-	isSenderAsgard := c.isAsgardAddress(sender)
+	return c.getOutputWithVaultSender(sender, tx, consolidate, false)
+}
+
+func (c *Client) getOutputWithVaultSender(sender string, tx *btcjson.TxRawResult, consolidate, vaultSender bool) (btcjson.Vout, error) {
+	isSenderAsgard := vaultSender || c.isAsgardAddress(sender)
 	for _, vout := range tx.Vout {
 		if strings.EqualFold(vout.ScriptPubKey.Type, "nulldata") {
 			continue
@@ -1048,13 +1058,21 @@ func (c *Client) decodeHexString(hexString string) (string, error) {
 	return string(decoded), nil
 }
 
-// getGas returns gas for a tx (sum vin - sum vout)
-func (c *Client) getGas(tx *btcjson.TxRawResult, isInbound bool) (common.Gas, error) {
+// getGas returns gas for a tx (sum vin - sum vout). Input transactions found
+// in knownTxs are not read from the daemon again.
+func (c *Client) getGas(tx *btcjson.TxRawResult, isInbound bool, knownTxs map[string]*btcjson.TxRawResult) (common.Gas, error) {
 	var sumVin uint64 = 0
 	for _, vin := range tx.Vin {
-		vinTx, err := c.rpc.GetRawTransactionVerbose(vin.Txid)
-		if err != nil {
-			return common.Gas{}, fmt.Errorf("fail to query raw tx from node")
+		vinTx, ok := knownTxs[vin.Txid]
+		if !ok || vinTx == nil {
+			var err error
+			vinTx, err = c.rpc.GetRawTransactionVerbose(vin.Txid)
+			if err != nil {
+				return common.Gas{}, fmt.Errorf("fail to query raw tx from node")
+			}
+		}
+		if int(vin.Vout) >= len(vinTx.Vout) {
+			return common.Gas{}, fmt.Errorf("vin %s:%d has no such output", vin.Txid, vin.Vout)
 		}
 
 		amount, err := btcutil.NewAmount(vinTx.Vout[vin.Vout].Value)

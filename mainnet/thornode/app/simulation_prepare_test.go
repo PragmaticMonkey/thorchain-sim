@@ -62,6 +62,12 @@ func TestSimulationInstantiate2AndExistingBankTransfersDiscardState(t *testing.T
 	require.ErrorContains(t, err, "explicitly explained")
 	request.PolicyOverrides = nil
 	app.ThorchainKeeper.SetMimir(parent, "HaltWasmGlobal", 0)
+	app.ThorchainKeeper.SetMimir(parent, "WasmDeployEnabled", 0)
+	restricted = simulationStateDigest(app, parent)
+	_, err = app.SimulateOnContext(parent, false, request)
+	require.ErrorContains(t, err, "wasm deploy disabled")
+	require.Equal(t, restricted, simulationStateDigest(app, parent))
+	app.ThorchainKeeper.SetMimir(parent, "WasmDeployEnabled", 1)
 	app.ThorchainKeeper.SetMimir(parent, "WasmPermissionless", 0)
 	restricted = simulationStateDigest(app, parent)
 	_, err = app.SimulateOnContext(parent, false, request)

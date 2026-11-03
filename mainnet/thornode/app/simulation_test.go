@@ -48,6 +48,8 @@ func simulationFixture(t *testing.T) (*THORChainApp, sdk.Context) {
 	app.ThorchainKeeper.SetMimir(ctx, "BankSendEnabled", 1)
 	app.ThorchainKeeper.SetMimir(ctx, "EnableUSDFees", 0)
 	app.ThorchainKeeper.SetMimir(ctx, "WasmPermissionless", 1)
+	// Synthetic setup permits deployment; replayed chain policy is never changed.
+	app.ThorchainKeeper.SetMimir(ctx, "WasmDeployEnabled", 1)
 	return app, ctx
 }
 func simulationStateDigest(app *THORChainApp, ctx sdk.Context) string {

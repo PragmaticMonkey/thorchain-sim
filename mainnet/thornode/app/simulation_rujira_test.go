@@ -220,10 +220,10 @@ func runRujiraReplay(t *testing.T, name string, queueCount, finCount int) {
 		require.EqualValues(t, 103, sequence[2].ExecutionHeight)
 		require.Len(t, sequence[0].Scheduled, 1)
 		require.Empty(t, sequence[0].Scheduled[0].Error)
-		require.Empty(t, sequence[1].Scheduled, "mainnet public After=0 atH102 must only scheduleH103")
-		require.Len(t, sequence[2].Scheduled, 1)
-		require.Empty(t, sequence[2].Scheduled[0].Error)
-		filled := sequence[2]
+		require.Len(t, sequence[1].Scheduled, 1)
+		require.Empty(t, sequence[1].Scheduled[0].Error)
+		require.Empty(t, sequence[2].Scheduled)
+		filled := sequence[1]
 		for _, step := range sequence {
 			require.Empty(t, step.QueueAfter)
 		}

@@ -136,7 +136,10 @@ func initRootCmd(
 		cmd.GetValidateSeedPhraseCmd(),
 	)
 
-	server.AddCommands(rootCmd, app.DefaultNodeHome, newApp, appExport, addModuleInitFlags)
+	// AddCommandsWithStartCmdOptions, unlike AddCommands, does not register
+	// module-hash-by-height, so add it here to keep it in every build.
+	server.AddCommandsWithStartCmdOptions(rootCmd, app.DefaultNodeHome, newApp, appExport, startCmdOptions(addModuleInitFlags))
+	rootCmd.AddCommand(server.ModuleHashByHeightQuery(newApp))
 	wasmcli.ExtendUnsafeResetAllCmd(rootCmd)
 
 	// add keybase, auxiliary RPC, query, genesis, and tx child commands
@@ -300,6 +303,12 @@ func newApp(
 	appOpts servertypes.AppOptions,
 ) servertypes.Application {
 	baseappOptions := DefaultBaseappOptions(appOpts)
+
+	// node-local capture of thorchain module logs for /thorchain/logs (off unless
+	// configured). Wired here rather than in NewChainApp so appExport's app never
+	// touches the process-wide store.
+	homePath := cast.ToString(appOpts.Get(flags.FlagHome))
+	thorlog.InitBlockLogs(filepath.Join(homePath, "data", "thorchain_logs"), config.GetThornode().API.Logs.RetainBlocks)
 
 	var wasmOpts []wasmkeeper.Option
 	if cast.ToBool(appOpts.Get("telemetry.enabled")) {

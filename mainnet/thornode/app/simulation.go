@@ -93,7 +93,6 @@ type SimulationRequest struct {
 	Overrides       []string                   `json:"overrides,omitempty"`
 	Contract        string                     `json:"contract,omitempty"`
 	Msg             json.RawMessage            `json:"msg,omitempty"`
-	ScheduleHeight  *int64                     `json:"schedule_height,omitempty"`
 	ExecutionHeight int64                      `json:"execution_height,omitempty"`
 	BlockTime       *time.Time                 `json:"block_time,omitempty"`
 	GasLimit        uint64                     `json:"gas_limit,omitempty"`
@@ -456,14 +455,7 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 			if len(call.Funds) != 0 {
 				return nil, fmt.Errorf("scheduled calls cannot carry funds")
 			}
-			scheduleHeight := snapshotHeight
-			if request.ScheduleHeight != nil {
-				scheduleHeight = *request.ScheduleHeight
-			}
-			if scheduleHeight >= ctx.BlockHeight() {
-				return nil, fmt.Errorf("mainnet schedule_height must precede execution_height")
-			}
-			if err := app.SchedulerKeeper.AddMsg(ctx.WithBlockHeight(scheduleHeight), schedulertypes.MsgScheduleExecuteContract{Sender: address.String(), After: 0, Msg: call.Msg}); err != nil {
+			if err := app.SchedulerKeeper.AddMsg(ctx, schedulertypes.MsgScheduleExecuteContract{Sender: address.String(), After: 0, Msg: call.Msg}); err != nil {
 				return nil, err
 			}
 		}

@@ -127,8 +127,8 @@ func TestSimulationCosmosKVNativeStorageParity(t *testing.T) {
 			var prior json.RawMessage
 			for _, raw := range []bool{false, true} {
 				msg, err := json.Marshal(map[string]any{"sim_native_load": map[string]any{
-					"raw": raw, "queue": true, "mimirs": []string{"KVZero", "EnableAdvSwapQueue", "HaltTrading"},
-					"backing": []string{"btc-btc", "eth-eth"}, "addresses": []string{f.arb.String(), f.owner.String(), f.fins[0].String()}, "aggregate": true,
+					"raw": raw, "mimirs": []string{"KVZero", "EnableAdvSwapQueue", "HaltTrading"},
+					"backing": []string{"btc-btc", "eth-eth"}, "addresses": []string{f.arb.String(), f.owner.String(), f.fins[0].String()},
 				}})
 				require.NoError(t, err)
 				result, err := f.app.SimulateOnContext(ctx, false, SimulationRequest{Contract: f.arb.String(), Msg: msg, Overrides: []string{f.arb.String() + ":" + os.Getenv("RUJIRA_KV_ARB_WASM")}})

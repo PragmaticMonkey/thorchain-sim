@@ -35,7 +35,7 @@ const envelopeCaptureHeight int64 = 28308739
 const envelopeCaptureSHA = "093dc2035c261b7c8303998119eb7934f630531b26f8fc6bda5eb9c89dc31387"
 
 func TestSimulationEnvelopeLiveShapedNativeQueue(t *testing.T) {
-	for _, name := range []string{"raw-unfunded", "raw-funded", "forced-trade-funded", "forced-trade-unfunded", "expired-limits", "streams-ready", "streams-canonical", "streams-ready-canonical", "intersecting-stable", "insufficient-escrow", "insufficient-native-capacity", "staged-opaque-refunds", "l1-limit-rejected"} {
+	for _, name := range []string{"raw-unfunded", "raw-funded", "forced-trade-funded", "forced-trade-unfunded", "expired-limits", "streams-ready", "streams-canonical", "streams-ready-canonical", "intersecting-stable", "insufficient-escrow", "insufficient-native-capacity", "staged-opaque-refunds", "l1-limit-rejected", "l1-limit-disjoint"} {
 		t.Run(name, func(t *testing.T) { runEnvelopeReplay(t, name) })
 	}
 }
@@ -104,7 +104,9 @@ func runEnvelopeReplay(t *testing.T, name string) {
 	// Explicit fabricated native policy permits withdrawal success/failure controls.
 	defaults["TradeAccountsEnabled"] = 1
 	if name == "insufficient-native-capacity" {
-		defaults["MinSwapsPerBlock"] = 47
+		// A disjoint first-ranked hedge no longer needs capacity for every
+		// captured row. Disable actual native capacity for this refusal control.
+		defaults["MaxSwapsPerBlock"] = 0
 	}
 	for key, value := range defaults {
 		app.ThorchainKeeper.SetMimir(parent, key, value)
@@ -196,9 +198,13 @@ func runEnvelopeReplay(t *testing.T, name string) {
 			row.State.FailedSwapReasons = nil
 			forcedID = row.Tx.ID.String()
 		}
-		if name == "l1-limit-rejected" && forcedID == "" && row.IsLimitSwap() {
+		if (name == "l1-limit-rejected" || name == "l1-limit-disjoint") && forcedID == "" && row.IsLimitSwap() {
 			row.Tx.Coins[0].Asset.Trade = false
 			forcedID = "l1-rejected"
+			if name == "l1-limit-rejected" {
+				row.InitialBlockHeight = executionHeight - 100000
+				require.NoError(t, app.ThorchainKeeper.AddToLimitSwapTTL(parent, executionHeight, row.Tx.ID))
+			}
 		}
 		if (name == "expired-limits" || name == "staged-opaque-refunds") && row.IsLimitSwap() {
 			row.InitialBlockHeight = executionHeight - 100000
@@ -322,7 +328,7 @@ func runEnvelopeReplay(t *testing.T, name string) {
 				require.Less(t, job.GasUsed, uint64(2_000_000), "negative controls must reject before exhausting gas")
 			}
 			if prepared && name == "l1-limit-rejected" {
-				require.Contains(t, result.Scheduled[0].Error, "opaque limit has unsafe discovery settlement")
+				require.Contains(t, result.Scheduled[0].Error, "unbounded native discovery settlement")
 			}
 		} else if executed == 0 {
 			// A bounded scheduler refusal is a measured performance failure,

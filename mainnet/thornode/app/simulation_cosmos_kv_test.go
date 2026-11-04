@@ -1,11 +1,8 @@
 package app
 
 import (
-	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"github.com/cosmos/cosmos-sdk/runtime"
 	"os"
 	"testing"
 
@@ -43,6 +40,7 @@ func TestSimulationCosmosKVIsolationMeteringAndMissing(t *testing.T) {
 	require.False(t, collector.entries[1].Found)
 	for _, request := range []string{
 		`{"cosmos_kv":{"store":"nonexistent","key":"YQ=="}}`,
+		`{"cosmos_kv_range":{"store":"thorchain","prefix":"YQ==","limit":1}}`,
 		`{"cosmos_kv":{"store":"thorchain","key":""}}`,
 		`{"cosmos_kv":{"store":"thorchain","key":"YQ==","write":true}}`,
 		`{"cosmos_kv":{"store":"thorchain","key":"YQ=="}}{}`,
@@ -109,60 +107,6 @@ func TestSimulationCosmosKVHaltParityAndSharedGlobalFlags(t *testing.T) {
 			require.Equal(t, before, simulationStateDigest(f.app, ctx))
 		})
 	}
-}
-
-func TestSimulationCosmosKVRangePaginationAndIsolation(t *testing.T) {
-	app, parent := simulationFixture(t)
-	before := simulationStateDigest(app, parent)
-	ctx, _ := parent.CacheContext()
-	ctx = ctx.WithGasMeter(storetypes.NewGasMeter(10_000_000)).WithValue(simulationKVContextKey{}, &simulationKVCollector{})
-	store := runtime.NewKVStoreService(app.keys["thorchain"]).OpenKVStore(ctx)
-	for i := 0; i < 260; i++ {
-		require.NoError(t, store.Set([]byte(fmt.Sprintf("test-range/%03d", i)), []byte(fmt.Sprintf("value-%d", i))))
-	}
-	for _, reverse := range []bool{false, true} {
-		var cursor []byte
-		var keys [][]byte
-		for {
-			raw, err := json.Marshal(map[string]any{"cosmos_kv_range": map[string]any{"store": "thorchain", "prefix": []byte("test-range/"), "after": cursor, "reverse": reverse, "limit": 128}})
-			require.NoError(t, err)
-			_, err = app.simulationCosmosKVQuery(parent, raw)
-			require.Error(t, err)
-			response, err := app.simulationCosmosKVQuery(ctx, raw)
-			require.NoError(t, err)
-			var page struct {
-				Records []struct{ Key, Value []byte }
-				Next    []byte
-			}
-			require.NoError(t, json.Unmarshal(response, &page))
-			for _, row := range page.Records {
-				require.True(t, bytes.HasPrefix(row.Key, []byte("test-range/")))
-				keys = append(keys, row.Key)
-			}
-			if page.Next == nil {
-				break
-			}
-			cursor = page.Next
-		}
-		require.Len(t, keys, 260)
-		for i := 1; i < len(keys); i++ {
-			if reverse {
-				require.True(t, bytes.Compare(keys[i-1], keys[i]) > 0)
-			} else {
-				require.True(t, bytes.Compare(keys[i-1], keys[i]) < 0)
-			}
-		}
-	}
-	for _, extra := range []map[string]any{{"limit": 0}, {"limit": 129}, {"after": base64.StdEncoding.EncodeToString([]byte("outside"))}, {"prefix": ""}} {
-		body := map[string]any{"store": "thorchain", "prefix": []byte("test-range/"), "limit": 128}
-		for k, v := range extra {
-			body[k] = v
-		}
-		raw, _ := json.Marshal(map[string]any{"cosmos_kv_range": body})
-		_, err := app.simulationCosmosKVQuery(ctx, raw)
-		require.Error(t, err)
-	}
-	require.Equal(t, before, simulationStateDigest(app, parent))
 }
 
 func TestSimulationCosmosKVNativeStorageParity(t *testing.T) {

@@ -105,6 +105,7 @@ type SimulationResult struct {
 	CodeRefs           map[string]uint64                       `json:"code_refs,omitempty"`
 	NativeProbeResults []SimulationNativeProbeResult           `json:"native_probe_results,omitempty"`
 	NativeQueries      []wasmkeeper.SimulationNativeQueryTrace `json:"native_queries,omitempty"`
+	CustomQueries      []SimulationKVQueryTrace                `json:"custom_queries,omitempty"`
 	PolicyOverrides    []SimulationPolicyChange                `json:"policy_overrides,omitempty"`
 	Aliases            map[string]string                       `json:"aliases,omitempty"`
 	WasmCalls          []wasmkeeper.SimulationCallTrace        `json:"wasm_calls,omitempty"`
@@ -253,6 +254,7 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 		return nil, fmt.Errorf("simulation gas limit exceeds 1 billion SDK gas")
 	}
 	ctx = ctx.WithGasMeter(storetypes.NewGasMeter(gasLimit)).WithBlockGasMeter(storetypes.NewInfiniteGasMeter())
+	ctx = ctx.WithValue(simulationKVContextKey{}, &simulationKVCollector{})
 	specs := append([]string(nil), request.Overrides...)
 	for _, call := range append(append(append([]SimulationCall{{Contract: request.Contract}}, request.Executions...), request.Schedules...), request.AfterQueries...) {
 		if call.Contract == "" {
@@ -507,6 +509,7 @@ func (app *THORChainApp) simulateOnContext(parent sdk.Context, endBlock bool, re
 		result.Balances[address] = app.BankKeeper.GetAllBalances(ctx, parsed)
 	}
 	result.NativeQueries = app.WasmKeeper.SimulationNativeTrace(ctx)
+	result.CustomQueries = append([]SimulationKVQueryTrace(nil), ctx.Value(simulationKVContextKey{}).(*simulationKVCollector).entries...)
 	result.WasmCalls = app.WasmKeeper.SimulationTrace(ctx)
 	result.Diagnostics = diagnostics.String()
 	result.Events = ctx.EventManager().Events()

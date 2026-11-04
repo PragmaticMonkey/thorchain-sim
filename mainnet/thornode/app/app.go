@@ -393,7 +393,8 @@ func NewChainApp(
 		wasmOpts,
 		wasmkeeper.WithQueryPlugins(
 			&wasmkeeper.QueryPlugins{
-				Grpc: wrappedGrpcQuerier,
+				Grpc:   wrappedGrpcQuerier,
+				Custom: app.simulationCosmosKVQuery,
 			},
 		),
 		wasmkeeper.WithGasRegister(WasmGasRegister),

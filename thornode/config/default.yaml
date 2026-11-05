@@ -52,6 +52,7 @@ bifrost:
     max_batch_size: 100
     batch_interval: 2s
     peer_timeout: 20s
+    state_sync_timeout: 30m
     peer_concurrent_sends: 4
     peer_concurrent_receives: 5
   signer:
@@ -63,7 +64,8 @@ bifrost:
       chain_id: ThorChain
       start_block_height: 0
       block_retry_interval: 10s
-      block_height_discover_back_off: 5s
+      # polls the local thornode; a short backoff gets new blocks to keysign sooner
+      block_height_discover_back_off: 1s
       block_scan_processors: 1
       start_block: "0"
       http_request_timeout: 30s
@@ -84,6 +86,16 @@ bifrost:
     bootstrap_peers: ""
     external_ip: ""
     max_keyshare_recover_scan_blocks: 100
+    # keyshare_archive_rpc: OPTIONAL THORChain RPC endpoint with deeper (unpruned)
+    # block history. When a legacy keyshare backup is in the pruned part of this
+    # node's history — the whole scan window below the block-store floor, or just the
+    # clamped sub-window of a partly-available window — recovery makes ONE bounded,
+    # verify-only fetch from this endpoint before starting degraded. The endpoint is
+    # never trusted: a fetched
+    # backup is accepted only if it decrypts with this node's key AND the recovered
+    # share's pubkey equals the vault pubkey from THORChain. Default empty (no
+    # hardcoded third party) → the archive fetch is skipped.
+    keyshare_archive_rpc: ""
   chains:
     btc: &default-chain
       disabled: false
@@ -471,6 +483,12 @@ bifrost:
         chain_id: XRP
         gas_price_resolution: 100 # drops
         observation_flexibility_blocks: 40
+        # XRP closes a ledger every ~4s, so retry/timeout budgets are kept far
+        # tighter than the 30s/10 defaults inherited by slower chains. 5s also
+        # matches the xrpl-go rpc client's internal per-request context
+        # deadline, which caps any larger configured value.
+        http_request_timeout: 5s
+        max_http_request_retry: 3
       mempool_tx_id_cache_size: 0
       scanner_leveldb: *default-leveldb
 
@@ -1041,6 +1059,10 @@ thor:
   telemetry:
     slash_points: false
     price_per_node: false
+    trace_managers: false
+    trace_handlers: false
+    trace_contracts: false
+    trace_payloads: false
 
   # these suppress stdout only: api.logs capture records a line before the
   # filter runs, so a filtered module still appears in /thorchain/logs

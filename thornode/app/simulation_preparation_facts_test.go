@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"github.com/cosmos/cosmos-sdk/runtime"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/stretchr/testify/require"
 	"gitlab.com/thorchain/thornode/v3/common"
@@ -21,7 +20,7 @@ import (
 // stub. It is a synthetic state counterexample, not a replay of historical LPs.
 func TestSimulationPreparedPoolSumCanChangeWithoutCheapGuardChanges(t *testing.T) {
 	app, ctx := simulationFixture(t)
-	mgr := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, runtime.NewKVStoreService(app.keys[thortypes.StoreKey]), app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper)
+	mgr := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, app.keys[thortypes.StoreKey], app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper, &thorchain.Tracer{})
 	require.NoError(t, mgr.LoadManagerIfNecessary(ctx))
 	validators, err := app.ThorchainKeeper.ListActiveValidators(ctx)
 	require.NoError(t, err)

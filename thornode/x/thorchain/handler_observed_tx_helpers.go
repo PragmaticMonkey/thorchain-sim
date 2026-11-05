@@ -19,8 +19,9 @@ import (
 	mem "gitlab.com/thorchain/thornode/v3/x/thorchain/memo"
 )
 
-// processTxInAttestation processes a single attestation for an observed tx.
-// This is used by both MsgObservedTxIn (single attester) and MsgObservedTxInQuorum (multiple attesters).
+// processTxInAttestation applies a single attestation for an observed tx and saves
+// the voter. MsgObservedTxIn (single attester) uses it; MsgObservedTxQuorum applies
+// its attestations with applyTxInAttestation and saves the voter once.
 func processTxInAttestation(
 	ctx cosmos.Context,
 	mgr Manager,
@@ -30,6 +31,26 @@ func processTxInAttestation(
 	signer cosmos.AccAddress,
 	shouldSlashForDuplicate bool,
 ) (ObservedTxVoter, bool) {
+	voter, ok, added := applyTxInAttestation(ctx, mgr, voter, nas, tx, signer, shouldSlashForDuplicate)
+	if added {
+		mgr.Keeper().SetObservedTxInVoter(ctx, voter)
+	}
+	return voter, ok
+}
+
+// applyTxInAttestation records a single attestation on the voter without saving
+// it, so a quorum message can save the voter once after all its attestations.
+// It returns the voter, whether this attestation brought it to consensus, and
+// whether it was recorded: false for a duplicate, which leaves the voter unchanged.
+func applyTxInAttestation(
+	ctx cosmos.Context,
+	mgr Manager,
+	voter ObservedTxVoter,
+	nas NodeAccounts,
+	tx ObservedTx,
+	signer cosmos.AccAddress,
+	shouldSlashForDuplicate bool,
+) (ObservedTxVoter, bool, bool) {
 	k := mgr.Keeper()
 	slasher := mgr.Slasher()
 
@@ -64,7 +85,7 @@ func processTxInAttestation(
 	// gas/height race, re-observed once" case. Further variants (count >= 2) are
 	// self-inflicted spam and keep their observe slash point, so a node cannot file
 	// unlimited gas/height variants at zero cost to erase the per-observation charge.
-	redundantReObservation := voter.ShouldRefundRedundantObservation(tx, signer)
+	redundantReObservation := voter.ShouldRefundRedundantInboundObservation(tx, signer)
 
 	obsChain := telemetry.NewLabel("chain", telemChain(tx.Tx.Chain))
 	obsDir := telemetry.NewLabel("direction", "in")
@@ -78,7 +99,7 @@ func processTxInAttestation(
 			[]metrics.Label{obsChain, obsDir, telemetry.NewLabel("result", "duplicate")},
 		)
 		// A duplicate message, so do nothing further.
-		return voter, ok
+		return voter, ok, false
 	}
 
 	// Single mutually-exclusive attestation result per call; late wins over redundant.
@@ -108,18 +129,17 @@ func processTxInAttestation(
 
 			// This signer brings the voter to consensus;
 			// decrement all the signers' slash points and increment the non-signers' slash points.
-			signers := voter.GetObserveSigners()
+			signers := voter.GetInboundObserveSigners()
 			nonSigners := getNonSigners(nas, signers)
 			slasher.DecSlashPoints(slashCtx, observeSlashPoints, signers...)
 			slasher.IncSlashPoints(slashCtx, lackOfObservationPenalty, nonSigners...)
-			// Record the credited gas-agnostic observers on the consensus Tx so the
-			// ObservationDelayFlexibility branch below (keyed off Tx.HasSigned) does
-			// not refund the same node a second time when its own gas-used
-			// observation arrives after consensus has already formed.
+			// Persist the credited signer set, including legacy XMR observers,
+			// so later observations cannot collect the same consensus credit again.
 			voter.RecordObserveSigners(signers)
+			queueObservationTally(ctx, k, observationTallyKindTxIn, tx.Tx.Chain, tx.Tx.ID.String())
 		} else if ctx.BlockHeight() <= (voter.FinalisedHeight+observeFlex) &&
 			voter.Tx.IsFinal() == tx.IsFinal() &&
-			voter.Tx.EqualsConsensusIgnoreGas(tx) &&
+			voter.Tx.EqualsInboundObservationCredit(tx) &&
 			!voter.Tx.HasSigned(signer) {
 			// Track already-decremented slash points with the consensus Tx's Signers list.
 			voter.Tx.Signers = append(voter.Tx.Signers, signer.String())
@@ -145,18 +165,16 @@ func processTxInAttestation(
 
 			// This signer brings the voter to consensus;
 			// decrement all the signers' slash points and increment the non-signers' slash points.
-			signers := voter.GetObserveSigners()
+			signers := voter.GetInboundObserveSigners()
 			nonSigners := getNonSigners(nas, signers)
 			slasher.DecSlashPoints(slashCtx, observeSlashPoints, signers...)
 			slasher.IncSlashPoints(slashCtx, lackOfObservationPenalty, nonSigners...)
-			// Record the credited gas-agnostic observers on the consensus Tx so the
-			// ObservationDelayFlexibility branch below (keyed off Tx.HasSigned) does
-			// not refund the same node a second time when its own gas-used
-			// observation arrives after consensus has already formed.
+			// Persist the credited signer set, including legacy XMR observers,
+			// so later observations cannot collect the same consensus credit again.
 			voter.RecordObserveSigners(signers)
 		} else if ctx.BlockHeight() <= (voter.Height+observeFlex) &&
 			voter.Tx.IsFinal() == tx.IsFinal() &&
-			voter.Tx.EqualsConsensusIgnoreGas(tx) &&
+			voter.Tx.EqualsInboundObservationCredit(tx) &&
 			!voter.Tx.HasSigned(signer) {
 			// Track already-decremented slash points with the consensus Tx's Signers list.
 			voter.Tx.Signers = append(voter.Tx.Signers, signer.String())
@@ -172,10 +190,7 @@ func processTxInAttestation(
 		[]metrics.Label{obsChain, obsDir, telemetry.NewLabel("result", attResult)},
 	)
 
-	k.SetObservedTxInVoter(ctx, voter)
-
-	// Check to see if we have enough identical observations to process the transaction
-	return voter, ok
+	return voter, ok, true
 }
 
 // ensureVaultAndGetTxInVoter will make sure the vault exists, then get the ObservedTxInVoter from the store.
@@ -650,8 +665,9 @@ func xmrMigrateInboundMatchesTxOut(tx common.Tx, item TxOutItem) bool {
 	return !received.LT(minReceived) && !received.GT(maxReceived)
 }
 
-// processTxOutAttestation processes a single attestation for an observed tx.
-// This is used by both MsgObservedTxOut (single attester) and MsgObservedTxOutQuorum (multiple attesters).
+// processTxOutAttestation applies a single attestation for an observed tx and saves
+// the voter. MsgObservedTxOut (single attester) uses it; MsgObservedTxQuorum applies
+// its attestations with applyTxOutAttestation and saves the voter once.
 func processTxOutAttestation(
 	ctx cosmos.Context,
 	mgr Manager,
@@ -661,6 +677,26 @@ func processTxOutAttestation(
 	signer cosmos.AccAddress,
 	shouldSlashForDuplicate bool,
 ) (ObservedTxVoter, bool) {
+	voter, ok, added := applyTxOutAttestation(ctx, mgr, voter, nas, tx, signer, shouldSlashForDuplicate)
+	if added {
+		mgr.Keeper().SetObservedTxOutVoter(ctx, voter)
+	}
+	return voter, ok
+}
+
+// applyTxOutAttestation records a single attestation on the voter without saving
+// it, so a quorum message can save the voter once after all its attestations.
+// It returns the voter, whether this attestation brought it to consensus, and
+// whether it was recorded: false for a duplicate, which leaves the voter unchanged.
+func applyTxOutAttestation(
+	ctx cosmos.Context,
+	mgr Manager,
+	voter ObservedTxVoter,
+	nas NodeAccounts,
+	tx ObservedTx,
+	signer cosmos.AccAddress,
+	shouldSlashForDuplicate bool,
+) (ObservedTxVoter, bool, bool) {
 	k := mgr.Keeper()
 	slasher := mgr.Slasher()
 
@@ -695,7 +731,7 @@ func processTxOutAttestation(
 	// gas/height race, re-observed once" case. Further variants (count >= 2) are
 	// self-inflicted spam and keep their observe slash point, so a node cannot file
 	// unlimited gas/height variants at zero cost to erase the per-observation charge.
-	redundantReObservation := voter.ShouldRefundRedundantObservation(tx, signer)
+	redundantReObservation := voter.ShouldRefundRedundantOutboundObservation(tx, signer)
 
 	obsChain := telemetry.NewLabel("chain", telemChain(tx.Tx.Chain))
 	obsDir := telemetry.NewLabel("direction", "out")
@@ -709,7 +745,7 @@ func processTxOutAttestation(
 			[]metrics.Label{obsChain, obsDir, telemetry.NewLabel("result", "duplicate")},
 		)
 		// A duplicate message, so do nothing further.
-		return voter, ok
+		return voter, ok, false
 	}
 
 	// Single mutually-exclusive attestation result per call; late wins over redundant.
@@ -765,7 +801,7 @@ func processTxOutAttestation(
 
 			// This signer brings the voter to consensus;
 			// decrement all the signers' slash points and increment the non-signers' slash points.
-			signers := voter.GetObserveSigners()
+			signers := voter.GetOutboundObserveSigners()
 			nonSigners := getNonSigners(nas, signers)
 			slasher.DecSlashPoints(slashCtx, observeSlashPoints, signers...)
 			slasher.IncSlashPoints(slashCtx, lackOfObservationPenalty, nonSigners...)
@@ -774,9 +810,10 @@ func processTxOutAttestation(
 			// not refund the same node a second time when its own gas-used
 			// observation arrives after consensus has already formed.
 			voter.RecordObserveSigners(signers)
+			queueObservationTally(ctx, k, observationTallyKindTxOut, tx.Tx.Chain, tx.Tx.ID.String())
 		} else if ctx.BlockHeight() <= (voter.FinalisedHeight+observeFlex) &&
 			voter.Tx.IsFinal() == tx.IsFinal() &&
-			voter.Tx.EqualsConsensusIgnoreGas(tx) &&
+			voter.Tx.EqualsOutboundObservationCredit(tx) &&
 			!voter.Tx.HasSigned(signer) {
 			// Track already-decremented slash points with the consensus Tx's Signers list.
 			voter.Tx.Signers = append(voter.Tx.Signers, signer.String())
@@ -818,7 +855,7 @@ func processTxOutAttestation(
 
 			// This signer brings the voter to consensus;
 			// decrement all the signers' slash points and increment the non-signers' slash points.
-			signers := voter.GetObserveSigners()
+			signers := voter.GetOutboundObserveSigners()
 			nonSigners := getNonSigners(nas, signers)
 			slasher.DecSlashPoints(slashCtx, observeSlashPoints, signers...)
 			slasher.IncSlashPoints(slashCtx, lackOfObservationPenalty, nonSigners...)
@@ -829,7 +866,7 @@ func processTxOutAttestation(
 			voter.RecordObserveSigners(signers)
 		} else if ctx.BlockHeight() <= (voter.Height+observeFlex) &&
 			voter.Tx.IsFinal() == tx.IsFinal() &&
-			voter.Tx.EqualsConsensusIgnoreGas(tx) &&
+			voter.Tx.EqualsOutboundObservationCredit(tx) &&
 			!voter.Tx.HasSigned(signer) {
 			// Track already-decremented slash points with the consensus Tx's Signers list.
 			voter.Tx.Signers = append(voter.Tx.Signers, signer.String())
@@ -856,10 +893,7 @@ func processTxOutAttestation(
 		[]metrics.Label{obsChain, obsDir, telemetry.NewLabel("result", attResult)},
 	)
 
-	k.SetObservedTxOutVoter(ctx, voter)
-
-	// Check to see if we have enough identical observations to process the transaction
-	return voter, ok
+	return voter, ok, true
 }
 
 // countMatchingSigners counts the number of unique active node signers that have observed
@@ -1099,6 +1133,11 @@ func handleObservedTxOutQuorum(
 		debitVault(ctx, mgr, &vault, tx, toSlash, vaultDeficitReasonVaultSlash)
 		if err := k.SetVault(ctx, vault); err != nil {
 			ctx.Logger().Error("fail to save vault", "error", err)
+		} else if tx.Tx.Chain.RequiresTerminalErrataOutcome() {
+			// Record the principal debit only once it is stored, so errata
+			// restores exactly what this observation removed from the vault.
+			voter.UpdatedVault = true
+			k.SetObservedTxOutVoter(ctx, voter)
 		}
 
 		return nil
@@ -1210,6 +1249,7 @@ func handleObservedTxOutQuorum(
 	}
 
 	// If sending from one of our vaults, decrement coins
+	principalDebited := false
 	vault, err := k.GetVault(ctx, tx.ObservedPubKey)
 	if err != nil {
 		ctx.Logger().Error("fail to get vault", "error", err)
@@ -1231,6 +1271,7 @@ func handleObservedTxOutQuorum(
 				// THORChain must record the deficit and halt/signal rather than keep
 				// phantom credit on the vault.
 				debitVault(ctx, mgr, &vault, tx, tx.Tx.Coins, vaultDeficitReasonOutbound)
+				principalDebited = true
 			}
 			vault.OutboundTxCount++
 		}
@@ -1266,6 +1307,10 @@ func handleObservedTxOutQuorum(
 		}
 		if err := k.SetVault(ctx, vault); err != nil {
 			ctx.Logger().Error("fail to save vault", "error", err)
+		} else if principalDebited && tx.Tx.Chain.RequiresTerminalErrataOutcome() {
+			// Record the principal debit only once it is stored, so errata
+			// restores exactly what this observation removed from the vault.
+			voter.UpdatedVault = true
 		}
 	}
 	saveXMRSpentOutputRefsWithQuorum(ctx, mgr, voter, tx, activeNodeAccounts)

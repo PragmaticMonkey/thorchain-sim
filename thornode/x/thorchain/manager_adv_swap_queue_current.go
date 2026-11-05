@@ -767,6 +767,29 @@ func (vm *SwapQueueAdv) AddSwapQueueItem(ctx cosmos.Context, mgr Manager, msg *M
 	return nil
 }
 
+// advSwapQueueMaxFailedReasons bounds the per-item FailedSwapReasons telemetry
+// slice that EndBlock persists on every re-write of a streaming swap. Without a
+// bound each failed sub-swap appends a full error string that is never trimmed,
+// growing the stored MsgSwap blob to megabytes for a long-lived failing swap and
+// pinning that blob in the IAVL node cache (the dominant driver of validator RSS
+// growth to GOMEMLIMIT). Only the error-string history is trimmed; FailedSwaps
+// is deliberately left intact so FailCount()/SuccessCount() are unchanged.
+const advSwapQueueMaxFailedReasons = 10
+
+// capFailedSwapReasons trims msg.State.FailedSwapReasons to the most recent
+// advSwapQueueMaxFailedReasons entries. It copies into a fresh slice (rather than
+// re-slicing) so the discarded strings and the original backing array become
+// unreachable and can be freed. FailedSwaps is intentionally NOT touched: its
+// length is FailCount(), which drives SuccessCount() and limit-swap settlement.
+func capFailedSwapReasons(msg *MsgSwap) {
+	if msg == nil || msg.State == nil {
+		return
+	}
+	if n := len(msg.State.FailedSwapReasons); n > advSwapQueueMaxFailedReasons {
+		msg.State.FailedSwapReasons = append([]string(nil), msg.State.FailedSwapReasons[n-advSwapQueueMaxFailedReasons:]...)
+	}
+}
+
 // EndBlock trigger the real swap to be processed
 func (vm *SwapQueueAdv) EndBlock(ctx cosmos.Context, mgr Manager, telemetryEnabled bool) error {
 	// Readiness and handler validation repeatedly query the same Mimir/halt
@@ -794,7 +817,7 @@ func (vm *SwapQueueAdv) EndBlock(ctx cosmos.Context, mgr Manager, telemetryEnabl
 	rapidSwapMax := mgr.Keeper().GetConfigInt64(ctx, constants.AdvSwapQueueRapidSwapMax)
 
 	// During simulations, keep todo empty to avoid limit swap discovery blocking on iterators
-	isSimulation := ctx.Value(constants.CtxSimulationMode) == true
+	isSimulation := isSimulationMode(ctx)
 
 	todo := make(tradePairs, 0)
 	todoSeen := make(tradePairSet)
@@ -916,7 +939,21 @@ func (vm *SwapQueueAdv) EndBlock(ctx cosmos.Context, mgr Manager, telemetryEnabl
 
 			// make the primary swap using the cached context
 			var settleMsg string
-			_, emit, effectiveInput, handleErr := swapHandler.runWithEmitAndInput(cacheCtx, msg)
+			effectiveInput := cosmos.ZeroUint()
+			emit, handleErr := runTracedHandler(
+				cacheCtx,
+				mgr.Tracer(),
+				handlerTrace{path: pathAdvancedSwapQueue, msg: msg},
+				func() (cosmos.Uint, error) {
+					result := cosmos.ZeroUint()
+					err := runLuviGuarded(ctx, cacheCtx, mgr, msg, func(runCtx cosmos.Context) error {
+						var runErr error
+						_, result, effectiveInput, runErr = swapHandler.runWithEmitAndInput(runCtx, msg)
+						return runErr
+					})
+					return result, err
+				},
+			)
 			// Every handler invocation consumes execution budget. State progression
 			// may still be skipped for failed market swaps on rapid iterations, but
 			// failures must not make MaxSwapsPerBlock ineffective as a CPU bound.
@@ -961,6 +998,7 @@ func (vm *SwapQueueAdv) EndBlock(ctx cosmos.Context, mgr Manager, telemetryEnabl
 				msg.State.LastHeight = ctx.BlockHeight()
 				msg.Tx.Coins[0].Amount = originalAmount
 				msg.TradeTarget = originalTradeTarget
+				capFailedSwapReasons(msg)
 				if err := vm.k.SetAdvSwapQueueItemState(cacheCtx, *msg); err != nil {
 					ctx.Logger().Error("fail to save swap item in cache context, discarding swap", "error", err)
 					continue
@@ -1011,6 +1049,7 @@ func (vm *SwapQueueAdv) EndBlock(ctx cosmos.Context, mgr Manager, telemetryEnabl
 			msg.TradeTarget = originalTradeTarget
 
 			// Save the updated swap state (failure path — no pool commit to be inconsistent with)
+			capFailedSwapReasons(msg)
 			if err := vm.k.SetAdvSwapQueueItemState(ctx, *msg); err != nil {
 				ctx.Logger().Error("fail to save swap item", "error", err)
 			}

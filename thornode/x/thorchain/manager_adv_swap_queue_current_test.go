@@ -5,10 +5,13 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	. "gopkg.in/check.v1"
 
 	"gitlab.com/thorchain/thornode/v3/common"
 	"gitlab.com/thorchain/thornode/v3/common/cosmos"
+	"gitlab.com/thorchain/thornode/v3/common/telemetry"
 	"gitlab.com/thorchain/thornode/v3/constants"
 	"gitlab.com/thorchain/thornode/v3/x/thorchain/keeper"
 	"gitlab.com/thorchain/thornode/v3/x/thorchain/types"
@@ -707,6 +710,13 @@ func (s AdvSwapQueueSuite) TestTradePairsTodo(c *C) {
 
 func (s AdvSwapQueueSuite) TestEndBlock(c *C) {
 	ctx, mgr := setupManagerForTest(c)
+	tracer, tracerErr := NewTracer(
+		TraceConfig{TraceHandlers: true},
+		true,
+		prometheus.NewRegistry(),
+	)
+	c.Assert(tracerErr, IsNil)
+	mgr.tracer = tracer
 	seedActiveAdvSwapVault(c, ctx, mgr)
 	mgr.txOutStore = NewTxStoreDummy()
 	book := newSwapQueueAdv(mgr.Keeper())
@@ -794,6 +804,19 @@ func (s AdvSwapQueueSuite) TestEndBlock(c *C) {
 
 	err = book.EndBlock(ctx, mgr, false)
 	c.Assert(err, IsNil)
+	msgType := msgTypeURL(&MsgSwap{})
+	traced := testutil.ToFloat64(tracer.handlerRuns.WithLabelValues(
+		msgType,
+		pathAdvancedSwapQueue,
+		telemetry.ModeExecution,
+		telemetry.OutcomeSuccess,
+	)) + testutil.ToFloat64(tracer.handlerRuns.WithLabelValues(
+		msgType,
+		pathAdvancedSwapQueue,
+		telemetry.ModeExecution,
+		telemetry.OutcomeError,
+	))
+	c.Assert(traced > 0, Equals, true)
 
 	items, err := mgr.TxOutStore().GetOutboundItems(ctx)
 	c.Assert(err, IsNil)
@@ -8487,4 +8510,48 @@ func (s AdvSwapQueueSuite) TestRapidSwapRefreshesPairsWhenDerivedPoolReactivates
 	// Iteration 1 must see THOR.ETH in pairs/index/todo and fill the limit.
 	c.Assert(mgr.Keeper().HasAdvSwapQueueItem(ctx, limit.Tx.ID, 0), Equals, false,
 		Commentf("limit swap on reactivated derived pool should fill in the same block"))
+}
+
+// TestCapFailedSwapReasons verifies capFailedSwapReasons trims the
+// FailedSwapReasons telemetry slice to the most recent
+// advSwapQueueMaxFailedReasons entries while leaving FailedSwaps untouched, so
+// FailCount()/SuccessCount() are unchanged (the cap is a storage bound, not a
+// consensus-accounting change).
+func (s AdvSwapQueueSuite) TestCapFailedSwapReasons(c *C) {
+	const n = 55
+	reasons := make([]string, n)
+	fails := make([]uint64, n)
+	for i := 0; i < n; i++ {
+		reasons[i] = fmt.Sprintf("reason-%d", i)
+		fails[i] = uint64(i)
+	}
+	msg := &MsgSwap{
+		State: &types.SwapState{
+			Count:             100,
+			FailedSwaps:       append([]uint64(nil), fails...),
+			FailedSwapReasons: append([]string(nil), reasons...),
+		},
+	}
+	beforeFail := msg.FailCount()
+	beforeSuccess := msg.SuccessCount()
+
+	capFailedSwapReasons(msg)
+
+	// reasons trimmed to the last advSwapQueueMaxFailedReasons, order preserved
+	c.Check(msg.State.FailedSwapReasons, HasLen, advSwapQueueMaxFailedReasons)
+	c.Check(msg.State.FailedSwapReasons[0], Equals, fmt.Sprintf("reason-%d", n-advSwapQueueMaxFailedReasons))
+	c.Check(msg.State.FailedSwapReasons[advSwapQueueMaxFailedReasons-1], Equals, fmt.Sprintf("reason-%d", n-1))
+	// FailedSwaps untouched -> FailCount/SuccessCount unchanged (consensus-safe)
+	c.Check(msg.State.FailedSwaps, HasLen, n)
+	c.Check(msg.FailCount(), Equals, beforeFail)
+	c.Check(msg.SuccessCount(), Equals, beforeSuccess)
+
+	// at/below the cap: unchanged
+	small := &MsgSwap{State: &types.SwapState{FailedSwapReasons: []string{"a", "b"}}}
+	capFailedSwapReasons(small)
+	c.Check(small.State.FailedSwapReasons, HasLen, 2)
+
+	// nil-safe
+	capFailedSwapReasons(nil)
+	capFailedSwapReasons(&MsgSwap{})
 }

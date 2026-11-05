@@ -9,7 +9,6 @@ import (
 	wasmkeeper "github.com/CosmWasm/wasmd/x/wasm/keeper"
 	"github.com/CosmWasm/wasmd/x/wasm/keeper/testdata"
 	abci "github.com/cometbft/cometbft/abci/types"
-	"github.com/cosmos/cosmos-sdk/runtime"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/stretchr/testify/require"
 	"gitlab.com/thorchain/thornode/v3/common"
@@ -38,7 +37,7 @@ func TestSimulationSequenceCarriesGenuineUploadsAndRunsEveryNativeEndBlock(t *te
 	runeFunds = sdk.NewCoins(sdk.NewInt64Coin("rune", 100_000_100))
 	require.NoError(t, app.BankKeeper.MintCoins(parent, thortypes.ModuleName, runeFunds))
 	require.NoError(t, app.BankKeeper.SendCoinsFromModuleToAccount(parent, thortypes.ModuleName, owner, runeFunds))
-	mgr := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, runtime.NewKVStoreService(app.keys[thortypes.StoreKey]), app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper)
+	mgr := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, app.keys[thortypes.StoreKey], app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper, &thorchain.Tracer{})
 	require.NoError(t, mgr.LoadManagerIfNecessary(parent))
 	deposit := thortypes.NewMsgDeposit(common.Coins{common.NewCoin(common.RuneAsset(), cosmos.NewUint(20_000_000))}, "=:BTC-BTC:"+owner.String()+":0/1/1", owner)
 	_, err = thorchain.NewDepositHandler(mgr).Run(parent, deposit)

@@ -17,7 +17,6 @@ import (
 	abci "github.com/cometbft/cometbft/abci/types"
 	tmproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	dbm "github.com/cosmos/cosmos-db"
-	"github.com/cosmos/cosmos-sdk/runtime"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	"github.com/stretchr/testify/require"
@@ -99,7 +98,7 @@ func TestSimulationEndBlockUsesRealSchedulerQueueAndDiscardsState(t *testing.T) 
 	existingOwner := thortypes.GetRandomBech32Addr()
 	require.NoError(t, app.BankKeeper.MintCoins(parent, thortypes.ModuleName, sdk.NewCoins(sdk.NewInt64Coin("rune", 20_000_000))))
 	require.NoError(t, app.BankKeeper.SendCoinsFromModuleToAccount(parent, thortypes.ModuleName, existingOwner, sdk.NewCoins(sdk.NewInt64Coin("rune", 20_000_000))))
-	managers := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, runtime.NewKVStoreService(app.keys[thortypes.StoreKey]), app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper)
+	managers := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, app.keys[thortypes.StoreKey], app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper, &thorchain.Tracer{})
 	require.NoError(t, managers.LoadManagerIfNecessary(parent))
 	existing := thortypes.NewMsgDeposit(common.Coins{common.NewCoin(common.RuneAsset(), cosmos.NewUint(20_000_000))}, "=:BTC-BTC:"+contract.String()+":0/1/1", existingOwner)
 	_, err = thorchain.NewDepositHandler(managers).Run(parent, existing)

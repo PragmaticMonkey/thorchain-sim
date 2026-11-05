@@ -11,7 +11,7 @@ endif
 # Config
 ########################################################################################
 
-.PHONY: build test test-xmr-frost-e2e tools export healthcheck run-mocknet build-mocknet stop-mocknet halt-mocknet ps-mocknet reset-mocknet logs-mocknet openapi test-performance test-performance-quick test-performance-all test-performance-analyze test-performance-profile-cpu test-performance-profile-mem test-performance-trace test-performance-clean test-xmr-e2e
+.PHONY: build test test-xmr-frost-e2e tools export healthcheck run-mocknet build-mocknet stop-mocknet halt-mocknet ps-mocknet reset-mocknet logs-mocknet openapi test-performance test-performance-quick test-performance-all test-performance-analyze test-performance-profile-cpu test-performance-profile-mem test-performance-trace test-performance-clean test-xmr-e2e perf-mix perf-bench perf-ab perf-profile perf-guard perf-times ci-health test-ci-health
 
 # mocknet docker compose files and overrides for macOS
 DOCKER_COMPOSE_FILES ?= -f build/docker/docker-compose.yml
@@ -94,7 +94,8 @@ TEST_BUILD_FLAGS := -parallel=$(PARALLELISM) -tags=mocknet
 ifdef RUN
 RUN_FLAG := -run=$(RUN)
 endif
-XMR_E2E_RUN := TestSeraiDistributedSignAndSubmitFlow|TestSeraiDistributedSignFailsClosedWhenThresholdCannotBeMet|TestKeygenFailsClosedWhenPeerCoordinationFails|TestXMRScannerInboundDeferredReferenceMemoAttribution|TestXMRScannerInboundMemolessDeferredAttribution|TestXMRReportSolvencyMultiVaultAccounting
+# Monero scanner attribution + solvency gates (bifrost/pkg/chainclients/monero/e2e_gates_test.go).
+XMR_E2E_RUN := ^(TestXMRScannerInboundNoteMemoAttribution|TestXMRScannerInboundMemolessDeferredAttribution|TestXMRScannerOutgoingMemolessDeferredAttribution|TestXMRReportSolvencyMultiVaultAccounting)$$
 BINARIES?=./cmd/thornode ./cmd/bifrost ./tools/recover-keyshare-backup
 GOVERSION=$(shell awk '($$1 == "go") { print $$2 }' go.mod)
 
@@ -106,6 +107,10 @@ endif
 endif
 
 HTTPS_GIT := https://gitlab.com/thorchain/thornode.git
+
+# Compare stacked MRs with their target branch; other runs keep the develop baseline.
+PROTO_BREAKING_BRANCH ?= $(or $(CI_MERGE_REQUEST_TARGET_BRANCH_NAME),develop)
+export PROTO_BREAKING_BRANCH
 
 ########################################################################################
 # Targets
@@ -129,10 +134,16 @@ generate-abi:
 	@cp chain/evm/router-abi.json test/simulation/pkg/evm/abi/router.json
 
 openapi:
-	@docker run --rm \
+	@image='$(DOCKER_MIRROR)openapitools/openapi-generator-cli:v6.0.0@sha256:310bd0353c11863c0e51e5cb46035c9e0778d4b9c6fe6a7fc8307b3b41997a35'; \
+	if ! docker image inspect "$$image" >/dev/null 2>&1 && ! docker pull -q "$$image" >/dev/null; then \
+		if [ -z '$(DOCKER_MIRROR)' ]; then exit 1; fi; \
+		image='openapitools/openapi-generator-cli:v6.0.0@sha256:310bd0353c11863c0e51e5cb46035c9e0778d4b9c6fe6a7fc8307b3b41997a35'; \
+		docker pull -q "$$image" >/dev/null || exit 1; \
+	fi; \
+	docker run --rm \
 		--user $(shell id -u):$(shell id -g) \
 		-v $$PWD/openapi:/mnt \
-		$(DOCKER_MIRROR)openapitools/openapi-generator-cli:v6.0.0@sha256:310bd0353c11863c0e51e5cb46035c9e0778d4b9c6fe6a7fc8307b3b41997a35 \
+		"$$image" \
 		generate -i /mnt/openapi.yaml -g go -o /mnt/gen
 	@rm openapi/gen/go.mod openapi/gen/go.sum
 	@find ./openapi/gen -type f -print0 | xargs -0 sed -i.bak \
@@ -184,7 +195,8 @@ proto-lint:
 	@$(protoImage) sh -c "cd proto/thorchain/v1 && buf lint --error-format=json"
 
 proto-check-breaking:
-	@$(protoImage) sh -c "cd proto/thorchain/v1 && buf breaking --against $(HTTPS_GIT)#branch=develop,subdir=proto/thorchain/v1"
+	@$(protoImage) sh -c 'cd proto/thorchain/v1 && buf breaking --against "$$1"' sh \
+		"$(HTTPS_GIT)#branch=$$PROTO_BREAKING_BRANCH,subdir=proto/thorchain/v1"
 
 # ------------------------------ Docs ------------------------------
 
@@ -234,8 +246,12 @@ lint:
 	@./scripts/lint.sh
 	@./scripts/trunk check --no-fix --show-existing --upstream origin/develop
 
+.PHONY: test-lint-tokens
+test-lint-tokens:
+	@./scripts/tests/test-lint-tokens.bash
+
 # The three checks are independent; run them at once, each one's output kept together.
-lint-ci:
+lint-ci: test-lint-tokens
 	@$(MAKE) --no-print-directory -j3 --output-sync=target lint-ci-scripts lint-ci-golangci lint-ci-trunk
 
 lint-ci-scripts:
@@ -246,6 +262,32 @@ lint-ci-golangci:
 
 lint-ci-trunk:
 	@./scripts/trunk-ci.sh
+
+# Install a pre-push hook that runs CI's lint (and, opt-in, generate) checks;
+# see scripts/git-hooks/pre-push. It goes in the clone's shared hooks directory,
+# so every worktree gets it, and it runs the checked-out copy of the script, so
+# it follows the branch. Refuses to replace a different pre-push hook.
+define PRE_PUSH_HOOK
+#!/bin/sh
+# Installed by `make install-git-hooks`.
+hook="$$(git rev-parse --show-toplevel)/scripts/git-hooks/pre-push"
+if [ -x "$$hook" ]; then exec "$$hook" "$$@"; fi
+endef
+
+install-git-hooks: export PRE_PUSH_HOOK := $(PRE_PUSH_HOOK)
+install-git-hooks:
+	@dest="$$(git rev-parse --path-format=absolute --git-common-dir)/hooks/pre-push"; \
+	if [ -e "$$dest" ] && [ "$$(cat "$$dest")" != "$$PRE_PUSH_HOOK" ]; then \
+		echo "$$dest is a different hook; not replacing it. Remove it or call scripts/git-hooks/pre-push from it."; \
+		exit 1; \
+	fi; \
+	mkdir -p "$$(dirname "$$dest")"; \
+	printf '%s\n' "$$PRE_PUSH_HOOK" >"$$dest"; \
+	chmod +x "$$dest"; \
+	echo "Installed $$dest"; \
+	if hooks_path=$$(git config core.hooksPath); then \
+		echo "Warning: core.hooksPath is $$hooks_path, so git does not run hooks from $$(dirname "$$dest")."; \
+	fi
 
 # ------------------------------ Unit Tests ------------------------------
 
@@ -276,8 +318,10 @@ test-coverage-sum:
 	@go tool cover -html=coverage.txt -o coverage.html
 
 test:
+ifneq ($(filter test,$(MAKECMDGOALS)),)
 ifeq ($(TEST_DIR),$(TEST_PATHS))
 	@$(MAKE) test-network-specific
+endif
 endif
 	@go test ${TEST_BUILD_FLAGS} ${RUN_FLAG} ${TEST_DIR}
 	@TAG=stagenet $(MAKE) build
@@ -286,24 +330,54 @@ test-all: test-network-specific
 	@go test ${TEST_BUILD_FLAGS} ${RUN_FLAG} "./..."
 
 test-go-tss:
-	@go test ${TEST_BUILD_FLAGS} ${RUN_FLAG} --race "./bifrost/tss/go-tss/..."
+	@python3 scripts/test-quality-run.py --tags mocknet --race --parallel $(PARALLELISM) --run '$(RUN)' --max-skips 0 --report-dir test-quality-reports/root-mocknet-go-tss ./bifrost/tss/go-tss/...
 
 test-xmr-e2e:
 	@go test -count=1 ./bifrost/pkg/chainclients/monero -run '${XMR_E2E_RUN}'
 
 test-network-specific:
-	@go test -tags stagenet ${RUN_FLAG} ./common
-	@go test -tags chainnet ${RUN_FLAG} ./common
-	@go test -tags mainnet ${RUN_FLAG} ./common ./bifrost/pkg/chainclients/utxo/...
-	@go test -tags mainnet ./x/thorchain -run TestPackage -check.f Migrate # mainnet store-migration tests are mainnet-tagged; otherwise they never run in CI (unit-tests job is mocknet-only)
-	@go test -tags mocknet ${RUN_FLAG} ./common ./bifrost/pkg/chainclients/utxo/...
+	@python3 scripts/test-quality-run.py --tags stagenet --run '$(RUN)' --report-dir test-quality-reports/network-stagenet ./common
+	@python3 scripts/test-quality-run.py --tags chainnet --run '$(RUN)' --report-dir test-quality-reports/network-chainnet ./common
+	@python3 scripts/test-quality-run.py --tags mainnet --run '$(RUN)' --report-dir test-quality-reports/network-mainnet ./common ./bifrost/pkg/chainclients/utxo/...
+	@python3 scripts/test-quality-run.py --tags mainnet --run TestPackage --test-arg=-check.f --test-arg='Migrate|Migration19to20Suite|EthThorRestoreSuite' --report-dir test-quality-reports/network-mainnet-migration ./x/thorchain # mainnet store-migration tests run under the gocheck TestPackage entrypoint (CI unit-tests is mocknet-only). The suites Migration19to20Suite/EthThorRestoreSuite lack the substring "Migrate", so -check.f names them explicitly; this filter must stay in sync with scripts/test-quality-inventory.py SELECTIONS (enforced by test_selection_filters_match_the_makefile).
+	@python3 scripts/test-quality-run.py --tags mocknet --run '$(RUN)' --report-dir test-quality-reports/network-mocknet ./common ./bifrost/pkg/chainclients/utxo/...
 
 test-race:
 	@go test -race ${TEST_BUILD_FLAGS} ${RUN_FLAG} ${TEST_DIR}
 
 # bifrost is the concurrent half of the system; go-tss is covered by test-go-tss.
+# ebifrost processes concurrent Bifrost callbacks on the thornode side.
 test-race-bifrost:
-	@go test -race -timeout 20m ${TEST_BUILD_FLAGS} ${RUN_FLAG} $$(go list ./bifrost/... | grep -v bifrost/tss/go-tss)
+	@python3 scripts/test-quality-run.py --tags mocknet --race --parallel $(PARALLELISM) --run '$(RUN)' --timeout 20m $(if $(RUN),,--require-package-tests /x/thorchain/ebifrost) --forbid-skip-package /x/thorchain/ebifrost --exclude-prefix gitlab.com/thorchain/thornode/v3/bifrost/tss/go-tss --report-dir test-quality-reports/root-mocknet-race-bifrost ./bifrost/... ./x/thorchain/ebifrost
+
+# Each command emits inventory, JSON events, JUnit, and filtered coverage in a
+# separate directory so a skipped security test cannot pass unnoticed.
+.PHONY: test-quality-simulation test-quality-mainnet
+test-quality-simulation:
+	@python3 scripts/test-quality-run.py --module test/simulation --tags mocknet --fresh \
+		--allow-skip-test TestDogeStalledBroadcastIsNotDuplicated \
+		--allow-skip-test TestZecIsolatedFunding \
+		--require-gocheck /actors/core:1 --require-gocheck /pkg/solana:1 \
+		--require-gocheck /pkg/types:7 \
+		--report-dir test-quality-reports/simulation-mocknet ./...
+
+test-quality-mainnet:
+	@python3 scripts/test-quality-run.py --tags mainnet --fresh --run '^TestNewClientRejectsNonMainnetDaemonOnMainnet$$' --require-test TestNewClientRejectsNonMainnetDaemonOnMainnet --report-dir test-quality-reports/root-mainnet-monero ./bifrost/pkg/chainclients/monero
+
+# Tests that need a real L1 daemon. Each daemon must be fresh and used by no
+# simulation, because the tests spend from the mocknet master address. Set
+# ZEC_DAEMON to an official zebrad binary, and DOGE_SIM_INTEGRATION_RPC_URL and
+# ZEC_SIM_INTEGRATION_RPC_URL to the mocknet dogecoind and Zebra RPC endpoints.
+# A skipped test fails the run, so an unset variable cannot pass unnoticed.
+.PHONY: test-utxo-daemons
+test-utxo-daemons:
+	@python3 scripts/test-quality-run.py --tags mocknet --fresh --run '^TestV[56]Zebra$$' \
+		--require-test TestV5Zebra --require-test TestV6Zebra --max-skips 0 \
+		--report-dir test-quality-reports/utxo-daemons-zebra ./bifrost/pkg/chainclients/utxo/zcash
+	@python3 scripts/test-quality-run.py --module test/simulation --tags mocknet --fresh \
+		--run '^(TestDogeStalledBroadcastIsNotDuplicated|TestZecIsolatedFunding)$$' \
+		--require-test TestDogeStalledBroadcastIsNotDuplicated --require-test TestZecIsolatedFunding --max-skips 0 \
+		--report-dir test-quality-reports/utxo-daemons-simulation ./pkg/utxo
 
 # ------------------------------ Performance Tests ------------------------------
 
@@ -372,6 +446,41 @@ test-performance-clean:
 	@rm -rf test/performance/results/*
 	@echo "Performance results cleaned."
 
+# ------------------------------ Perf Iteration ------------------------------
+# Mainnet-weighted perf framework; see test/performance/README.md "Perf iteration".
+# LABEL names the results dir under test/performance/results; BENCH filters benchmarks.
+
+LABEL ?= $(shell git rev-parse --short HEAD)
+BENCH ?= ^BenchmarkPerf
+
+perf-mix:
+	@go run ./tools/perf/mainnet-mix
+
+perf-bench:
+	@./scripts/perf/bench.sh $(LABEL) '$(BENCH)'
+
+perf-ab:
+	@./scripts/perf/ab.sh $(LABEL) '$(BENCH)' $(BASE)
+
+perf-profile:
+	@./scripts/perf/profile.sh $(LABEL) '$(BENCH)'
+
+perf-guard:
+	@./scripts/perf/guard.sh $(LABEL) $(BASE)
+
+perf-times:
+	@./scripts/perf/test-times.sh $(LABEL)
+
+# ------------------------------ CI Health ------------------------------
+# Why MR pipeline jobs fail; see tools/ci-health/README.md.
+# Pass options with CI_HEALTH_ARGS, e.g. CI_HEALTH_ARGS="--since 2026-01-01".
+
+ci-health:
+	@python3 tools/ci-health/run.py all $(CI_HEALTH_ARGS)
+
+test-ci-health:
+	@python3 -m unittest discover -s tools/ci-health -v
+
 # ------------------------------ Regression Tests ------------------------------
 
 REGTEST_BIN_DIR ?= /regtest
@@ -422,7 +531,7 @@ _test-regression:
 test-simulation: build-mocknet reset-mocknet test-simulation-no-reset
 
 TEST_SIMULATION_STAGES ?= seed,bootstrap,xmr-coverage,arb,swaps,memoless-swaps,consolidate,memoless-refunds,solvency,ragnarok
-TEST_SIMULATION_CLUSTER_STAGES ?= seed,bootstrap,xmr-coverage,xmr-spent-refs,swaps,memoless-swaps,inactive-vault-refunds,memoless-refunds,cluster-churn,solvency,xmr-post-churn,ragnarok
+TEST_SIMULATION_CLUSTER_STAGES ?= seed,bootstrap,xmr-coverage,xmr-spent-refs,swaps,memoless-swaps,inactive-vault-refunds,memoless-refunds,cluster-churn,tron-solvency-fragmentation,solvency,xmr-post-churn,ragnarok
 # A full cluster run must fail rather than silently omit unavailable XMR coverage.
 TEST_SIMULATION_REQUIRE_XMR ?= 1
 
@@ -430,7 +539,7 @@ TEST_SIMULATION_REQUIRE_XMR ?= 1
 test-mocknet-startup:
 	@python3 -m unittest discover -s build/scripts/tests -v
 
-# Render every XMR profile and check the effective per-validator settings.
+# Render every XMR profile and check deployment contracts and reset authentication.
 test-xmr-readiness-config:
 	@python3 -m unittest discover -s build/docker/tests -p 'test_xmr_readiness.py' -v
 
@@ -452,47 +561,49 @@ test-simulation-cluster: test-mocknet-startup test-xmr-readiness-config prepare-
 		--network host -w /app \
 		thornode-simtest sh -c 'make _test-simulation'
 
-# Reproduce the XMR monovault keygen mass-jailing (issue: keygen timing skew
-# jails members that participated). One bifrost (pig) gets a test-only
-# shortened FROST round-3 wait via XMR_KEYGEN_JAIL_ROUND3_TIMEOUT_MS, and
-# netem adds symmetric latency on every bifrost's p2p port so transcript
-# verifications lag round payloads by one hop. The victim then abandons a DKG
-# its peers can finish, and the xmr-keygen-jail actor asserts the resulting
-# split: new XMR vault created AND a member jailed for "failed to vote keygen
-# in time". Tune the two knobs if the split does not reproduce: the round-3
-# timeout must sit between one and two netem delays after round-3 start.
-# The delay must be small enough that the regular Asgard go-tss keygen (n-of-n
-# over the same p2p port, much chattier than FROST) still succeeds, or the new
-# XMR monovault is never activated ("waiting for regular vault rotation before
-# activating xmr monovault") and the repro stalls. 500ms is mainnet-realistic;
-# the round-3 timeout must sit between one and two netem delays.
-XMR_KEYGEN_JAIL_ROUND3_TIMEOUT_MS ?= 750
-XMR_KEYGEN_JAIL_NETEM_DELAY_MS ?= 500
+# Force pig to time out after sending its round-3 payload, then require
+# same-ceremony quorum adoption with a locally finalized share and four votes.
+# Bootstrap must finish before netem so the P2P mesh can form. The 100ms wait
+# is shorter than one 500ms network delay; transcript confirmation now has its
+# own deadline, so the old two-hops-in-one-deadline assumption no longer holds.
+# Keep netem modest enough for the regular Asgard keygen to finish too.
+XMR_KEYGEN_RECOVERY_ROUND3_TIMEOUT_MS ?= 100
+XMR_KEYGEN_RECOVERY_NETEM_DELAY_MS ?= 500
 
-test-simulation-keygen-jail: export XMR_KEYGEN_JAIL_ROUND3_TIMEOUT_MS := $(XMR_KEYGEN_JAIL_ROUND3_TIMEOUT_MS)
-test-simulation-keygen-jail: build-test-simulation build-mocknet-cluster reset-mocknet-cluster
-	@docker stop docker-midgard-1 docker-midgard-db-1 >/dev/null 2>&1 || true
+.PHONY: test-simulation-xmr-keygen-recovery
+test-simulation-xmr-keygen-recovery: export XMR_KEYGEN_RECOVERY_ROUND3_TIMEOUT_MS := $(XMR_KEYGEN_RECOVERY_ROUND3_TIMEOUT_MS)
+test-simulation-xmr-keygen-recovery: test-mocknet-startup test-xmr-readiness-config prepare-mocknet-cluster
+	@docker compose $(DOCKER_COMPOSE_FILES) stop midgard midgard-db >/dev/null 2>&1 || true
 	@echo "running seed+bootstrap BEFORE latency injection so the bifrost p2p mesh can form"
 	@echo "(netem-from-start makes the multi-round-trip libp2p handshake exceed the dial"
 	@echo " timeout, so no p2p connection ever forms and every churn keygen times out)"
 	@STAGES=seed,bootstrap docker run --rm ${DOCKER_TTY_ARGS} \
-		-e PARALLELISM=$(PARALLELISM) -e STAGES \
+		-e PARALLELISM=$(PARALLELISM) -e STAGES -e XMR_POST_CHURN_REQUIRED=1 \
+		-e RANDOM_SEED_HEX -e SIMULATION_PPROF_ADDRESS \
 		-e XMR_SIM_HELPER_ENDPOINT -e XMR_SIM_HELPER_AUTH_BEARER \
 		-e XMR_FROST_ENDPOINT -e XMR_FROST_AUTH_BEARER \
 		--network host -w /app \
 		thornode-simtest sh -c 'make _test-simulation'
-	@echo "applying netem delay $(XMR_KEYGEN_JAIL_NETEM_DELAY_MS)ms to bifrost p2p (port 5040)"
-	@for c in docker-bifrost-1 docker-bifrost-cat-1 docker-bifrost-fox-1 docker-bifrost-pig-1 docker-bifrost-frog-1; do \
-		docker run --rm --net container:$$c --cap-add NET_ADMIN alpine:3.20 sh -c "\
+	@echo "applying netem delay $(XMR_KEYGEN_RECOVERY_NETEM_DELAY_MS)ms to bifrost p2p (port 5040)"
+	@for service in bifrost bifrost-cat bifrost-fox bifrost-pig bifrost-frog; do \
+		c=$$(docker compose $(DOCKER_COMPOSE_FILES) ps -q $$service); \
+		[ -n "$$c" ] || exit 1; \
+		docker run --rm --net container:"$$c" --cap-add NET_ADMIN alpine:3.20 sh -c "\
 			apk add -q iproute2 && \
 			tc qdisc replace dev eth0 root handle 1: prio bands 4 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 && \
-			tc qdisc add dev eth0 parent 1:4 handle 40: netem delay $(XMR_KEYGEN_JAIL_NETEM_DELAY_MS)ms && \
+			tc qdisc add dev eth0 parent 1:4 handle 40: netem delay $(XMR_KEYGEN_RECOVERY_NETEM_DELAY_MS)ms && \
 			tc filter add dev eth0 parent 1: protocol ip u32 match ip dport 5040 0xffff flowid 1:4 && \
 			tc filter add dev eth0 parent 1: protocol ip u32 match ip sport 5040 0xffff flowid 1:4" \
 			|| exit 1; \
 	done
-	@STAGES=xmr-keygen-jail docker run --rm ${DOCKER_TTY_ARGS} \
-		-e PARALLELISM=$(PARALLELISM) -e STAGES \
+	@log_dir=$$(mktemp -d); \
+	touch "$$log_dir/pig.log"; \
+	docker compose $(DOCKER_COMPOSE_FILES) logs --no-color --no-log-prefix --follow bifrost-pig > "$$log_dir/pig.log" 2>&1 & log_pid=$$!; \
+	trap 'kill "$$log_pid" 2>/dev/null || true; wait "$$log_pid" 2>/dev/null || true; rm -f "$$log_dir/pig.log"; rmdir "$$log_dir"' EXIT; \
+	STAGES=xmr-keygen-recovery docker run --rm ${DOCKER_TTY_ARGS} \
+		-v "$$log_dir:/keygen-recovery:ro" -e XMR_KEYGEN_RECOVERY_LOG=/keygen-recovery/pig.log \
+		-e PARALLELISM=$(PARALLELISM) -e STAGES -e XMR_POST_CHURN_REQUIRED=1 \
+		-e RANDOM_SEED_HEX -e SIMULATION_PPROF_ADDRESS \
 		-e XMR_SIM_HELPER_ENDPOINT -e XMR_SIM_HELPER_AUTH_BEARER \
 		-e XMR_FROST_ENDPOINT -e XMR_FROST_AUTH_BEARER \
 		--network host -w /app \

@@ -4,20 +4,21 @@
 
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
-**Tx** | [**Tx**](Tx.md) |  | 
-**ObservedPubKey** | Pointer to **string** |  | [optional] 
-**ObservedPubKeyEddsa** | Pointer to **string** |  | [optional] 
-**ExternalObservedHeight** | Pointer to **int64** | the block height on the external source chain when the transaction was observed, not provided if chain is THOR | [optional] 
-**ExternalConfirmationDelayHeight** | Pointer to **int64** | the block height on the external source chain when confirmation counting will be complete, not provided if chain is THOR | [optional] 
-**Aggregator** | Pointer to **string** | the outbound aggregator to use, will also match a suffix | [optional] 
-**AggregatorTarget** | Pointer to **string** | the aggregator target asset provided to transferOutAndCall | [optional] 
-**AggregatorTargetLimit** | Pointer to **string** | the aggregator target asset limit provided to transferOutAndCall | [optional] 
-**Signers** | Pointer to **[]string** |  | [optional] 
-**KeysignMs** | Pointer to **int64** |  | [optional] 
-**OutHashes** | Pointer to **[]string** |  | [optional] 
-**SpentOutputRefs** | Pointer to [**[]OutputRef**](OutputRef.md) | XMR outbound spent outputs and key images committed by observers. | [optional] 
-**XmrTxKey** | Pointer to **string** | XMR outbound tx private key used by third parties to verify recipient outputs. | [optional] 
-**Status** | Pointer to **string** |  | [optional] 
+**Tx** | [**Tx**](Tx.md) |  |
+**ObservedPubKey** | Pointer to **string** |  | [optional]
+**ObservedPubKeyEddsa** | Pointer to **string** |  | [optional]
+**ExternalObservedHeight** | Pointer to **int64** | the block height on the external source chain when the transaction was observed, not provided if chain is THOR | [optional]
+**ExternalConfirmationDelayHeight** | Pointer to **int64** | the block height on the external source chain when confirmation counting will be complete, not provided if chain is THOR | [optional]
+**Aggregator** | Pointer to **string** | the outbound aggregator to use, will also match a suffix | [optional]
+**AggregatorTarget** | Pointer to **string** | the aggregator target asset provided to transferOutAndCall | [optional]
+**AggregatorTargetLimit** | Pointer to **string** | the aggregator target asset limit provided to transferOutAndCall | [optional]
+**Signers** | Pointer to **[]string** |  | [optional]
+**KeysignMs** | Pointer to **int64** |  | [optional]
+**OutHashes** | Pointer to **[]string** |  | [optional]
+**SpentOutputRefs** | Pointer to [**[]OutputRef**](OutputRef.md) | XMR outbound spent outputs and key images committed by observers. | [optional]
+**XmrTxKey** | Pointer to **string** | XMR outbound tx private key used by third parties to verify recipient outputs. | [optional]
+**XmrMinedHeight** | Pointer to **int64** | Original XMR mined height, retained when observation height changes at finalization. Zero means unavailable or pre-mining. | [optional]
+**Status** | Pointer to **string** |  | [optional]
 
 ## Methods
 
@@ -357,6 +358,31 @@ SetXmrTxKey sets XmrTxKey field to given value.
 `func (o *ObservedTx) HasXmrTxKey() bool`
 
 HasXmrTxKey returns a boolean if a field has been set.
+
+### GetXmrMinedHeight
+
+`func (o *ObservedTx) GetXmrMinedHeight() int64`
+
+GetXmrMinedHeight returns the XmrMinedHeight field if non-nil, zero value otherwise.
+
+### GetXmrMinedHeightOk
+
+`func (o *ObservedTx) GetXmrMinedHeightOk() (*int64, bool)`
+
+GetXmrMinedHeightOk returns a tuple with the XmrMinedHeight field if it's non-nil, zero value otherwise
+and a boolean to check if the value has been set.
+
+### SetXmrMinedHeight
+
+`func (o *ObservedTx) SetXmrMinedHeight(v int64)`
+
+SetXmrMinedHeight sets XmrMinedHeight field to given value.
+
+### HasXmrMinedHeight
+
+`func (o *ObservedTx) HasXmrMinedHeight() bool`
+
+HasXmrMinedHeight returns a boolean if a field has been set.
 
 ### GetStatus
 

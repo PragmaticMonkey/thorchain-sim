@@ -12,7 +12,6 @@ import (
 
 	wasmkeeper "github.com/CosmWasm/wasmd/x/wasm/keeper"
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
-	"github.com/cosmos/cosmos-sdk/runtime"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	"github.com/stretchr/testify/require"
@@ -245,7 +244,7 @@ func TestSimulationPreparedMissingFailedChunkAndCapacityRollback(t *testing.T) {
 			f := newPreparedNativeFixture(t, name, count)
 			parentDigest := simulationStateDigest(f.app, f.parent)
 			ctx, _ := f.parent.CacheContext()
-			mgr := thorchain.NewManagers(f.app.ThorchainKeeper, f.app.appCodec, runtime.NewKVStoreService(f.app.keys[thortypes.StoreKey]), f.app.BankKeeper, f.app.AccountKeeper, f.app.UpgradeKeeper, f.app.WasmKeeper)
+			mgr := thorchain.NewManagers(f.app.ThorchainKeeper, f.app.appCodec, f.app.keys[thortypes.StoreKey], f.app.BankKeeper, f.app.AccountKeeper, f.app.UpgradeKeeper, f.app.WasmKeeper, &thorchain.Tracer{})
 			require.NoError(t, mgr.LoadManagerIfNecessary(ctx))
 			mgr.GasMgr().BeginBlock()
 			ctx = thorchain.WithSimulationManager(ctx, mgr)
@@ -317,7 +316,7 @@ func TestSimulationPreparedSchedulerLeavesPoolKVUnchanged(t *testing.T) {
 	parentDigest := simulationStateDigest(f.app, f.parent)
 	ctx, _ := f.parent.CacheContext()
 	ctx = ctx.WithEventManager(sdk.NewEventManager())
-	mgr := thorchain.NewManagers(f.app.ThorchainKeeper, f.app.appCodec, runtime.NewKVStoreService(f.app.keys[thortypes.StoreKey]), f.app.BankKeeper, f.app.AccountKeeper, f.app.UpgradeKeeper, f.app.WasmKeeper)
+	mgr := thorchain.NewManagers(f.app.ThorchainKeeper, f.app.appCodec, f.app.keys[thortypes.StoreKey], f.app.BankKeeper, f.app.AccountKeeper, f.app.UpgradeKeeper, f.app.WasmKeeper, &thorchain.Tracer{})
 	require.NoError(t, mgr.LoadManagerIfNecessary(ctx))
 	mgr.GasMgr().BeginBlock()
 	ctx = thorchain.WithSimulationManager(ctx, mgr)

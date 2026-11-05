@@ -138,7 +138,9 @@ func initRootCmd(
 
 	// AddCommandsWithStartCmdOptions, unlike AddCommands, does not register
 	// module-hash-by-height, so add it here to keep it in every build.
-	server.AddCommandsWithStartCmdOptions(rootCmd, app.DefaultNodeHome, newApp, appExport, startCmdOptions(addModuleInitFlags))
+	startOpts := startCmdOptions(addModuleInitFlags)
+	startOpts.DBOpener = openAppDB
+	server.AddCommandsWithStartCmdOptions(rootCmd, app.DefaultNodeHome, newApp, appExport, startOpts)
 	rootCmd.AddCommand(server.ModuleHashByHeightQuery(newApp))
 	wasmcli.ExtendUnsafeResetAllCmd(rootCmd)
 
@@ -166,9 +168,13 @@ func addModuleInitFlags(startCmd *cobra.Command) {
 		if err := serverCtx.Viper.BindPFlags(cmd.Flags()); err != nil {
 			return fmt.Errorf("fail to bind flags,err: %w", err)
 		}
+		if err := setAppDBBlockCache(serverCtx.Viper); err != nil {
+			return err
+		}
 
 		// replace sdk logger with thorlog
 		if zl, ok := serverCtx.Logger.Impl().(*zerolog.Logger); ok {
+			zl = consoleLogOutput(zl, serverCtx.Viper, cmd.OutOrStdout())
 			logger := zl.With().CallerWithSkipFrameCount(3).Logger()
 			serverCtx.Logger = thorlog.SdkLogWrapper{
 				Logger: &logger,

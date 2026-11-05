@@ -3,7 +3,6 @@ package app
 import (
 	"testing"
 
-	"github.com/cosmos/cosmos-sdk/runtime"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
@@ -25,7 +24,7 @@ func TestSimulationPreparedFeeModuleCanMutatePoolsThroughMemolessDeposit(t *test
 			beforeParent := simulationStateDigest(app, parent)
 			ctx, _ := parent.CacheContext()
 			ctx = ctx.WithBlockHeight(parent.BlockHeight() + 1)
-			mgr := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, runtime.NewKVStoreService(app.keys[thortypes.StoreKey]), app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper)
+			mgr := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, app.keys[thortypes.StoreKey], app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper, &thorchain.Tracer{})
 			require.NoError(t, mgr.LoadManagerIfNecessary(ctx))
 			ctx = thorchain.WithSimulationManager(ctx, mgr)
 			require.Nil(t, ctx.Value(thorchain.ContextKeyTxMemo), "scheduled execution supplies no outer transaction memo")

@@ -62,6 +62,8 @@ func TestSimulationInstantiate2AndExistingBankTransfersDiscardState(t *testing.T
 	require.ErrorContains(t, err, "explicitly explained")
 	request.PolicyOverrides = nil
 	app.ThorchainKeeper.SetMimir(parent, "HaltWasmGlobal", 0)
+	// Current develop enforces its permission/deployer policy directly.
+	// The mainnet-only WasmDeployEnabled gate is not part of this profile.
 	app.ThorchainKeeper.SetMimir(parent, "WasmPermissionless", 0)
 	restricted = simulationStateDigest(app, parent)
 	_, err = app.SimulateOnContext(parent, false, request)

@@ -25,6 +25,7 @@ import (
 	wasmvmtypes "github.com/CosmWasm/wasmvm/v2/types"
 	abci "github.com/cometbft/cometbft/abci/types"
 	tmproto "github.com/cometbft/cometbft/proto/tendermint/types"
+	cmtlocal "github.com/cometbft/cometbft/rpc/client/local"
 	dbm "github.com/cosmos/cosmos-db"
 	"github.com/cosmos/cosmos-sdk/baseapp"
 	"github.com/cosmos/cosmos-sdk/client"
@@ -70,12 +71,14 @@ import (
 	stakingkeeper "github.com/cosmos/cosmos-sdk/x/staking/keeper"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	"github.com/cosmos/gogoproto/proto"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cast"
 
 	"github.com/CosmWasm/wasmd/x/wasm"
 	wasmkeeper "github.com/CosmWasm/wasmd/x/wasm/keeper"
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
 	appparams "gitlab.com/thorchain/thornode/v3/app/params"
+	thornodeconfig "gitlab.com/thorchain/thornode/v3/config"
 	"gitlab.com/thorchain/thornode/v3/constants"
 	thorlog "gitlab.com/thorchain/thornode/v3/log"
 	"gitlab.com/thorchain/thornode/v3/openapi"
@@ -370,7 +373,7 @@ func NewChainApp(
 	)
 
 	app.ThorchainKeeper = thorchainkeeperv1.NewKeeper(
-		app.appCodec, runtime.NewKVStoreService(keys[thorchaintypes.StoreKey]), app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper,
+		app.appCodec, keys[thorchaintypes.StoreKey], app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper,
 	)
 
 	wasmDir := filepath.Join(homePath, "data") // "wasm" subdirectory created here
@@ -393,7 +396,8 @@ func NewChainApp(
 		wasmOpts,
 		wasmkeeper.WithQueryPlugins(
 			&wasmkeeper.QueryPlugins{
-				Grpc: wrappedGrpcQuerier,
+				Grpc:   wrappedGrpcQuerier,
+				Custom: app.tracedCosmosKVQuery,
 			},
 		),
 		wasmkeeper.WithGasRegister(WasmGasRegister),
@@ -429,16 +433,32 @@ func NewChainApp(
 		authtypes.NewModuleAddress(thorchain.ModuleName).String(),
 	)
 
+	// --- Module Options ---
+	telemetryEnabled := cast.ToBool(appOpts.Get("telemetry.enabled"))
+	telemetryConfig := thornodeconfig.GetThornode().Telemetry
+	testApp := cast.ToBool(appOpts.Get(TestApp))
+
+	tracer, err := thorchain.NewTracer(thorchain.TraceConfig{
+		TraceManagers:  telemetryConfig.TraceManagers,
+		TraceHandlers:  telemetryConfig.TraceHandlers,
+		TraceContracts: telemetryConfig.TraceContracts,
+		TracePayloads:  telemetryConfig.TracePayloads,
+	}, telemetryEnabled, prometheus.DefaultRegisterer)
+	if err != nil {
+		logger.Error("failed to initialize execution tracer; tracing disabled", "error", err)
+		tracer = &thorchain.Tracer{}
+	}
+
+	tracingWasmKeeper := schedulerkeeper.NewTracingWasmKeeper(
+		wasmkeeper.NewDefaultPermissionKeeper(&app.WasmKeeper),
+		tracer,
+	)
 	app.SchedulerKeeper = schedulerkeeper.NewKeeper(
 		app.appCodec,
 		runtime.NewKVStoreService(keys[schedulertypes.StoreKey]),
-		wasmkeeper.NewDefaultPermissionKeeper(&app.WasmKeeper),
+		tracingWasmKeeper,
 		authtypes.NewModuleAddress(thorchain.ModuleName).String(),
 	)
-
-	// --- Module Options ---
-	telemetryEnabled := cast.ToBool(appOpts.Get("telemetry.enabled"))
-	testApp := cast.ToBool(appOpts.Get(TestApp))
 
 	// default true when the key is absent (e.g. preserved pre-upgrade app.toml);
 	// routing degrades to ABCI on its own if the gRPC server is not running
@@ -447,7 +467,7 @@ func NewChainApp(
 		app.restQueryViaGRPC = cast.ToBool(v)
 	}
 
-	mgrs := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, runtime.NewKVStoreService(keys[thorchaintypes.StoreKey]), app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper)
+	mgrs := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec, keys[thorchaintypes.StoreKey], app.BankKeeper, app.AccountKeeper, app.UpgradeKeeper, app.WasmKeeper, tracer)
 	app.msgServiceRouter.AddCustomRoute("cosmos.bank.v1beta1.Msg", thorchain.NewBankSendHandler(thorchain.NewSendHandler(mgrs)))
 
 	thorchainModule := thorchain.NewAppModule(mgrs, telemetryEnabled, testApp)
@@ -921,6 +941,13 @@ func (app *THORChainApp) RegisterTxService(clientCtx client.Context) {
 
 // RegisterTendermintService implements the Application.RegisterTendermintService method.
 func (app *THORChainApp) RegisterTendermintService(clientCtx client.Context) {
+	// With CometBFT in-process the SDK hands us a client that calls the node
+	// directly; serve /thorchain/block through it instead of a JSON-RPC round
+	// trip to the node's own RPC server.
+	if lc, ok := clientCtx.Client.(*cmtlocal.Local); ok {
+		thorchain.SetLocalTendermintClient(lc)
+	}
+
 	cmtApp := server.NewCometABCIWrapper(app)
 	cmtservice.RegisterTendermintService(
 		clientCtx,

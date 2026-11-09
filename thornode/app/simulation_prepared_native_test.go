@@ -64,8 +64,16 @@ func newPreparedNativeFixture(t *testing.T, name string, finCount int) preparedN
 	fins := []sdk.AccAddress{fin}
 	for i := 1; i < finCount; i++ {
 		extraInit := finInit
+		extraID := finID
+		if path := os.Getenv("RUJIRA_FIN_SECOND_WASM"); path != "" {
+			code, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.NotEqual(t, sha256.Sum256(finCode), sha256.Sum256(code), "mixed FIN versions need distinct bytecode")
+			extraID, _, err = permission.Create(parent, owner, code, nil)
+			require.NoError(t, err)
+		}
 
-		extra, _, err := permission.Instantiate(parent, finID, owner, nil, extraInit, fmt.Sprintf("actual-fin-%d", i), nil)
+		extra, _, err := permission.Instantiate(parent, extraID, owner, nil, extraInit, fmt.Sprintf("actual-fin-%d", i), nil)
 		require.NoError(t, err)
 		fins = append(fins, extra)
 	}
@@ -181,7 +189,10 @@ func TestSimulationPreparedPublicArbConsecutiveJobs(t *testing.T) {
 			}
 			second := SimulationRequest{Balances: first.Balances}
 			results, err := f.app.SimulateSequenceOnContext(f.parent, []SimulationRequest{first, second})
-			if name == "wrong-checksum" || name == "impure-config" {
+			// Old artifacts reject mismatched pins; new artifacts must settle
+			// the same native fixture despite the obsolete checksum value.
+			pinned := os.Getenv("RUJIRA_FIN_CODE_UNPINNED") != "1"
+			if (name == "wrong-checksum" && pinned) || name == "impure-config" {
 				require.Error(t, err)
 				if name == "wrong-checksum" {
 					require.ErrorContains(t, err, "untrusted prepared FIN code")

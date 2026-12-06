@@ -18,7 +18,44 @@ import (
 	thortypes "gitlab.com/thorchain/thornode/v3/x/thorchain/types"
 )
 
-// TestGhostGas measures complete native transactions. This includes all
+type ghostGasCase struct {
+	name, operation              string
+	vaultOnly, high, fin, stress bool
+	vaults, positions, markets   int
+}
+
+var ghostGasCases = []ghostGasCase{
+	{name: "vault-deposit-low", operation: "deposit", vaultOnly: true},
+	{name: "vault-withdraw-low", operation: "withdraw", vaultOnly: true},
+	{name: "vault-borrow-low", operation: "borrow", vaultOnly: true},
+	{name: "vault-repay-low", operation: "repay", vaultOnly: true},
+	{name: "vault-deposit-high", operation: "deposit", vaultOnly: true, high: true},
+	{name: "vault-withdraw-high", operation: "withdraw", vaultOnly: true, high: true},
+	{name: "vault-borrow-high", operation: "borrow", vaultOnly: true, high: true},
+	{name: "vault-repay-high", operation: "repay", vaultOnly: true, high: true},
+	{name: "credit-create", operation: "create"},
+	{name: "credit-borrow", operation: "borrow"},
+	{name: "credit-repay", operation: "repay"},
+	{name: "credit-withdraw", operation: "withdraw"},
+	{name: "credit-liquidate", operation: "liquidate"},
+	{name: "credit-read-stress", operation: "check", stress: true},
+	{name: "credit-vaults-8-check", operation: "check", vaults: 8},
+	{name: "credit-vaults-8-borrow", operation: "borrow", vaults: 8},
+	{name: "credit-vaults-8-stress", operation: "check", vaults: 8, stress: true},
+	{name: "credit-fin-check-0", operation: "check", fin: true},
+	{name: "credit-fin-check-1", operation: "check", fin: true, positions: 1},
+	{name: "credit-fin-check-32", operation: "check", fin: true, positions: 32},
+	{name: "credit-fin-check-64", operation: "check", fin: true, positions: 64},
+	{name: "credit-fin-borrow-0", operation: "borrow", fin: true},
+	{name: "credit-fin-borrow-1", operation: "borrow", fin: true, positions: 1},
+	{name: "credit-fin-borrow-32", operation: "borrow", fin: true, positions: 32},
+	{name: "credit-fin-borrow-64", operation: "borrow", fin: true, positions: 64},
+	{name: "credit-fin-markets-4", operation: "check", fin: true, positions: 4, markets: 4},
+	{name: "credit-fin-markets-8", operation: "check", fin: true, positions: 8, markets: 8},
+	{name: "credit-fin-markets-8-stress", operation: "check", fin: true, stress: true, positions: 8, markets: 8},
+}
+
+// TestGhostGas measures contract execution SDK gas. This includes all
 // contract-to-contract queries made while Credit resolves collateral or debt.
 func TestGhostGas(t *testing.T) {
 	accountPath := os.Getenv("RUJ_GHOST_ACCOUNT_WASM")
@@ -30,31 +67,35 @@ func TestGhostGas(t *testing.T) {
 	require.NotEmpty(t, accountPath)
 	require.NotEmpty(t, vaultPath)
 	require.NotEmpty(t, creditPath)
-	cases := []string{
-		"vault-deposit-low", "vault-withdraw-low", "vault-borrow-low", "vault-repay-low",
-		"vault-deposit-high", "vault-withdraw-high", "vault-borrow-high", "vault-repay-high",
-		"credit-create", "credit-borrow", "credit-repay", "credit-withdraw", "credit-liquidate",
-		"credit-read-stress", "credit-vaults-8-check", "credit-vaults-8-borrow", "credit-vaults-8-stress",
-		"credit-fin-check-0", "credit-fin-check-1", "credit-fin-check-32", "credit-fin-check-64",
-		"credit-fin-borrow-0", "credit-fin-borrow-1", "credit-fin-borrow-32", "credit-fin-borrow-64",
-		"credit-fin-markets-4", "credit-fin-markets-8", "credit-fin-markets-8-stress",
+	selected := map[string]bool{}
+	if raw := os.Getenv("RUJ_GHOST_CASES"); raw != "" {
+		for _, name := range strings.Split(raw, ",") {
+			selected[name] = true
+		}
 	}
-	selected := "," + os.Getenv("RUJ_GHOST_CASES") + ","
+	known := map[string]bool{}
+	for _, scenario := range ghostGasCases {
+		known[scenario.name] = true
+	}
+	for name := range selected {
+		require.Truef(t, known[name], "unknown benchmark case %q", name)
+	}
 	runCount := 0
-	for _, name := range cases {
-		if selected != ",," && !strings.Contains(selected, ","+name+",") {
+	for _, scenario := range ghostGasCases {
+		if len(selected) > 0 && !selected[scenario.name] {
 			continue
 		}
-		if strings.HasPrefix(name, "credit-fin-") && os.Getenv("RUJ_GHOST_FIN_WASM") == "" {
+		if scenario.fin && os.Getenv("RUJ_GHOST_FIN_WASM") == "" {
 			continue
 		}
 		runCount++
-		t.Run(name, func(t *testing.T) { runGhostGasCase(t, name) })
+		t.Run(scenario.name, func(t *testing.T) { runGhostGasCase(t, scenario) })
 	}
 	require.Positive(t, runCount, "no benchmark cases selected; FIN cases require RUJ_GHOST_FIN_WASM")
 }
 
-func runGhostGasCase(t *testing.T, caseName string) {
+func runGhostGasCase(t *testing.T, scenario ghostGasCase) {
+	caseName := scenario.name
 	const usdc = "eth-usdc-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
 	const btc = "btc-btc"
 	readCode := func(name string) []byte {
@@ -62,7 +103,7 @@ func runGhostGasCase(t *testing.T, caseName string) {
 		require.NoError(t, err, name)
 		return code
 	}
-	app, ctx := simulationFixture(t)
+	app, ctx := simulationPerformanceFixture(t)
 	ctx = ctx.WithChainID("thorchain-1").WithBlockHeight(28_618_201)
 	require.NoError(t, app.ThorchainKeeper.SetPrice(ctx, thortypes.OraclePrice{Symbol: "BTC", Price: "2"}))
 	require.NoError(t, app.ThorchainKeeper.SetPrice(ctx, thortypes.OraclePrice{Symbol: "USDC", Price: "1"}))
@@ -130,7 +171,7 @@ func runGhostGasCase(t *testing.T, caseName string) {
 	require.NoError(t, err)
 	_, err = app.WasmKeeper.Sudo(ctx, vault, marshal(map[string]any{"set_borrower": map[string]any{"contract": borrower.String(), "limit": "100000000"}}))
 	require.NoError(t, err)
-	if strings.HasPrefix(caseName, "credit-vaults-8-") {
+	if scenario.vaults == 8 {
 		for _, asset := range []struct{ denom, symbol string }{
 			{"eth-eth", "ETH"}, {"ltc-ltc", "LTC"}, {"doge-doge", "DOGE"},
 			{"zec-zec", "ZEC"}, {"sol-sol", "SOL"}, {"bch-bch", "BCH"}, {"avax-avax", "AVAX"},
@@ -168,6 +209,80 @@ func runGhostGasCase(t *testing.T, caseName string) {
 		return exec(vault, borrower, map[string]any{"market": map[string]any{"borrow": map[string]any{"amount": fmt.Sprint(amount), "callback": nil, "delegate": nil}}}, nil)
 	}
 	receipt := "x/ghost-vault/" + usdc
+	var account sdk.AccAddress
+	snapshot := func() any {
+		var vaultStatus struct {
+			DebtPool struct {
+				Size, Shares string
+			} `json:"debt_pool"`
+			DepositPool struct {
+				Size, Shares string
+			} `json:"deposit_pool"`
+		}
+		response, err := app.WasmKeeper.QuerySmart(ctx, vault, []byte(`{"status":{}}`))
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(response, &vaultStatus))
+		borrowerDebt := func(addr sdk.AccAddress) string {
+			response, err := app.WasmKeeper.QuerySmart(ctx, vault, marshal(map[string]any{"borrower": map[string]string{"addr": addr.String()}}))
+			require.NoError(t, err)
+			var state struct {
+				Current string `json:"current"`
+			}
+			require.NoError(t, json.Unmarshal(response, &state))
+			return state.Current
+		}
+		var accounts struct {
+			Accounts []struct {
+				Account string `json:"account"`
+			} `json:"accounts"`
+		}
+		response, err = app.WasmKeeper.QuerySmart(ctx, credit, marshal(map[string]any{"accounts": map[string]any{"owner": owner.String(), "tag": nil}}))
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(response, &accounts))
+		balances := map[string]string{
+			"owner":               app.BankKeeper.GetAllBalances(ctx, owner).String(),
+			"borrower_liquidator": app.BankKeeper.GetAllBalances(ctx, borrower).String(),
+			"vault":               app.BankKeeper.GetAllBalances(ctx, vault).String(),
+			"credit":              app.BankKeeper.GetAllBalances(ctx, credit).String(),
+		}
+		if len(account) == 0 && len(accounts.Accounts) == 1 {
+			account, err = sdk.AccAddressFromBech32(accounts.Accounts[0].Account)
+			require.NoError(t, err)
+		}
+		outcome := map[string]any{
+			"vault_debt_size":      vaultStatus.DebtPool.Size,
+			"vault_debt_shares":    vaultStatus.DebtPool.Shares,
+			"vault_deposit_size":   vaultStatus.DepositPool.Size,
+			"vault_deposit_shares": vaultStatus.DepositPool.Shares,
+			"direct_borrower_debt": borrowerDebt(borrower),
+			"credit_borrower_debt": borrowerDebt(credit),
+			"accounts":             len(accounts.Accounts),
+			"balances":             balances,
+		}
+		if len(account) != 0 {
+			balances["account"] = app.BankKeeper.GetAllBalances(ctx, account).String()
+			response, err = app.WasmKeeper.QuerySmart(ctx, credit, marshal(map[string]any{"account": account.String()}))
+			require.NoError(t, err)
+			var state struct {
+				LTV         string `json:"ltv"`
+				Collaterals []struct {
+					Full     string `json:"value_full"`
+					Adjusted string `json:"value_adjusted"`
+				} `json:"collaterals"`
+				Debts []struct {
+					Value string `json:"value"`
+				} `json:"debts"`
+			}
+			require.NoError(t, json.Unmarshal(response, &state))
+			outcome["account_ltv"] = state.LTV
+			outcome["collaterals"] = state.Collaterals
+			outcome["debts"] = state.Debts
+		}
+		return outcome
+	}
+	logOutcome := func() {
+		t.Logf("GHOST_OUTCOME case=%s json=%s", caseName, marshal(snapshot()))
+	}
 	measure := func(contract, sender sdk.AccAddress, msg any, funds sdk.Coins) {
 		measured := ctx.WithGasMeter(storetypes.NewGasMeter(100_000_000))
 		start := time.Now()
@@ -175,22 +290,23 @@ func runGhostGasCase(t *testing.T, caseName string) {
 		gas := measured.GasMeter().GasConsumed()
 		t.Logf("GHOST_GAS case=%s gas=%d elapsed_ns=%d outcome=%v", caseName, gas, time.Since(start).Nanoseconds(), err)
 		require.NoError(t, err)
+		logOutcome()
 	}
-	if len(caseName) >= 6 && caseName[:6] == "vault-" {
+	if scenario.vaultOnly {
 		require.NoError(t, deposit(10_000_000))
-		if len(caseName) >= 5 && caseName[len(caseName)-4:] == "high" {
+		if scenario.high {
 			require.NoError(t, borrow(8_000_000))
 		}
 		ctx = ctx.WithBlockTime(ctx.BlockTime().Add(24 * time.Hour)).WithBlockHeight(ctx.BlockHeight() + 1)
-		switch caseName {
-		case "vault-deposit-low", "vault-deposit-high":
+		switch scenario.operation {
+		case "deposit":
 			measure(vault, owner, map[string]any{"deposit": map[string]any{"callback": nil}}, sdk.NewCoins(sdk.NewInt64Coin(usdc, 1_000_000)))
-		case "vault-withdraw-low", "vault-withdraw-high":
+		case "withdraw":
 			measure(vault, owner, map[string]any{"withdraw": map[string]any{"callback": nil}}, sdk.NewCoins(sdk.NewInt64Coin(receipt, 500_000)))
-		case "vault-borrow-low", "vault-borrow-high":
+		case "borrow":
 			measure(vault, borrower, map[string]any{"market": map[string]any{"borrow": map[string]any{"amount": "1000000", "callback": nil, "delegate": nil}}}, nil)
-		case "vault-repay-low", "vault-repay-high":
-			if caseName == "vault-repay-low" {
+		case "repay":
+			if !scenario.high {
 				require.NoError(t, borrow(1_000_000))
 			}
 			measure(vault, borrower, map[string]any{"market": map[string]any{"repay": map[string]any{"delegate": nil}}}, sdk.NewCoins(sdk.NewInt64Coin(usdc, 500_000)))
@@ -199,7 +315,7 @@ func runGhostGasCase(t *testing.T, caseName string) {
 	}
 	require.NoError(t, deposit(10_000_000))
 	create := map[string]any{"create": map[string]any{"salt": "AA==", "label": "perf", "tag": "perf"}}
-	if caseName == "credit-create" {
+	if scenario.operation == "create" {
 		measure(credit, owner, create, nil)
 		return
 	}
@@ -213,7 +329,7 @@ func runGhostGasCase(t *testing.T, caseName string) {
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(response, &accounts))
 	require.Len(t, accounts.Accounts, 1)
-	account, err := sdk.AccAddressFromBech32(accounts.Accounts[0].Account)
+	account, err = sdk.AccAddressFromBech32(accounts.Accounts[0].Account)
 	require.NoError(t, err)
 	require.NoError(t, app.BankKeeper.SendCoins(ctx, owner, account, sdk.NewCoins(sdk.NewInt64Coin(btc, 6_000))))
 	measureReadBatch := func() {
@@ -227,8 +343,9 @@ func runGhostGasCase(t *testing.T, caseName string) {
 			total += measured.GasMeter().GasConsumed()
 		}
 		t.Logf("GHOST_GAS case=%s count=32 total_gas=%d elapsed_ns=%d outcome=<nil>", caseName, total, time.Since(start).Nanoseconds())
+		logOutcome()
 	}
-	if strings.HasPrefix(caseName, "credit-fin-") {
+	if scenario.fin {
 		require.NoError(t, app.BankKeeper.SendCoins(ctx, owner, account, sdk.NewCoins(sdk.NewInt64Coin(usdc, 20_000))))
 		finID, _, err := permission.Create(ctx, owner, readCode("RUJ_GHOST_FIN_WASM"), nil)
 		require.NoError(t, err)
@@ -242,16 +359,7 @@ func runGhostGasCase(t *testing.T, caseName string) {
 		}
 		fin, _, err := permission.Instantiate(ctx, finID, owner, owner, marshal(finInit), "ghost-perf-fin", nil)
 		require.NoError(t, err)
-		var positionCount, marketCount int
-		_, err = fmt.Sscanf(caseName, "credit-fin-check-%d", &positionCount)
-		if err != nil {
-			_, err = fmt.Sscanf(caseName, "credit-fin-borrow-%d", &positionCount)
-		}
-		if err != nil {
-			_, err = fmt.Sscanf(caseName, "credit-fin-markets-%d", &marketCount)
-			positionCount = marketCount
-		}
-		require.NoError(t, err)
+		positionCount, marketCount := scenario.positions, scenario.markets
 		if positionCount > 0 {
 			_, err = app.WasmKeeper.Sudo(ctx, credit, marshal(map[string]any{"set_fin_code_id": map[string]any{"code_id": finID, "approved": true}}))
 			require.NoError(t, err)
@@ -310,11 +418,11 @@ func runGhostGasCase(t *testing.T, caseName string) {
 		}
 		require.Equal(t, positionCount, found)
 		t.Logf("GHOST_FIN_FIXTURE case=%s positions=%d markets=%d", caseName, found, max(1, marketCount))
-		if strings.HasSuffix(caseName, "-stress") {
+		if scenario.stress {
 			measureReadBatch()
 			return
 		}
-		if strings.Contains(caseName, "-check-") || marketCount > 0 {
+		if scenario.operation == "check" {
 			measure(credit, owner, map[string]any{"check_account": map[string]any{"addr": account.String()}}, nil)
 		} else {
 			measure(credit, owner, map[string]any{"account": map[string]any{"addr": account.String(), "msgs": []any{map[string]any{"borrow": map[string]any{"denom": usdc, "amount": "1000"}}}}}, nil)
@@ -324,29 +432,27 @@ func runGhostGasCase(t *testing.T, caseName string) {
 	accountMsg := func(msgs ...any) map[string]any {
 		return map[string]any{"account": map[string]any{"addr": account.String(), "msgs": msgs}}
 	}
-	if caseName == "credit-vaults-8-check" {
+	if scenario.operation == "check" && !scenario.stress {
 		measure(credit, owner, map[string]any{"check_account": map[string]any{"addr": account.String()}}, nil)
 		return
 	}
 	borrowCredit := map[string]any{"borrow": map[string]any{"denom": usdc, "amount": "1000"}}
-	if caseName == "credit-borrow" || caseName == "credit-vaults-8-borrow" {
+	if scenario.operation == "borrow" {
 		measure(credit, owner, accountMsg(borrowCredit), nil)
 		return
 	}
 	require.NoError(t, exec(credit, owner, accountMsg(borrowCredit), nil))
-	switch caseName {
-	case "credit-repay":
+	switch scenario.operation {
+	case "repay":
 		measure(credit, owner, accountMsg(map[string]any{"repay": map[string]any{"denom": usdc, "amount": "500"}}), nil)
-	case "credit-withdraw":
+	case "withdraw":
 		measure(credit, owner, accountMsg(map[string]any{"send": map[string]any{"to_address": owner.String(), "funds": []any{map[string]string{"denom": btc, "amount": "1000"}}}}), nil)
-	case "credit-liquidate":
+	case "liquidate":
 		require.NoError(t, exec(credit, owner, accountMsg(map[string]any{"send": map[string]any{"to_address": owner.String(), "funds": []any{map[string]string{"denom": usdc, "amount": "1000"}}}}), nil))
 		require.NoError(t, app.ThorchainKeeper.SetPrice(ctx, thortypes.OraclePrice{Symbol: "BTC", Price: "0.1"}))
 		fund(account, usdc, 600)
 		measure(credit, borrower, map[string]any{"liquidate": map[string]any{"addr": account.String(), "msgs": []any{map[string]any{"repay": usdc}}}}, nil)
-	case "credit-read-stress":
-		measureReadBatch()
-	case "credit-vaults-8-stress":
+	case "check":
 		measureReadBatch()
 	}
 }

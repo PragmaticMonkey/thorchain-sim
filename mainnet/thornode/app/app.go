@@ -402,13 +402,7 @@ func NewChainApp(
 
 	// The last arguments can contain custom message handlers, and custom query handlers,
 	// if we want to allow any custom callbacks
-	// Legacy stored Wasm can exceed today's fresh-upload locals limit. Keep the
-	// normal limit unless a local performance replay explicitly requests it.
-	perfVMConfig := wasmtypes.VMConfig{}
-	if os.Getenv("RUJ_PERF_LEGACY_LOCALS") == "1" {
-		limit := uint32(200)
-		perfVMConfig.WasmLimits.MaxFunctionLocals = &limit
-	}
+	perfVMConfig := performanceVMConfig(appOpts)
 	app.WasmKeeper = wasmkeeper.NewKeeper(
 		app.appCodec,
 		runtime.NewKVStoreService(keys[wasmtypes.StoreKey]),
@@ -705,6 +699,20 @@ func NewChainApp(
 	}
 
 	return app
+}
+
+// performanceLegacyLocalsOption is set only by the optional benchmark test
+// fixture. Ordinary nodes retain the native Wasm upload limit.
+const performanceLegacyLocalsOption = "rujira-performance-legacy-locals-test-only"
+
+func performanceVMConfig(appOpts servertypes.AppOptions) wasmtypes.VMConfig {
+	config := wasmtypes.VMConfig{}
+	legacyLocals, _ := appOpts.Get(performanceLegacyLocalsOption).(bool)
+	if cast.ToBool(appOpts.Get(TestApp)) && legacyLocals {
+		limit := uint32(200)
+		config.WasmLimits.MaxFunctionLocals = &limit
+	}
+	return config
 }
 
 func (app *THORChainApp) FinalizeBlock(req *abci.RequestFinalizeBlock) (*abci.ResponseFinalizeBlock, error) {

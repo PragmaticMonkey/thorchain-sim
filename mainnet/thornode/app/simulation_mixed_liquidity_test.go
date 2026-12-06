@@ -65,7 +65,7 @@ func TestMixedFINLiquidityGas(t *testing.T) {
 	swapCode, err := os.ReadFile(swapPath)
 	require.NoError(t, err)
 
-	app, ctx := simulationFixture(t)
+	app, ctx := simulationPerformanceFixture(t)
 	ctx = ctx.WithChainID("thorchain-1").WithBlockHeight(28618201)
 	app.ThorchainKeeper.SetMimir(ctx, "WasmArbSlipMinBps", 0)
 	require.NoError(t, app.ThorchainKeeper.SetPrice(ctx, thortypes.OraclePrice{Symbol: "BTC", Price: "2"}))
@@ -254,6 +254,18 @@ func TestMixedFINLiquidityGas(t *testing.T) {
 			}
 		}
 		t.Logf("MIXED_SWAP queue_entries=%d lifecycle_gas=%d maker_execute_gas=%d maker_execute_depth=%d native_swap_events=%d native_maker_swaps=%d maker_swap_events=%d queue_before=%d queue_after=%d maker_remaining=%d", queueCount, result.GasUsed, makerExecuteGas, makerExecuteDepth, eventTypes["swap"], nativeMakerSwaps, eventTypes["wasm-rujira-thorchain-swap/swap"], len(result.QueueBefore), len(result.QueueAfter), makerRemaining)
+		lifecycleOutcome, err := json.Marshal(map[string]any{
+			"balances": map[string]string{
+				"maker":  result.Balances[maker.String()].String(),
+				"fin":    result.Balances[fin.String()].String(),
+				"trader": result.Balances[trader.String()].String(),
+			},
+			"queue_after":        len(result.QueueAfter),
+			"maker_remaining":    makerRemaining,
+			"native_maker_swaps": nativeMakerSwaps,
+		})
+		require.NoError(t, err)
+		t.Logf("MIXED_SWAP_OUTCOME json=%s", lifecycleOutcome)
 		require.Positive(t, makerCalls)
 		require.Positive(t, makerExecuteGas)
 		require.Len(t, result.QueueBefore, queueCount)
@@ -327,6 +339,7 @@ func TestMixedFINLiquidityGas(t *testing.T) {
 		require.True(t, less(before1.Fees[1], after1.Fees[1]))
 		require.True(t, less(before2.Fees[1], after2.Fees[1]))
 	}
+	filledOrders := make([]string, 0, len(additionalOrders))
 	for _, order := range additionalOrders {
 		query := []byte(`{"order":["` + order.owner.String() + `","` + orderSide + `",{"fixed":"` + order.price + `"}]}`)
 		data, err := app.WasmKeeper.QuerySmart(ctx, fin, query)
@@ -336,5 +349,54 @@ func TestMixedFINLiquidityGas(t *testing.T) {
 		filled, ok := new(big.Rat).SetString(state.Filled)
 		require.Truef(t, ok, "stress order at %s has no readable fill: %s", order.price, data)
 		require.Positive(t, filled.Sign(), "stress order at %s did not fill", order.price)
+		filledOrders = append(filledOrders, state.Filled)
 	}
+	tradeSources := make([]string, 0, len(prices))
+	for _, price := range prices {
+		switch {
+		case strings.HasPrefix(price, "fixed:"):
+			tradeSources = append(tradeSources, "fixed")
+		case strings.HasPrefix(price, "oracle:"):
+			tradeSources = append(tradeSources, "oracle")
+		case strings.HasPrefix(price, "ccl:"):
+			tradeSources = append(tradeSources, "ccl")
+		case strings.HasPrefix(price, maker.String()):
+			tradeSources = append(tradeSources, "maker")
+		default:
+			require.FailNowf(t, "unknown trade source", "price=%s", price)
+		}
+	}
+	orderOutcome := func(who sdk.AccAddress, price any) map[string]string {
+		query, err := json.Marshal(map[string]any{"order": []any{who.String(), orderSide, price}})
+		require.NoError(t, err)
+		response, err := app.WasmKeeper.QuerySmart(ctx, fin, query)
+		require.NoError(t, err)
+		var state struct {
+			Offer, Remaining, Filled string
+		}
+		require.NoError(t, json.Unmarshal(response, &state))
+		return map[string]string{"offer": state.Offer, "remaining": state.Remaining, "filled": state.Filled}
+	}
+	finOutcome, err := json.Marshal(map[string]any{
+		"trader_spent":       traderOfferBefore.Sub(traderOfferAfter).String(),
+		"trader_received":    traderAskAfter.Sub(traderAskBefore).String(),
+		"trade_sources":      tradeSources,
+		"extra_order_filled": filledOrders,
+		"fixed_order":        orderOutcome(fixedOwner, map[string]string{"fixed": "2"}),
+		"oracle_order":       orderOutcome(oracleOwner, map[string]int{"oracle": 0}),
+		"range_1":            after1,
+		"range_2":            after2,
+		"balances": map[string]string{
+			"trader":       app.BankKeeper.GetAllBalances(ctx, trader).String(),
+			"fixed_owner":  app.BankKeeper.GetAllBalances(ctx, fixedOwner).String(),
+			"oracle_owner": app.BankKeeper.GetAllBalances(ctx, oracleOwner).String(),
+			"first_lp":     app.BankKeeper.GetAllBalances(ctx, firstLP).String(),
+			"second_lp":    app.BankKeeper.GetAllBalances(ctx, secondLP).String(),
+			"fee_owner":    app.BankKeeper.GetAllBalances(ctx, feeOwner).String(),
+			"maker":        app.BankKeeper.GetAllBalances(ctx, maker).String(),
+			"fin":          app.BankKeeper.GetAllBalances(ctx, fin).String(),
+		},
+	})
+	require.NoError(t, err)
+	t.Logf("MIXED_FIN_OUTCOME json=%s", finOutcome)
 }

@@ -402,6 +402,13 @@ func NewChainApp(
 
 	// The last arguments can contain custom message handlers, and custom query handlers,
 	// if we want to allow any custom callbacks
+	// Legacy stored Wasm can exceed today's fresh-upload locals limit. Keep the
+	// normal limit unless a local performance replay explicitly requests it.
+	perfVMConfig := wasmtypes.VMConfig{}
+	if os.Getenv("RUJ_PERF_LEGACY_LOCALS") == "1" {
+		limit := uint32(200)
+		perfVMConfig.WasmLimits.MaxFunctionLocals = &limit
+	}
 	app.WasmKeeper = wasmkeeper.NewKeeper(
 		app.appCodec,
 		runtime.NewKVStoreService(keys[wasmtypes.StoreKey]),
@@ -413,7 +420,7 @@ func NewChainApp(
 		app.BaseApp.GRPCQueryRouter(),
 		wasmDir,
 		nodeConfig,
-		wasmtypes.VMConfig{},
+		perfVMConfig,
 		wasmkeeper.BuiltInCapabilities(),
 		authtypes.NewModuleAddress(thorchain.ModuleName).String(),
 		wasmOpts...,

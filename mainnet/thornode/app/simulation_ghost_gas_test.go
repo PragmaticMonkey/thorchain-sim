@@ -96,6 +96,9 @@ func TestGhostGas(t *testing.T) {
 
 func runGhostGasCase(t *testing.T, scenario ghostGasCase) {
 	caseName := scenario.name
+	if scenario.stress {
+		require.Equal(t, "check", scenario.operation)
+	}
 	const usdc = "eth-usdc-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
 	const btc = "btc-btc"
 	readCode := func(name string) []byte {
@@ -310,6 +313,8 @@ func runGhostGasCase(t *testing.T, scenario ghostGasCase) {
 				require.NoError(t, borrow(1_000_000))
 			}
 			measure(vault, borrower, map[string]any{"market": map[string]any{"repay": map[string]any{"delegate": nil}}}, sdk.NewCoins(sdk.NewInt64Coin(usdc, 500_000)))
+		default:
+			t.Fatalf("unknown vault operation %q", scenario.operation)
 		}
 		return
 	}
@@ -422,10 +427,13 @@ func runGhostGasCase(t *testing.T, scenario ghostGasCase) {
 			measureReadBatch()
 			return
 		}
-		if scenario.operation == "check" {
+		switch scenario.operation {
+		case "check":
 			measure(credit, owner, map[string]any{"check_account": map[string]any{"addr": account.String()}}, nil)
-		} else {
+		case "borrow":
 			measure(credit, owner, map[string]any{"account": map[string]any{"addr": account.String(), "msgs": []any{map[string]any{"borrow": map[string]any{"denom": usdc, "amount": "1000"}}}}}, nil)
+		default:
+			t.Fatalf("unknown FIN collateral operation %q", scenario.operation)
 		}
 		return
 	}
@@ -454,5 +462,7 @@ func runGhostGasCase(t *testing.T, scenario ghostGasCase) {
 		measure(credit, borrower, map[string]any{"liquidate": map[string]any{"addr": account.String(), "msgs": []any{map[string]any{"repay": usdc}}}}, nil)
 	case "check":
 		measureReadBatch()
+	default:
+		t.Fatalf("unknown Credit operation %q", scenario.operation)
 	}
 }

@@ -79,7 +79,7 @@ func simulationFixtureWithOptions(t *testing.T, legacyLocals bool) (*THORChainAp
 	return app, ctx
 }
 
-func TestPerformanceLegacyLocalsIsFixtureOnly(t *testing.T) {
+func TestSimulationPerformanceLegacyLocalsIsFixtureOnly(t *testing.T) {
 	t.Setenv("RUJ_PERF_LEGACY_LOCALS", "1")
 	ordinary := performanceVMConfig(NewTestAppOptionsWithFlagHome(t.TempDir()))
 	require.Nil(t, ordinary.WasmLimits.MaxFunctionLocals)

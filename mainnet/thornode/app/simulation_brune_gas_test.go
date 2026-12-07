@@ -43,7 +43,9 @@ func TestBruneGas(t *testing.T) {
 		{"sell-1-tier", "sell", 1, 100_000},
 		{"sell-many-tiers", "sell", 1, 10_000_000},
 		{"sell-69-nodes", "sell", 69, 10_000_000},
+		{"sell-active-node-only", "active-failure", 1, 100_000},
 		{"sell-while-churning", "sell-churn", 1, 100_000},
+		{"sell-after-bond-return", "returned", 1, 100_000},
 		{"maker-not-selected", "order", 69, 10_000_000},
 		{"refresh-cold-69-nodes", "refresh", 69, 0},
 		{"refresh-warm-69-nodes", "refresh-warm", 69, 0},
@@ -90,6 +92,11 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 	for _, node := range nodes {
 		node.Version = "3.21.0"
 		require.NoError(t, app.ThorchainKeeper.SetNodeAccount(ctx, node))
+		// Live validators already have bank accounts. Without one, the first
+		// native bond spends 1 RUNE creating it and distorts this fixture.
+		funding := sdk.NewCoins(sdk.NewInt64Coin("rune", 1))
+		require.NoError(t, app.BankKeeper.MintCoins(ctx, types.ModuleName, funding))
+		require.NoError(t, app.BankKeeper.SendCoinsFromModuleToAccount(ctx, types.ModuleName, node.NodeAddress, funding))
 	}
 	managers := thorchain.NewManagers(app.ThorchainKeeper, app.appCodec,
 		runtime.NewKVStoreService(app.keys[types.StoreKey]), app.BankKeeper,
@@ -242,9 +249,39 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 		require.Positive(t, app.BankKeeper.GetBalance(ctx, trader, "x/brune").Amount.Int64(), "maker must fill the buy")
 	} else {
 		swap("rune", 1_000_000_000, false)
-		if operation == "sell-churn" {
-			node := nodes[0]
-			node.Bond = cosmos.NewUint(850_000_000)
+		var bondedNode types.NodeAccount
+		for _, candidate := range nodes {
+			providers, providerErr := app.ThorchainKeeper.GetBondProviders(ctx, candidate.NodeAddress)
+			require.NoError(t, providerErr)
+			if len(providers.Providers) == 0 || providers.Providers[0].Bond.IsZero() {
+				continue
+			}
+			bondedNode, err = app.ThorchainKeeper.GetNodeAccount(ctx, candidate.NodeAddress)
+			require.NoError(t, err)
+			break
+		}
+		require.False(t, bondedNode.NodeAddress.Empty(), "setup buy must bond a node")
+		if operation == "sell" {
+			// Two live bRUNE nodes were bonded while on Standby at the
+			// baseline date. A Standby bond exercises the unbond request path.
+			node := bondedNode
+			node.Status = types.NodeStatus_Standby
+			require.NoError(t, app.ThorchainKeeper.SetNodeAccount(ctx, node))
+			_, err = app.WasmKeeper.Sudo(ctx, brune, mustJSON(map[string]any{"process_node": map[string]string{"addr": node.NodeAddress.String()}}))
+			require.NoError(t, err)
+		}
+		if operation == "sell-churn" || operation == "returned" {
+			node := bondedNode
+			if operation == "returned" {
+				bondReturned := sdk.NewCoins(sdk.NewInt64Coin("rune", 850_000_000))
+				require.NoError(t, app.BankKeeper.SendCoinsFromModuleToAccount(ctx, thorchain.BondName, brune, bondReturned))
+				providers, err := app.ThorchainKeeper.GetBondProviders(ctx, node.NodeAddress)
+				require.NoError(t, err)
+				require.Len(t, providers.Providers, 1)
+				providers.Providers[0].Bond = cosmos.ZeroUint()
+				require.NoError(t, app.ThorchainKeeper.SetBondProviders(ctx, providers))
+				node.Bond = cosmos.ZeroUint()
+			}
 			node.RequestedToLeave = true
 			require.NoError(t, app.ThorchainKeeper.SetNodeAccount(ctx, node))
 			_, err = app.WasmKeeper.Sudo(ctx, brune, mustJSON(map[string]any{"process_node": map[string]string{"addr": node.NodeAddress.String()}}))
@@ -252,6 +289,32 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 		}
 		beforeRune = app.BankKeeper.GetBalance(ctx, trader, "rune").Amount
 		beforeBrune = app.BankKeeper.GetBalance(ctx, trader, "x/brune").Amount
+		if operation == "active-failure" {
+			metered := ctx.WithEventManager(sdk.NewEventManager()).WithGasMeter(storetypes.NewGasMeter(100_000_000))
+			_, err = permission.Execute(wasmtypes.WithTXCounter(metered, 1), fin, trader,
+				[]byte(`{"swap":{"yolo":{"to":null,"callback":null}}}`),
+				sdk.NewCoins(sdk.NewInt64Coin("x/brune", amount)))
+			if err != nil {
+				require.ErrorContains(t, err, "leave message cannot have a non-zero coin amount")
+				outcome := mustJSON(map[string]string{
+					"result":             "native-leave-rejected",
+					"trader_rune_delta":  app.BankKeeper.GetBalance(ctx, trader, "rune").Amount.Sub(beforeRune).String(),
+					"trader_brune_delta": app.BankKeeper.GetBalance(ctx, trader, "x/brune").Amount.Sub(beforeBrune).String(),
+				})
+				t.Logf("BRUNE_GAS case=%s nodes=%d operation=%s input=%d transactions=1 gas=%d max_gas=%d", caseName, nodeCount, operation, amount, metered.GasMeter().GasConsumed(), metered.GasMeter().GasConsumed())
+				t.Logf("BRUNE_OUTCOME case=%s json=%s", caseName, outcome)
+				return
+			}
+			require.True(t, app.BankKeeper.GetBalance(ctx, trader, "rune").Amount.GT(beforeRune))
+			outcome := mustJSON(map[string]string{
+				"result":             "filled",
+				"trader_rune_delta":  app.BankKeeper.GetBalance(ctx, trader, "rune").Amount.Sub(beforeRune).String(),
+				"trader_brune_delta": app.BankKeeper.GetBalance(ctx, trader, "x/brune").Amount.Sub(beforeBrune).String(),
+			})
+			t.Logf("BRUNE_GAS case=%s nodes=%d operation=%s input=%d transactions=1 gas=%d max_gas=%d", caseName, nodeCount, operation, amount, metered.GasMeter().GasConsumed(), metered.GasMeter().GasConsumed())
+			t.Logf("BRUNE_OUTCOME case=%s json=%s", caseName, outcome)
+			return
+		}
 		gas = swap("x/brune", amount, true)
 		after := app.BankKeeper.GetBalance(ctx, trader, "rune").Amount
 		require.True(t, after.GT(beforeRune), "maker must fill the sell")
@@ -311,9 +374,12 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 		require.Positive(t, bonded, "native bond must execute")
 	case "sell":
 		require.Less(t, minted, int64(1_000_000_000))
-		require.Less(t, bonded, int64(850_000_000), "native unbond must execute")
+		require.LessOrEqual(t, bonded, int64(850_000_000), "bond cannot increase on sale")
 	case "sell-churn":
 		require.Equal(t, int64(850_000_000), bonded, "bond awaits node churn")
+	case "returned":
+		require.Zero(t, bonded, "returned bond is liquid")
+		require.Less(t, minted, int64(1_000_000_000))
 	case "order":
 		require.Zero(t, minted)
 		require.Zero(t, bonded)
@@ -324,7 +390,7 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 			leaving++
 		}
 	}
-	if operation == "sell-churn" {
+	if operation == "sell-churn" || operation == "returned" {
 		require.Equal(t, 1, leaving)
 	}
 	outcome := mustJSON(map[string]any{

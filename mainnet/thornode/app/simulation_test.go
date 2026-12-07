@@ -50,6 +50,10 @@ func simulationPerformanceFixture(t *testing.T) (*THORChainApp, sdk.Context) {
 }
 
 func simulationFixtureWithOptions(t *testing.T, legacyLocals bool) (*THORChainApp, sdk.Context) {
+	return simulationFixtureWithNode(t, legacyLocals, nil)
+}
+
+func simulationFixtureWithNode(t *testing.T, legacyLocals bool, initialNode *thortypes.NodeAccount) (*THORChainApp, sdk.Context) {
 	t.Helper()
 	sdk.GetConfig().SetBech32PrefixForAccount("thor", "thorpub")
 	sdk.GetConfig().SetBech32PrefixForValidator("thorv", "thorvpub")
@@ -62,7 +66,11 @@ func simulationFixtureWithOptions(t *testing.T, legacyLocals bool) (*THORChainAp
 	ctx := app.NewUncachedContext(false, tmproto.Header{Height: 100, Time: time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC), ChainID: "sim-test"})
 	genesis := app.BasicModuleManager.DefaultGenesis(app.appCodec)
 	nativeGenesis := thorchain.DefaultGenesisState()
-	nativeGenesis.NodeAccounts = thortypes.NodeAccounts{thortypes.GetRandomValidatorNode(thortypes.NodeStatus_Active)}
+	if initialNode == nil {
+		nativeGenesis.NodeAccounts = thortypes.NodeAccounts{thortypes.GetRandomValidatorNode(thortypes.NodeStatus_Active)}
+	} else {
+		nativeGenesis.NodeAccounts = thortypes.NodeAccounts{*initialNode}
+	}
 	nativeGenesis.Vaults = []thortypes.Vault{thortypes.GetRandomVault()}
 	genesis[thortypes.ModuleName] = app.legacyAmino.MustMarshalJSON(nativeGenesis)
 	data, err := json.Marshal(genesis)

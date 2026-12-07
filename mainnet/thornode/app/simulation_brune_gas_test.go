@@ -8,16 +8,46 @@ import (
 	"strings"
 	"testing"
 
+	sdkmath "cosmossdk.io/math"
 	storetypes "cosmossdk.io/store/types"
 	wasmkeeper "github.com/CosmWasm/wasmd/x/wasm/keeper"
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
+	"github.com/cosmos/cosmos-sdk/crypto/keys/ed25519"
+	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	"github.com/cosmos/cosmos-sdk/runtime"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/stretchr/testify/require"
+	"gitlab.com/thorchain/thornode/v3/common"
 	"gitlab.com/thorchain/thornode/v3/common/cosmos"
 	"gitlab.com/thorchain/thornode/v3/x/thorchain"
 	"gitlab.com/thorchain/thornode/v3/x/thorchain/types"
 )
+
+func bruneDeterministicNode(t *testing.T, index int) types.NodeAccount {
+	t.Helper()
+	label := fmt.Sprintf("brune-node-%d", index)
+	address := rujiraSimulationAddress(label)
+	secp := secp256k1.GenPrivKeyFromSecret([]byte(label + "-secp")).PubKey()
+	secpBech32, err := cosmos.Bech32ifyPubKey(cosmos.Bech32PubKeyTypeAccPub, secp)
+	require.NoError(t, err)
+	secpKey, err := common.NewPubKey(secpBech32)
+	require.NoError(t, err)
+	edBech32, err := cosmos.Bech32ifyPubKey(cosmos.Bech32PubKeyTypeAccPub,
+		secp256k1.GenPrivKeyFromSecret([]byte(label+"-ed-slot")).PubKey())
+	require.NoError(t, err)
+	edKey, err := common.NewPubKey(edBech32)
+	require.NoError(t, err)
+	consensus := ed25519.GenPrivKeyFromSecret([]byte(label + "-consensus")).PubKey()
+	consensusKey, err := cosmos.Bech32ifyPubKey(cosmos.Bech32PubKeyTypeConsPub, consensus)
+	require.NoError(t, err)
+	node := types.NewNodeAccount(address, types.NodeStatus_Active,
+		common.PubKeySet{Secp256k1: secpKey, Ed25519: edKey}, consensusKey,
+		cosmos.NewUint(1000*common.One), common.Address(address.String()), 1)
+	node.ActiveBlockHeight = 10
+	node.IPAddress = "192.168.0.1"
+	node.Type = types.NodeType_TypeValidator
+	return node
+}
 
 // TestBruneGas measures the deployed bRUNE maker through FIN's public swap.
 // The optional fixture never sends a transaction to the live chain.
@@ -75,7 +105,11 @@ func TestBruneGas(t *testing.T) {
 }
 
 func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operation string, nodeCount int, amount int64) {
-	app, ctx := simulationPerformanceFixture(t)
+	sdk.GetConfig().SetBech32PrefixForAccount("thor", "thorpub")
+	sdk.GetConfig().SetBech32PrefixForValidator("thorv", "thorvpub")
+	sdk.GetConfig().SetBech32PrefixForConsensusNode("thorc", "thorcpub")
+	initialNode := bruneDeterministicNode(t, 0)
+	app, ctx := simulationFixtureWithNode(t, os.Getenv("RUJ_PERF_LEGACY_LOCALS") == "1", &initialNode)
 	ctx = ctx.WithChainID("thorchain-1").WithBlockHeight(28_618_201)
 	app.ThorchainKeeper.SetMimir(ctx, "MinimumBondInRune", 100_000_000)
 	app.ThorchainKeeper.SetMimir(ctx, "WasmArbSlipMinBps", 0)
@@ -85,8 +119,7 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 	require.NoError(t, err)
 	require.NotEmpty(t, nodes)
 	for i := 1; i < nodeCount; i++ {
-		node := types.GetRandomValidatorNode(types.NodeStatus_Active)
-		node.NodeAddress = rujiraSimulationAddress(fmt.Sprintf("brune-node-%d", i))
+		node := bruneDeterministicNode(t, i)
 		nodes = append(nodes, node)
 	}
 	for _, node := range nodes {
@@ -323,6 +356,17 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 		after := app.BankKeeper.GetBalance(ctx, trader, "rune").Amount
 		require.True(t, after.GT(beforeRune), "maker must fill the sell")
 	}
+	assertBruneTradeOutcome(t, app, ctx, brune, trader, measuredEvents, caseName,
+		operation, nodeCount, amount, transactions, gas, maxGas, beforeRune, beforeBrune)
+}
+
+// Keep measured execution separate from checks and logging of its economic result.
+func assertBruneTradeOutcome(t *testing.T, app *THORChainApp, ctx sdk.Context,
+	brune, trader sdk.AccAddress, measuredEvents sdk.Events, caseName, operation string,
+	nodeCount int, amount int64, transactions int, gas, maxGas uint64,
+	beforeRune, beforeBrune sdkmath.Int,
+) {
+	t.Helper()
 	tradeCounts := map[string]int{}
 	for _, event := range measuredEvents {
 		if event.Type != "wasm-rujira-fin/trade" {
@@ -397,12 +441,13 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 	if operation == "sell-churn" || operation == "returned" {
 		require.Equal(t, 1, leaving)
 	}
-	outcome := mustJSON(map[string]any{
+	outcome, err := json.Marshal(map[string]any{
 		"trader_rune_delta":  app.BankKeeper.GetBalance(ctx, trader, "rune").Amount.Sub(beforeRune).String(),
 		"trader_brune_delta": app.BankKeeper.GetBalance(ctx, trader, "x/brune").Amount.Sub(beforeBrune).String(),
 		"minted":             parsed.Minted, "bonded": parsed.Nodes.Bond, "trade_counts": tradeCounts,
 		"leaving_nodes": leaving,
 	})
+	require.NoError(t, err)
 	if transactions == 1 {
 		maxGas = gas
 	}

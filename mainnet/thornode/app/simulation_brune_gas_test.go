@@ -290,7 +290,10 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 		beforeRune = app.BankKeeper.GetBalance(ctx, trader, "rune").Amount
 		beforeBrune = app.BankKeeper.GetBalance(ctx, trader, "x/brune").Amount
 		if operation == "active-failure" {
-			metered := ctx.WithEventManager(sdk.NewEventManager()).WithGasMeter(storetypes.NewGasMeter(100_000_000))
+			// The direct permission keeper does not provide a transaction-level
+			// rollback. Discard its cache when the native leave rejects.
+			cached, write := ctx.CacheContext()
+			metered := cached.WithEventManager(sdk.NewEventManager()).WithGasMeter(storetypes.NewGasMeter(100_000_000))
 			_, err = permission.Execute(wasmtypes.WithTXCounter(metered, 1), fin, trader,
 				[]byte(`{"swap":{"yolo":{"to":null,"callback":null}}}`),
 				sdk.NewCoins(sdk.NewInt64Coin("x/brune", amount)))
@@ -305,6 +308,7 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 				t.Logf("BRUNE_OUTCOME case=%s json=%s", caseName, outcome)
 				return
 			}
+			write()
 			require.True(t, app.BankKeeper.GetBalance(ctx, trader, "rune").Amount.GT(beforeRune))
 			outcome := mustJSON(map[string]string{
 				"result":             "filled",

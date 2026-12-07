@@ -104,7 +104,19 @@ func TestBruneGas(t *testing.T) {
 	}
 }
 
-func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operation string, nodeCount int, amount int64) {
+type bruneGasFixture struct {
+	app        *THORChainApp
+	ctx        sdk.Context
+	permission *wasmkeeper.PermissionedKeeper
+	brune      sdk.AccAddress
+	fin        sdk.AccAddress
+	trader     sdk.AccAddress
+	nodes      types.NodeAccounts
+	mustJSON   func(any) []byte
+}
+
+func setupBruneGasFixture(t *testing.T, bruneCode, finCode []byte, nodeCount int) *bruneGasFixture {
+	t.Helper()
 	sdk.GetConfig().SetBech32PrefixForAccount("thor", "thorpub")
 	sdk.GetConfig().SetBech32PrefixForValidator("thorv", "thorvpub")
 	sdk.GetConfig().SetBech32PrefixForConsensusNode("thorc", "thorcpub")
@@ -190,6 +202,18 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 	coins := sdk.NewCoins(sdk.NewInt64Coin("rune", 10_000_000_000))
 	require.NoError(t, app.BankKeeper.MintCoins(ctx, types.ModuleName, coins))
 	require.NoError(t, app.BankKeeper.SendCoinsFromModuleToAccount(ctx, types.ModuleName, trader, coins))
+	return &bruneGasFixture{
+		app: app, ctx: ctx, permission: permission, brune: brune, fin: fin,
+		trader: trader, nodes: nodes, mustJSON: mustJSON,
+	}
+}
+
+func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operation string, nodeCount int, amount int64) {
+	fixture := setupBruneGasFixture(t, bruneCode, finCode, nodeCount)
+	app, ctx := fixture.app, fixture.ctx
+	permission, brune, fin := fixture.permission, fixture.brune, fixture.fin
+	trader, nodes, mustJSON := fixture.trader, fixture.nodes, fixture.mustJSON
+	var err error
 	if operation == "refresh" || operation == "refresh-warm" || operation == "churn" {
 		refresh := func(measured bool) uint64 {
 			metered := ctx.WithGasMeter(storetypes.NewGasMeter(100_000_000))

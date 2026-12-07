@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -182,6 +183,7 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 			} `json:"nodes"`
 		}
 		require.NoError(t, json.Unmarshal(state, &parsed))
+		require.Len(t, parsed.Nodes.Nodes, nodeCount)
 		leaving := 0
 		for _, n := range parsed.Nodes.Nodes {
 			if n.IsLeaving {
@@ -225,7 +227,10 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 	if operation == "buy-stress" {
 		transactions = 32
 		for i := 0; i < transactions; i++ {
+			before := app.BankKeeper.GetBalance(ctx, trader, "x/brune").Amount
 			used := swap("rune", amount, true)
+			after := app.BankKeeper.GetBalance(ctx, trader, "x/brune").Amount
+			require.Truef(t, after.GT(before), "stress buy %d did not fill", i+1)
 			gas += used
 			if used > maxGas {
 				maxGas = used
@@ -277,6 +282,12 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 	} else {
 		require.Positive(t, tradeCounts["brune-maker"])
 	}
+	if operation == "buy-stress" {
+		require.GreaterOrEqual(t, tradeCounts["brune-maker"], transactions)
+	}
+	if caseName == "sell-many-tiers" || caseName == "sell-69-nodes" {
+		require.Greater(t, tradeCounts["brune-maker"], 1)
+	}
 	state, err := app.WasmKeeper.QuerySmart(ctx, brune, []byte(`{"state":{}}`))
 	require.NoError(t, err)
 	var parsed struct {
@@ -289,6 +300,24 @@ func runBruneGasCase(t *testing.T, bruneCode, finCode []byte, caseName, operatio
 		} `json:"nodes"`
 	}
 	require.NoError(t, json.Unmarshal(state, &parsed))
+	require.Len(t, parsed.Nodes.Nodes, nodeCount)
+	minted, err := strconv.ParseInt(parsed.Minted, 10, 64)
+	require.NoError(t, err)
+	bonded, err := strconv.ParseInt(parsed.Nodes.Bond, 10, 64)
+	require.NoError(t, err)
+	switch operation {
+	case "buy", "buy-stress":
+		require.Positive(t, minted)
+		require.Positive(t, bonded, "native bond must execute")
+	case "sell":
+		require.Less(t, minted, int64(1_000_000_000))
+		require.Less(t, bonded, int64(850_000_000), "native unbond must execute")
+	case "sell-churn":
+		require.Equal(t, int64(850_000_000), bonded, "bond awaits node churn")
+	case "order":
+		require.Zero(t, minted)
+		require.Zero(t, bonded)
+	}
 	leaving := 0
 	for _, n := range parsed.Nodes.Nodes {
 		if n.IsLeaving {
